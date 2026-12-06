@@ -10,6 +10,7 @@ import SEO from './SEO';
 import { truncateCleanPlainText } from '../utils/seoSanitizer';
 import Sidebar from './Sidebar';
 import ToolsGrid from './ToolsGrid';
+import Jamb2027HomeNotice from './Jamb2027HomeNotice';
 
 // Code-split heavy secondary views & modals for faster initial load
 const NewsGrid = lazyWithRetry(() => import('./NewsGrid'));
@@ -1318,6 +1319,8 @@ const AppContent: React.FC = () => {
                       navigate('/calculator');
                     }}
                   />
+
+                  <Jamb2027HomeNotice />
 
                   <Suspense fallback={<div className="h-40 flex items-center justify-center text-blue-500">Loading tools...</div>}>
                     <ToolsGrid />
