@@ -6,6 +6,7 @@ import {
   ChevronDown, ChevronUp, ServerCrash, Cpu
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { getAuthHeaders } from '../lib/authHeaders';
 
 interface PingResult {
   name: string;
@@ -17,10 +18,10 @@ interface PingResult {
 }
 
 interface SystemHealthStatusProps {
-  token: string;
+  token?: string;
 }
 
-export const SystemHealthStatus: React.FC<SystemHealthStatusProps> = ({ token }) => {
+export const SystemHealthStatus: React.FC<SystemHealthStatusProps> = () => {
   const [results, setResults] = useState<PingResult[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [lastChecked, setLastChecked] = useState<string | null>(null);
@@ -32,7 +33,8 @@ export const SystemHealthStatus: React.FC<SystemHealthStatusProps> = ({ token })
     setIsLoading(true);
     setError(null);
     try {
-      const response = await axios.post('/api/admin/keys/ping', { token });
+      const headers = await getAuthHeaders();
+      const response = await axios.post('/api/admin/keys/ping', {}, { headers });
       if (response.data && response.data.success) {
         setResults(response.data.results);
         setLastChecked(new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
@@ -48,10 +50,8 @@ export const SystemHealthStatus: React.FC<SystemHealthStatusProps> = ({ token })
   };
 
   useEffect(() => {
-    if (token) {
-      runDiagnostics();
-    }
-  }, [token]);
+    runDiagnostics();
+  }, []);
 
   const toggleExpand = (name: string) => {
     setExpandedName(expandedName === name ? null : name);

@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Crown, X, Check, Zap, Sparkles, Loader2, CreditCard, Tag } from 'lucide-react';
+import { Crown, X, Check, Zap, Sparkles, Loader2, CreditCard, Tag, LogIn } from 'lucide-react';
 import { useFlutterwave } from 'flutterwave-react-v3';
+import { signInWithPopup } from 'firebase/auth';
 
 // Manual definition for closePaymentModal since the library export fails in Vite
 const closePaymentModal = () => {
@@ -10,9 +11,11 @@ const closePaymentModal = () => {
     checkout[0].setAttribute('style', 'display:none;');
   }
 };
-import { updateUserProfile, isUserAdmin } from '../services/userService';
-import { MASTER_CONFIG } from '../services/firebaseConfig';
+import { applyVerifiedEntitlementToCache, isRealUser, syncAndValidateProfile } from '../services/userService';
+import { auth, googleProvider, MASTER_CONFIG } from '../services/firebaseConfig';
 import { trackPremiumClick, trackPaymentStarted, trackPurchase } from '../services/analytics';
+import { getAuthHeaders } from '../lib/authHeaders';
+import { useAdminRole } from '../contexts/AdminContext';
 
 interface ScholarPackModalProps {
   isOpen: boolean;
@@ -33,10 +36,10 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
   paymentConfig = { type: 'pack', amount: 500, label: 'Scholar Pack 2026' } 
 }) => {
   const [isProcessing, setIsProcessing] = useState(false);
-  const [guestEmail, setGuestEmail] = useState('');
   const [voucherCode, setVoucherCode] = useState('');
   const [showVoucher, setShowVoucher] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const { isAdmin } = useAdminRole();
 
   useEffect(() => {
     if (isOpen) {
@@ -49,38 +52,51 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
     }
   }, [isOpen, paymentConfig.label, user?.scholarCredits]);
 
-  const activeEmail = user?.email || guestEmail || 'scholar@campusai.com.ng';
-  const isAdmin = isUserAdmin(user?.email) || isUserAdmin(user);
+  const currentUid = auth.currentUser?.uid || (isRealUser(user?.uid) ? user.uid : '');
+  const isSignedIn = Boolean(auth.currentUser && currentUid);
+  const activeEmail = auth.currentUser?.email || user?.email || '';
 
-  const applyEntitlementLocally = async (creditsToAdd: number = 5) => {
+  const refreshAuthoritativeProfile = async (serverEntitlement?: any) => {
+    if (serverEntitlement) {
+      applyVerifiedEntitlementToCache(serverEntitlement, currentUid || undefined);
+    }
+    if (currentUid && auth.currentUser) {
+      await syncAndValidateProfile(currentUid, auth.currentUser).catch(() => {});
+    }
+  };
+
+  const handleSignInBeforeCheckout = async () => {
+    setIsProcessing(true);
+    setStatusMessage(null);
     try {
-      const currentCredits = user?.scholarCredits || 0;
-      await updateUserProfile({
-        is_premium: true,
-        scholarCredits: currentCredits + creditsToAdd,
-        premium_activated_at: new Date().toISOString()
-      }, user?.uid);
-    } catch (e) {
-      console.warn("Local entitlement update:", e);
+      await signInWithPopup(auth, googleProvider);
+      setStatusMessage({ type: 'success', text: 'Signed in! You can now complete activation securely.' });
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: err?.message || 'Sign-in could not be completed.' });
+    } finally {
+      setIsProcessing(false);
     }
   };
 
   const handleAdminInstantActivation = async () => {
+    if (!isSignedIn || !isAdmin) {
+      setStatusMessage({ type: 'error', text: 'Verified administrator sign-in required.' });
+      return;
+    }
     setIsProcessing(true);
     setStatusMessage(null);
     try {
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/activate-premium', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
-          uid: user?.uid,
-          email: user?.email,
           method: 'admin_override'
         })
       });
       const data = await res.json();
-      if (data.success) {
-        await applyEntitlementLocally(100);
+      if (res.ok && data.success) {
+        await refreshAuthoritativeProfile(data.entitlement);
         setStatusMessage({ type: 'success', text: 'Admin privileges & Scholar Pack Activated!' });
         setTimeout(() => {
           onClose();
@@ -96,6 +112,10 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
   };
 
   const handleVoucherRedeem = async () => {
+    if (!isSignedIn) {
+      setStatusMessage({ type: 'error', text: 'Please sign in first to redeem a promo voucher.' });
+      return;
+    }
     if (!voucherCode.trim()) {
       setStatusMessage({ type: 'error', text: 'Please enter a valid voucher or promo code.' });
       return;
@@ -103,18 +123,17 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
     setIsProcessing(true);
     setStatusMessage(null);
     try {
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/activate-premium', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
-          uid: user?.uid,
-          email: activeEmail,
           voucherCode: voucherCode.trim().toUpperCase()
         })
       });
       const data = await res.json();
-      if (data.success) {
-        await applyEntitlementLocally(10);
+      if (res.ok && data.success) {
+        await refreshAuthoritativeProfile(data.entitlement);
         setStatusMessage({ type: 'success', text: 'Voucher applied! Scholar credits activated.' });
         setTimeout(() => {
           onClose();
@@ -131,19 +150,24 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
 
   const fwConfig = {
     public_key: MASTER_CONFIG.FLUTTERWAVE_PUBLIC_KEY || '',
-    tx_ref: `campusai-${Date.now()}`,
+    tx_ref: `campusai-${currentUid || 'guest'}-${Date.now()}`,
     amount: paymentConfig.amount,
     currency: 'NGN',
     payment_options: 'card,banktransfer,ussd,mobilemoney',
     customer: {
-      email: activeEmail,
+      email: activeEmail || 'scholar@campusai.com.ng',
       phone_number: '',
       name: user?.displayName || 'Scholar',
+    },
+    meta: {
+      uid: currentUid,
+      productType: paymentConfig.type,
+      toolId: paymentConfig.toolId || '',
     },
     customizations: {
       title: `CampusAI ${paymentConfig.label}`,
       description: paymentConfig.type === 'pack' 
-        ? '5 calculations and 5 daily chats' 
+        ? '5 Premium AI admission reports and 10 daily chats' 
         : `Unlock ${paymentConfig.label}`,
       logo: 'https://campusai.com.ng/logo.png',
     },
@@ -152,6 +176,15 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
   const handleFlutterPayment = useFlutterwave(fwConfig);
 
   const handleUpgrade = () => {
+    if (!isSignedIn) {
+      setStatusMessage({ type: 'error', text: 'Please sign in with Google before checkout so your payment links directly to your account.' });
+      return;
+    }
+    if (!fwConfig.public_key) {
+      setStatusMessage({ type: 'error', text: 'Payment checkout is currently unavailable (missing public gateway key).' });
+      return;
+    }
+
     setIsProcessing(true);
     setStatusMessage(null);
     
@@ -167,40 +200,45 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
       handleFlutterPayment({
         callback: async (response) => {
           if (response.status === "successful") {
-            trackPurchase({
-              transaction_id: response.transaction_id || response.tx_ref || fwConfig.tx_ref,
-              value: paymentConfig.amount,
-              currency: 'NGN',
-              item_name: paymentConfig.label,
-              payment_type: paymentConfig.type,
-            });
-
             try {
+              const verifyHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' });
               const verifyRes = await fetch('/api/verify-payment', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: verifyHeaders,
                 body: JSON.stringify({
                   transaction_id: response.transaction_id,
                   tx_ref: response.tx_ref || fwConfig.tx_ref,
                   type: paymentConfig.type,
                   toolId: paymentConfig.toolId,
-                  email: activeEmail,
-                  uid: user?.uid
                 })
               });
               const verifyData = await verifyRes.json();
-              if (!verifyData.success) {
-                setStatusMessage({ type: 'error', text: "Verification notice: " + (verifyData.error || "Please restore access") });
+              if (verifyRes.ok && verifyData.success) {
+                trackPurchase({
+                  transaction_id: response.transaction_id || response.tx_ref || fwConfig.tx_ref,
+                  value: paymentConfig.amount,
+                  currency: 'NGN',
+                  item_name: paymentConfig.label,
+                  payment_type: paymentConfig.type,
+                });
+                await refreshAuthoritativeProfile(verifyData.entitlement);
+                setStatusMessage({ type: 'success', text: `${paymentConfig.label} Activated Successfully!` });
+                setTimeout(() => {
+                  onClose();
+                }, 1500);
+              } else {
+                setStatusMessage({
+                  type: 'error',
+                  text: verifyData.error || "Payment could not be confirmed by the server. Click 'Restore Access' after a moment or contact support."
+                });
               }
             } catch (apiErr: any) {
               console.error("Payment API verification error:", apiErr);
+              setStatusMessage({
+                type: 'error',
+                text: "Could not reach verification server. If you were debited, click 'Restore Access' once reconnected."
+              });
             }
-
-            await applyEntitlementLocally(5);
-            setStatusMessage({ type: 'success', text: `${paymentConfig.label} Activated Successfully!` });
-            setTimeout(() => {
-              onClose();
-            }, 1500);
           } else {
             setStatusMessage({ type: 'error', text: "Payment was not completed. Please try again." });
           }
@@ -219,12 +257,12 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
   };
 
   const features = [
-    "5 Premium AI calculations",
-    "10 Daily Chats for 2 Days (then 5/day)",
-    "Detailed Merit Probabilities",
+    "5 Comprehensive AI Admission Reports",
+    "In-Depth Strengths & Remediation Plan",
+    "Personalised Course Alternatives",
+    "Detailed Target Score Recommendations",
     "Full Budget & Hostel Estimates",
-    "Strategic Course Alternatives",
-    "Direct Architect Support Access"
+    "10 Daily Chats for 2 Days (then 5/day)"
   ];
 
   return (
@@ -284,12 +322,12 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
 
                 <div className="mt-8 p-5 bg-white dark:bg-gray-800 rounded-[24px] border border-gray-100 dark:border-gray-700 shadow-sm">
                     <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest mb-1">
-                      {paymentConfig.type === 'pack' ? '5 Full Trials' : 'One-Time Payment'}
+                      {paymentConfig.type === 'pack' ? '5 Full AI Reports' : 'One-Time Payment'}
                     </p>
                     <div className="flex items-baseline gap-1">
                        <span className="text-3xl font-black dark:text-white">₦{paymentConfig.amount}</span>
                        <span className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">
-                         {paymentConfig.type === 'pack' ? ' / 5 Full Uses' : ' / Use'}
+                         {paymentConfig.type === 'pack' ? ' / 5 Full Reports' : ' / Session'}
                        </span>
                     </div>
                 </div>
@@ -297,13 +335,13 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
 
               <div className="md:w-1/2 p-8 md:p-12 flex flex-col justify-between relative">
                 <div className="space-y-5 text-center md:text-left">
-                  {isAdmin && (
+                  {isAdmin && isSignedIn && (
                     <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-2xl">
                       <div className="flex items-center gap-2 text-amber-500 font-bold text-xs uppercase tracking-wider mb-2">
                         <Sparkles size={14} /> Admin Access Detected
                       </div>
                       <p className="text-xs text-gray-600 dark:text-gray-300 mb-3">
-                        Signed in as <strong>{user?.email}</strong>. You have unrestricted access.
+                        Signed in as <strong>{activeEmail}</strong>. You have unrestricted access.
                       </p>
                       <button
                         onClick={handleAdminInstantActivation}
@@ -316,16 +354,19 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
                     </div>
                   )}
 
-                  {!user?.email && (
-                    <div className="space-y-1 text-left">
-                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Your Email for Receipt & Activation</label>
-                      <input
-                        type="email"
-                        placeholder="student@example.com"
-                        value={guestEmail}
-                        onChange={(e) => setGuestEmail(e.target.value)}
-                        className="w-full px-4 py-3 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl text-xs font-bold focus:outline-none focus:border-blue-500 text-slate-800 dark:text-white"
-                      />
+                  {!isSignedIn && (
+                    <div className="p-4 bg-blue-500/10 border border-blue-500/20 rounded-2xl text-left space-y-3">
+                      <p className="text-xs font-bold text-blue-700 dark:text-blue-300">
+                        Sign in with your Google account so your payment and credits bind securely to your profile.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleSignInBeforeCheckout}
+                        disabled={isProcessing}
+                        className="w-full py-3 bg-gray-900 dark:bg-white text-white dark:text-gray-900 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2"
+                      >
+                        <LogIn size={14} /> Sign In with Google
+                      </button>
                     </div>
                   )}
 
@@ -343,7 +384,7 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
                     
                     <button 
                       onClick={handleUpgrade}
-                      disabled={isProcessing}
+                      disabled={isProcessing || !isSignedIn}
                       className="w-full py-4 bg-blue-600 hover:bg-blue-500 text-white rounded-2xl font-black text-sm uppercase tracking-wider shadow-xl shadow-blue-500/30 flex items-center justify-center gap-2 active:scale-95 transition-all disabled:opacity-50"
                     >
                       {isProcessing ? <Loader2 className="animate-spin" size={18} /> : <><CreditCard size={18} /> Pay ₦{paymentConfig.amount} with Flutterwave</>}
@@ -375,7 +416,7 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
                         <div className="flex gap-2">
                           <input
                             type="text"
-                            placeholder="e.g. CAMPUSAI_PROMO"
+                            placeholder="Enter promo code"
                             value={voucherCode}
                             onChange={(e) => setVoucherCode(e.target.value.toUpperCase())}
                             className="flex-1 px-3 py-2 bg-white dark:bg-gray-950 border border-gray-200 dark:border-gray-700 rounded-xl text-xs font-bold tracking-wider uppercase focus:outline-none focus:border-blue-500 text-slate-800 dark:text-white"
@@ -383,7 +424,7 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
                           <button
                             type="button"
                             onClick={handleVoucherRedeem}
-                            disabled={isProcessing}
+                            disabled={isProcessing || !isSignedIn}
                             className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black uppercase tracking-wider rounded-xl transition-all disabled:opacity-50"
                           >
                             {isProcessing ? <Loader2 className="animate-spin" size={14} /> : 'Apply'}
@@ -396,21 +437,23 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
                   <div className="pt-4 border-t border-gray-100 dark:border-gray-800 text-center space-y-2">
                     <button 
                       type="button"
+                      disabled={isProcessing}
                       onClick={async () => {
-                        if (!user?.uid) {
+                        if (!isSignedIn) {
                           setStatusMessage({ type: 'error', text: "Please sign in first to restore access." });
                           return;
                         }
                         setIsProcessing(true);
                         try {
+                          const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
                           const res = await fetch('/api/restore-access', {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ uid: user.uid, email: user.email })
+                            headers,
+                            body: JSON.stringify({})
                           });
                           const data = await res.json();
-                          if (data.success) {
-                            await applyEntitlementLocally(5);
+                          if (res.ok && data.success) {
+                            await refreshAuthoritativeProfile(data.entitlement);
                             setStatusMessage({ type: 'success', text: "Access successfully restored from verified records!" });
                             setTimeout(() => {
                               onClose();
@@ -429,10 +472,10 @@ const ScholarPackModal: React.FC<ScholarPackModalProps> = ({
                       Already Paid? Click Here to Restore Access ⚡
                     </button>
                     <button 
-                      onClick={() => window.open(`https://wa.me/2349169760634?text=Payment Issue. UID: ${user?.uid}`, '_blank')}
+                      onClick={() => window.open(`https://wa.me/2349169760634?text=Payment Issue. UID: ${currentUid}`, '_blank')}
                       className="text-[10px] font-bold text-blue-600 uppercase tracking-widest hover:underline block mx-auto"
                     >
-                      Contact Support (UID: {user?.uid?.substring(0, 8)}...)
+                      Contact Support {currentUid ? `(UID: ${currentUid.substring(0, 8)}...)` : ''}
                     </button>
                   </div>
                 </div>

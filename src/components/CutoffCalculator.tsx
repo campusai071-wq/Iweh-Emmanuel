@@ -16,16 +16,17 @@ import {
   Share2, Calculator, X, ChevronDown, Award, Plus, Info, MessageCircle, AlertCircle,
   Wallet, Crown, MapPin, History, Database, Sliders, ExternalLink, Printer, Upload, Clock, TriangleAlert, FileText, LogIn, CheckCircle2, BookmarkCheck, Zap } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { OLevelGrade } from '../types';
+import { OLevelGrade, ScoringSystem } from '../types';
 import Markdown from 'react-markdown';
 import universityData from '../data/universities';
 import { UNIVERSITIES_DB } from '../data/universityData';
-import { getCourseCutoffInfo, getUniversityCourses, getUniversityScoringSystem, formatStrategyMarkdown, validateMandatorySubjects, validateOlevelRequirements, enforceAdmissionTiers } from '../services/geminiService';
+import { getCourseCutoffInfo, getUniversityCourses, getUniversityScoringSystem, validateMandatorySubjects, validateOlevelRequirements, generateAiAdmissionAnalysis } from '../services/geminiService';
 import {
   getLocalProfile, checkAndIncrementCalculations as checkAndIncrementRequests,
   DAILY_LIMIT, getUserProfile, saveUserProfile, incrementMeritUsage,
-  deductScholarCredit, FREE_GUEST_LIMIT, FREE_USER_LIMIT,
-  checkCalculationsLimit, incrementCalculations
+  FREE_USER_LIMIT,
+  checkCalculationsLimit, incrementCalculations,
+  checkAiAnalysisQuota, consumeAiAnalysisQuota, recordBasicCalculationUsage
 } from '../services/userService';
 import { getGlobalScoringSystem, saveGlobalScoringSystem, saveHistoricalCutoff, logUserActivity, saveCutoffOverride, deleteCutoffOverride, getCutoffOverride, getAllCutoffOverrides, saveCalculationAttempt, saveGlobalCalculationRecord, getCalculationAttempts, getSchoolUgc, addSchoolUgc, likeSchoolUgc, savePredictionRecord, updatePredictionHelpfulness, submitAdmissionOutcome, incrementGlobalCalculationCount } from '../services/dbService';
 import { UI_CUTOFFS_2025_2026, getUIFaculties, getUICutoffByCourse, UI_SESSION, UI_INSTITUTION_NAME } from '../data/uiCutoffs2025_2026';
@@ -42,13 +43,21 @@ import { getOfficialInstitutionCutoff, getOfficialInstitutionProgrammes } from '
 import { findBestCourseMatch, isCourseFuzzyMatch } from '../utils/courseMatcher';
 import { getVerifiedCoursesForCalculator } from '../services/jambInstitutionService';
 import { evaluateCandidateQuota, isStateELDS, isStateInCatchment } from '../utils/quotaMapping';
+import {
+  buildRuleBasedAdmissionReport,
+  calculateCompositeAggregate,
+  calculateOlevelTotalPoints,
+  computeCalibratedAdmissionOutcome,
+  solveReverseTargetScore,
+  RuleBasedAdmissionReport,
+} from '../utils/ruleBasedAdmissionEngine';
 import { trackCalculatorUsed, trackAdmissionAnalysis, trackInstitutionSearch, trackPremiumClick, trackResultSaved } from '../services/analytics';
 import AdUnit from './AdUnit';
 import QuotaModal from './QuotaModal';
 import Testimonials from './Testimonials';
 import { AdmissionChecklist } from './AdmissionChecklist';
-import CalculationAnimation from './CalculationAnimation';
 import SideNewsWidget from './SideNewsWidget';
+import AdmissionReportView from './AdmissionReportView';
 
 const PdfExportModal = React.lazy(() => import('./PdfExportModal'));
 const FileUploadHubModal = React.lazy(() => import('./FileUploadHubModal'));
@@ -153,14 +162,6 @@ const ELDS_STATES = [
 ];
 
 // ─── Types ────────────────────────────────────────────────────────────────────
-
-interface ScoringSystem {
-  hasJamb: boolean;
-  hasPostUtme: boolean;
-  hasOLevel: boolean;
-  explanation: string;
-  formula?: string; // e.g. "JAMB*0.6 + OLevel"
-}
 
 interface SavedProfile {
   id: string;
@@ -1394,77 +1395,63 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
   const handleCalculateDirectAggregate = async (parsedAgg: number) => {
     setDirectAggregateInput(String(parsedAgg));
     setIsAnalysisLoading(true);
+    setAiError(null);
     setAiResult(null);
     setShowResults(true);
     setFeedbackStatus('none');
     setAdmissionStatus('none');
 
-    await new Promise(res => setTimeout(res, 300));
+    await new Promise(res => setTimeout(res, 180));
 
-    const uniName = targetUni || uniSearch || 'University';
-    const courseName = targetCourse || courseSearch || 'Course';
+    const uniName = targetUni?.name || uniSearch || 'University of Lagos';
+    const courseName = targetCourse || courseSearch || 'Computer Science';
+    const directReport = buildRuleBasedAdmissionReport({
+      uniName,
+      courseName,
+      jambScore: 0,
+      postUtmeScore: 0,
+      subjects,
+      jambSubjects: [],
+      stateOfOrigin,
+      scoringSystem: computedScoringSystem,
+      oauScale: oauScoreScale,
+      sittings,
+      directAggregateOverride: parsedAgg,
+      uniCategory: targetUni?.category,
+    });
 
-    const predictionId = `pred_dir_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    const officialCutoffMatch = getOfficialInstitutionCutoff(uniName, courseName, stateOfOrigin);
-    
-    let result: any = null;
-    let enrichedResult: any = null;
-
-    if (officialCutoffMatch) {
-      const officialCutoff = officialCutoffMatch.cutoff;
-      const diff = parseFloat((parsedAgg - officialCutoff).toFixed(2));
-      const baseProb = diff >= 6 ? 96 : diff >= 3 ? 90 : diff >= 0 ? 82 : diff >= -2 ? 65 : diff >= -5 ? 45 : 20;
-      const verdict = diff >= 0 ? "Strong / Above Cut-off" : (diff >= -2.5 ? "Borderline / Competitive Catchment" : "Below Cut-off Line");
-
-      const officialResultPayload = {
-        departmentalCutoff: officialCutoffMatch.departmentalCutoff,
-        cutoff: officialCutoffMatch.departmentalCutoff,
-        cutoffValue: officialCutoff,
-        cutoffIsOfficial: true,
-        cutoffType: 'official_departmental_cutoff',
-        cutoffSource: officialCutoffMatch.cutoffSource,
-        cutoffYear: officialCutoffMatch.cutoffYear,
-        cutoffQuotaUsed: officialCutoffMatch.cutoffQuotaUsed,
-        verdict,
-        probability: baseProb,
-        scoreDiff: diff,
-        detailedStrategy: `### Direct Aggregate Audit (${parsedAgg}%)\n- **Target University:** ${uniName?.name || uniName}\n- **Target Course:** ${courseName}\n- **Verified Verdict:** ${verdict}\n- **Score Margin:** ${diff >= 0 ? `+${diff}% Surplus` : `${diff}% Deficit`} vs official cutoff of ${officialCutoff}%.`,
-        reliability: 'High',
-        isOffered: true,
-        predictionId
-      };
-      if (user) {
-        result = officialResultPayload;
-        enrichedResult = officialResultPayload;
-        setAiResult(enrichedResult);
-      } else {
-        setAiResult(officialResultPayload);
-      }
-    }
-
+    setAiResult(directReport);
+    setTargetAggregateInput(String(directReport.cutoffValue));
     setIsAnalysisLoading(false);
 
+    recordBasicCalculationUsage(user?.uid).catch(() => {});
+    incrementGlobalCalculationCount().catch(() => {});
     savePredictionRecord({
-      predictionId,
+      predictionId: directReport.predictionId,
       userId: user?.uid || 'guest',
       userEmail: user?.email || '',
       userName: user?.displayName || (user ? 'Registered Scholar' : 'Guest Scholar (Direct Aggregate)'),
       isGuest: !user,
-      university: uniName?.name || uniName,
+      university: uniName,
       course: courseName,
       aggregateScore: parsedAgg,
       jambScore: 0,
       postUtmeScore: 0,
       usesPostUtme: false,
       postUtmeNotUsed: true,
-      verdict: result?.verdict || 'Direct Aggregate Audit',
-      confidence: 'High',
-      predictedProbability: result?.probability || 50,
-      departmentalCutoff: result?.departmentalCutoff || '70%',
+      verdict: directReport.verdict,
+      confidence: directReport.reliability,
+      predictedProbability: directReport.probability,
+      departmentalCutoff: directReport.departmentalCutoff,
       stateOfOrigin: stateOfOrigin || '',
+      cutoffIsOfficial: directReport.cutoffIsOfficial,
+      cutoffType: directReport.cutoffType,
+      cutoffSource: directReport.cutoffSource,
+      cutoffQuotaUsed: directReport.cutoffQuotaUsed,
+      scoreDiff: directReport.scoreDiff,
       predictionDate: new Date().toISOString().split('T')[0],
-      detailedStrategy: user ? (result?.detailedStrategy || '') : '',
-      formulaExplanation: 'Direct Aggregate Score Input'
+      detailedStrategy: user ? directReport.detailedStrategy : '',
+      formulaExplanation: 'Direct Aggregate Score Input',
     }).catch(err => console.error("Error saving direct prediction:", err));
   };
 
@@ -1592,6 +1579,9 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
   // ── UI state ──
   const [isSyncing, setIsSyncing] = useState(false);
   const [isAnalysisLoading, setIsAnalysisLoading] = useState(false);
+  const [isAiGenerating, setIsAiGenerating] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiQuotaVersion, setAiQuotaVersion] = useState(0);
   const [aiResult, setAiResult] = useState<any>(null);
   const [showResults, setShowResults] = useState(false);
   const [isCourseDropdownOpen, setIsCourseDropdownOpen] = useState(false);
@@ -2085,9 +2075,9 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
   useEffect(() => {
     const handler = (e: any) => {
       const p = e.detail;
-      // Use meritUsageCount to update usage percent
-      if (!p.is_premium)
-        setUsagePercent(Math.min(100, (p.meritUsageCount / FREE_USER_LIMIT) * 100));
+      if (p && !p.is_premium)
+        setUsagePercent(Math.min(100, ((p.meritUsageCount || 0) / FREE_USER_LIMIT) * 100));
+      setAiQuotaVersion(v => v + 1);
     };
     window.addEventListener('campusai_quota_updated', handler);
     return () => window.removeEventListener('campusai_quota_updated', handler);
@@ -2353,116 +2343,20 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
 
   const reverseCalculationResult = useMemo(() => {
     const targetA = parseFloat(targetAggregateInput);
-    if (isNaN(targetA)) return { valid: false, error: "Please enter a valid target aggregate score." };
-
     const currentJamb = parseFloat(jambScore) || 200;
     const currentPost = parseFloat(postUtmeScore) || 50;
-
-    const system = computedScoringSystem;
-    const normUni = (targetUni?.name || '').toLowerCase();
-    const formula = system?.formula || '';
-
-    const oLPoints = activeOlevelPoints || 0;
-
-    if (normUni.includes('ui') || normUni.includes('uniben') || normUni.includes('uniport') || formula === '50:50') {
-      if (reverseSolveFor === 'jamb') {
-        const requiredJamb = (targetA - (currentPost / 2)) * 8;
-        return {
-          valid: true,
-          solvedVar: 'JAMB UTME Score',
-          requiredValue: Math.round(requiredJamb),
-          maxLimit: 400,
-          formulaText: `JAMB = (Target - (Post-UTME / 2)) * 8`,
-          isAchievable: requiredJamb >= 100 && requiredJamb <= 400,
-          details: `To achieve an aggregate of ${targetA.toFixed(1)} with a Post-UTME score of ${currentPost}/100 at ${targetUni?.name || 'this university'}, you need a minimum JAMB score of ${Math.round(requiredJamb)} / 400.`
-        };
-      } else {
-        const requiredPost = (targetA - (currentJamb / 8)) * 2;
-        return {
-          valid: true,
-          solvedVar: 'Post-UTME Score',
-          requiredValue: Number(requiredPost.toFixed(1)),
-          maxLimit: 100,
-          formulaText: `Post-UTME = (Target - (JAMB / 8)) * 2`,
-          isAchievable: requiredPost >= 0 && requiredPost <= 100,
-          details: `To achieve an aggregate of ${targetA.toFixed(1)} with a JAMB score of ${currentJamb}/400 at ${targetUni?.name || 'this university'}, you need a minimum Post-UTME score of ${requiredPost.toFixed(1)} / 100.`
-        };
-      }
-    } else if (normUni.includes('unilag') || normUni.includes('unilorin') || normUni.includes('futminna') || formula === '50:30:20') {
-      if (reverseSolveFor === 'jamb') {
-        const rem = targetA - (currentPost / 100 * 30) - oLPoints;
-        const requiredJamb = rem * (400 / 50);
-        return {
-          valid: true,
-          solvedVar: 'JAMB UTME Score',
-          requiredValue: Math.round(requiredJamb),
-          maxLimit: 400,
-          formulaText: `JAMB = (Target - (Post-UTME * 0.3) - O'Level) * (400 / 50)`,
-          isAchievable: requiredJamb >= 100 && requiredJamb <= 400,
-          details: `To achieve an aggregate of ${targetA.toFixed(1)} at ${targetUni?.name || 'this university'}, given Post-UTME (${currentPost}) and O'Level points (${oLPoints.toFixed(1)}), you need a JAMB score of ${Math.round(requiredJamb)} / 400.`
-        };
-      } else {
-        const jambPart = (currentJamb / 400) * 50;
-        const rem = targetA - jambPart - oLPoints;
-        const requiredPost = rem * (100 / 30);
-        return {
-          valid: true,
-          solvedVar: 'Post-UTME Score',
-          requiredValue: Number(requiredPost.toFixed(1)),
-          maxLimit: 100,
-          formulaText: `Post-UTME = (Target - (JAMB * 0.125) - O'Level) * (100 / 30)`,
-          isAchievable: requiredPost >= 0 && requiredPost <= 100,
-          details: `To achieve an aggregate of ${targetA.toFixed(1)} at ${targetUni?.name || 'this university'}, given JAMB (${currentJamb}) and O'Level points (${oLPoints.toFixed(1)}), you need a Post-UTME score of ${requiredPost.toFixed(1)} / 100.`
-        };
-      }
-    } else if (normUni.includes('oau') || formula === '50:40:10') {
-      if (reverseSolveFor === 'jamb') {
-        const postVal = currentPost > 40 ? (currentPost / 100 * 40) : currentPost;
-        const rem = targetA - postVal - oLPoints;
-        const requiredJamb = rem * 8;
-        return {
-          valid: true,
-          solvedVar: 'JAMB UTME Score',
-          requiredValue: Math.round(requiredJamb),
-          maxLimit: 400,
-          formulaText: `JAMB = (Target - Post-UTME (out of 40) - O'Level) * 8`,
-          isAchievable: requiredJamb >= 100 && requiredJamb <= 400,
-          details: `To achieve ${targetA.toFixed(1)} at OAU, given Post-UTME (${postVal.toFixed(1)} / 40) and O'Level (${oLPoints.toFixed(1)} / 10), you need JAMB ${Math.round(requiredJamb)} / 400.`
-        };
-      } else {
-        const jambPart = currentJamb / 8;
-        const rem = targetA - jambPart - oLPoints;
-        const requiredPost = rem;
-        return {
-          valid: true,
-          solvedVar: 'Post-UTME Score (out of 40)',
-          requiredValue: Number(requiredPost.toFixed(1)),
-          maxLimit: 40,
-          formulaText: `Post-UTME (out of 40) = Target - (JAMB / 8) - O'Level`,
-          isAchievable: requiredPost >= 0 && requiredPost <= 40,
-          details: `To achieve ${targetA.toFixed(1)} at OAU, given JAMB (${currentJamb}) and O'Level (${oLPoints.toFixed(1)} / 10), you need a Post-UTME score of ${requiredPost.toFixed(1)} / 40 (or ${Math.min(100, Math.max(0, (requiredPost / 40) * 100)).toFixed(1)}%).`
-        };
-      }
-    } else if (normUni.includes('futa') || formula === 'futa_75_25') {
-      const oLevelContrib = oLPoints;
-      const rem = targetA - oLevelContrib;
-      const requiredJamb = rem * (400 / 75);
-      return {
-        valid: true,
-        solvedVar: 'JAMB UTME Score',
-        requiredValue: Math.round(requiredJamb),
-        maxLimit: 400,
-        formulaText: `JAMB = (Target - O'Level Points) * (400 / 75)`,
-        isAchievable: requiredJamb >= 100 && requiredJamb <= 400,
-        details: `To achieve ${targetA.toFixed(1)}% at FUTA given O'Level (${oLPoints.toFixed(1)} / 25 pts), you need a JAMB score of ${Math.round(requiredJamb)} / 400.`
-      };
-    } else {
-      return {
-        valid: false,
-        error: "Reverse planning for this specific institutional formula structure is currently unsupported. Please use the Forward Aggregate Calculator below."
-      };
-    }
-  }, [targetAggregateInput, reverseSolveFor, activeOlevelPoints, postUtmeScore, jambScore, computedScoringSystem, targetUni]);
+    const uniName = targetUni?.name || uniSearch || 'Selected University';
+    return solveReverseTargetScore({
+      targetAggregate: targetA,
+      solveFor: reverseSolveFor,
+      jambScore: currentJamb,
+      postUtmeScore: currentPost,
+      olevelTotalPoints: activeOlevelPoints || 0,
+      uniName,
+      scoringSystem: computedScoringSystem,
+      sittings,
+    });
+  }, [targetAggregateInput, reverseSolveFor, activeOlevelPoints, postUtmeScore, jambScore, computedScoringSystem, targetUni, uniSearch, sittings]);
 
   const isCourseSuspectedNotOffered = useMemo(() => {
     if (isAccreditationWarningDisabled) return false;
@@ -2478,8 +2372,6 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
       return cLower === typedCourseLower || cLower.includes(typedCourseLower) || typedCourseLower.includes(cLower);
     });
 
-    // If we have a course match, check if it's a technology / agriculture university where certain programs are strictly not offered.
-    // E.g., FUTA, FUTO, LAUTECH don't offer Law, etc.
     const uniNameLower = targetUni.name.toLowerCase();
     const isTechOrAgric = uniNameLower.includes("technology") || uniNameLower.includes("agriculture") || uniNameLower.includes("futa") || uniNameLower.includes("futo");
     
@@ -2490,7 +2382,7 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
       ];
       const isForbidden = techAgricForbidden.some(kw => typedCourseLower.includes(kw));
       if (isForbidden) {
-        return true; // Suspected strictly NOT offered at this specialized school!
+        return true;
       }
     }
 
@@ -2513,14 +2405,10 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
       if (prob > 0 && prob <= 1) {
         prob = prob * 100;
       }
-      return Math.min(Math.max(Math.round(prob), 2), 99);
+      return Math.min(Math.max(Math.round(prob), 0), 99);
     }
-    const match = aiResult.cutoff.toString().match(/(\d+(\.\d+)?)/);
-    const cutoff = match ? parseFloat(match[1]) : 70;
-    const diff = aggregateScore - cutoff;
-    const prob = diff >= 0 ? 60 + diff * 4 : 60 + diff * 6;
-    return Math.min(Math.max(Math.round(prob), 5), 98);
-  }, [aiResult, aggregateScore]);
+    return 0;
+  }, [aiResult]);
 
   const candidateQuota = useMemo(() => {
     return evaluateCandidateQuota(targetUni?.name || targetUni?.slug || '', stateOfOrigin || '');
@@ -2535,58 +2423,83 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
     return 'High';
   }, [isAR, isPostUtmePending, computedScoringSystem]);
 
-  const quotaBreakdown = useMemo(() => {
-    if (!aiResult) return null;
-    const text  = aiResult.departmentalCutoff || aiResult.cutoff || '70%';
-    const match = text.toString().match(/(\d+(\.\d+)?)/);
-    const pureMeritCutoff = match ? parseFloat(match[1]) : 70;
-    const discount        = 0;
-    const adjustedCutoff  = pureMeritCutoff;
-    const scoreBuffer     = parseFloat((aggregateScore - adjustedCutoff).toFixed(2));
-    return { pureMeritCutoff, isELDS: isELDSState, isCatchment: isCatchmentState, discount, adjustedCutoff, scoreBuffer };
-  }, [aiResult, isELDSState, isCatchmentState, aggregateScore]);
-
   const simulatedAggregate = useMemo(() => {
     if (!targetUni) return 0;
-    const uniName = targetUni.name;
-    const isFuoye = uniName.toLowerCase().includes('fuoye') || uniName.toLowerCase().includes('oye-ekiti');
-
-    if (isFuoye) {
-      const jambPoints = (simJamb / 400) * 60;
-      const olevelPoints = simOlevelTotal;
-      const sittingBonus = sittings === 1 ? 10 : 6;
-      return parseFloat((jambPoints + olevelPoints + sittingBonus).toFixed(2));
-    }
-
-    let total = calculateAggregateScore(simJamb, simPost, simOlevelTotal, uniName, computedScoringSystem, oauScoreScale);
-
-    if (sittings > 1) total -= 2;
-    return parseFloat(Math.max(0, total).toFixed(2));
-  }, [simJamb, simPost, simOlevelTotal, targetUni, computedScoringSystem, sittings, oauScoreScale]);
+    return calculateCompositeAggregate({
+      jambScore: simJamb,
+      postUtmeScore: simPost,
+      subjects,
+      uniName: targetUni.name,
+      scoringSystem: computedScoringSystem,
+      oauScale: oauScoreScale,
+      sittings,
+      olevelTotalOverride: simOlevelTotal,
+    }).aggregateScore;
+  }, [simJamb, simPost, simOlevelTotal, targetUni, computedScoringSystem, sittings, oauScoreScale, subjects]);
 
   const simulatedProbability = useMemo(() => {
-    const cutoffBase = (quotaBreakdown?.adjustedCutoff || aiResult?.departmentalCutoff || aiResult?.cutoff || 50);
-    const diff = simulatedAggregate - parseFloat(cutoffBase);
-    
-    if (diff >= 15) return 99;
-    if (diff >= 5) return Math.min(95, 80 + Math.floor(diff * 3));
-    if (diff >= 0) return Math.min(80, 65 + Math.floor(diff * 3));
-    if (diff >= -5) return Math.max(30, 45 + Math.floor(diff * 4));
-    return Math.max(5, 20 + Math.floor(diff * 3));
-  }, [simulatedAggregate, quotaBreakdown, aiResult]);
+    const cutoffVal = Number(aiResult?.cutoffValue) || parseFloat(String(aiResult?.departmentalCutoff || aiResult?.cutoff || '60')) || 60;
+    const simOutcome = computeCalibratedAdmissionOutcome({
+      aggregateScore: simulatedAggregate,
+      cutoffValue: cutoffVal,
+      university: targetUni?.name || 'Institution',
+      course: targetCourse || courseSearch || 'Course',
+      quotaLabel: aiResult?.cutoffQuotaUsed || candidateQuota.quotaLabel,
+      cutoffYear: aiResult?.cutoffYear || '2026/2027',
+      isOfficialCutoff: Boolean(aiResult?.cutoffIsOfficial),
+      isDisqualified: false,
+      isOffered: true,
+      isAwaitingResult: false,
+      isPostUtmePending: false,
+      usesPostUtme: computedScoringSystem?.hasPostUtme !== false,
+      jambScore: simJamb,
+      postUtmeScore: simPost,
+      olevelTotalPoints: simOlevelTotal,
+      scoringSystem: computedScoringSystem,
+      sittings,
+    });
+    return simOutcome.probability;
+  }, [simulatedAggregate, aiResult, targetUni, targetCourse, courseSearch, candidateQuota.quotaLabel, computedScoringSystem, simJamb, simPost, simOlevelTotal, sittings]);
 
-  const isLimitedView = useMemo(() => {
-    if (!user) return true;
-    if (user?.is_premium || (user?.scholarCredits || 0) > 0) return false;
-    
-    // We offer 1 completely free full report calculation every single day!
-    const dailyRequests = user?.daily_requests || 0;
-    if (dailyRequests <= 1) return false;
-    
-    // Fallback: lifetime free trial checks
-    if ((user?.meritUsageCount || 0) <= FREE_USER_LIMIT) return false;
-    return true;
-  }, [user, aiResult]);
+  const aiQuota = useMemo(() => {
+    return checkAiAnalysisQuota(user?.uid, user);
+  }, [user, aiQuotaVersion]);
+
+  const normalizedReport = useMemo<RuleBasedAdmissionReport | null>(() => {
+    if (!aiResult) return null;
+    if (aiResult.calculation && aiResult.eligibility && Array.isArray(aiResult.diagnosticStrengths)) {
+      return aiResult as RuleBasedAdmissionReport;
+    }
+    const base = buildRuleBasedAdmissionReport({
+      uniName: targetUni?.name || uniSearch || 'University of Lagos',
+      courseName: targetCourse || courseSearch || 'Computer Science',
+      jambScore: parseFloat(jambScore) || 0,
+      postUtmeScore: parseFloat(postUtmeScore) || 0,
+      subjects,
+      jambSubjects: ['English Language', jambSubject1, jambSubject2, jambSubject3].filter(Boolean),
+      stateOfOrigin,
+      scoringSystem: computedScoringSystem,
+      oauScale: oauScoreScale,
+      sittings,
+      isAwaitingResult: isAR,
+      isPostUtmePending,
+      isDirectEntry,
+      dePoints: parseFloat(dePoints) || 12,
+      directAggregateOverride: calcMode === 'direct' ? aggregateScore : undefined,
+      isCourseSuspectedNotOffered,
+      uniCategory: targetUni?.category,
+    });
+    return {
+      ...base,
+      ...aiResult,
+      calculation: base.calculation,
+      eligibility: base.eligibility,
+      diagnosticStrengths: aiResult.diagnosticStrengths || base.diagnosticStrengths,
+      diagnosticRisks: aiResult.diagnosticRisks || base.diagnosticRisks,
+      actionChecklist: aiResult.actionChecklist || base.actionChecklist,
+      reverseTargets: base.reverseTargets,
+    };
+  }, [aiResult, targetUni, uniSearch, targetCourse, courseSearch, jambScore, postUtmeScore, subjects, jambSubject1, jambSubject2, jambSubject3, stateOfOrigin, computedScoringSystem, oauScoreScale, sittings, isAR, isPostUtmePending, isDirectEntry, dePoints, calcMode, aggregateScore, isCourseSuspectedNotOffered]);
 
   const filteredUnis = useMemo(() => {
     if (!uniSearch) return [];
@@ -2739,17 +2652,9 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
   };
 
   const handleLaunchAudit = async () => {
-    if (!user && calculationCount >= 1) {
-      if (onSignUpRequest) {
-        onSignUpRequest();
-      } else {
-        onLoginRequest?.();
-      }
-      return;
-    }
-    
+    // Tier 1 (Free Forever): guests and free users can ALWAYS perform basic math & rule-based calculations without paywalls or forced signup
     incrementCalculation();
-    await handleLaunchAuditInternal(false, false); 
+    await handleLaunchAuditInternal(false, false);
   };
 
   const handleLaunchAuditInternal = async (forceBypass = false, forceBypassAccreditation = false, overrideUni?: any, overrideCourse?: string) => {
@@ -2898,7 +2803,6 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
 
     const isAllC6 = subjects.every(s => s.grade === 'C6');
     if (isAllC6 && (!computedScoringSystem || computedScoringSystem.hasOLevel) && !forceBypassAccreditation) {
-      // Don't show C6 alert if the institution doesn't even use O-Level grades
       if (computedScoringSystem && computedScoringSystem.hasOLevel === false) {
         // Skip alert
       } else {
@@ -2916,6 +2820,7 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
       setIsCutoffAlertOpen(true);
       return;
     }
+
     if (user && activeUni) {
       saveUserProfile(user.uid, {
         jamb_score: parseFloat(jambScore),
@@ -2924,224 +2829,86 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
         state_of_origin: stateOfOrigin,
       });
     }
-    const guestUsage = parseInt(localStorage.getItem('guest_merit_usage') || '0');
-    if (user) {
-      const { allowed } = await checkCalculationsLimit(user.uid);
-      if (!allowed) { setIsQuotaModalOpen(true); return; }
-    }
-
-    const authUsage  = user?.meritUsageCount || 0;
-    const hasCredits = (user?.scholarCredits || 0) > 0;
 
     setIsAnalysisLoading(true);
+    setAiError(null);
     setAiResult(null);
     setShowResults(true);
     setFeedbackStatus('none');
     setAdmissionStatus('none');
+    setCalcMode('forward');
 
-    const effectiveUsesPostUtme = (!computedScoringSystem || computedScoringSystem.hasPostUtme !== false);
+    const effectiveUsesPostUtme = (!resolvedScoringSystem || resolvedScoringSystem.hasPostUtme !== false);
     const cleanPostUtmeScore = effectiveUsesPostUtme
       ? (isPostUtmePending ? (postUtmeScore && !isNaN(parseFloat(postUtmeScore)) ? parseFloat(postUtmeScore) : 70) : (parseFloat(postUtmeScore) || 0))
       : 0;
-
-    // GA4 Event: calculator_used
-    trackCalculatorUsed({
-      calculator_type: 'jamb_aggregate',
-      university: activeUni.name,
-      course: activeCourse,
-      aggregate_score: aggregateScore,
-      jamb_score: jambScore,
-      post_utme_score: effectiveUsesPostUtme ? postUtmeScore : '0',
-      state_of_origin: stateOfOrigin
-    });
+    const cleanJambList = Array.from(
+      new Set(
+        ['English Language', jambSubject1, jambSubject2, jambSubject3]
+          .flatMap(s => String(s || '').split(/[_,/+]+/))
+          .map(s => String(s || '').trim())
+          .filter(Boolean)
+      )
+    );
 
     try {
-      const formulaText    = resolvedScoringSystem?.explanation || "Pure Academic Formula (JAMB / 4)";
-      const computedDiscount = 0;
-      const predictionId = `pred_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-      let result: any = null;
-      let enrichedResult: any = null;
+      // Smooth UI calculation transition with 0 AI API calls & 0 credit deductions
+      await new Promise(res => setTimeout(res, 220));
 
-      if (user) {
-        // AI Analysis call only for authenticated users
-        result = await getCourseCutoffInfo(
-          activeUni.name, activeCourse, aggregateScore,
-          subjects.map(s => `${s.name}: ${s.grade}`).join(', '),
-          Array.from(
-            new Set(
-              ['English Language', jambSubject1, jambSubject2, jambSubject3]
-                .flatMap(s => String(s || '').split(/[_,\/\+]+/))
-                .map(s => String(s || '').trim())
-                .filter(Boolean)
-            )
-          ),
-          user?.role, isAR, isPostUtmePending && effectiveUsesPostUtme, formulaText,
-          stateOfOrigin, isELDSState, isCatchmentState, computedDiscount,
-          parseFloat(jambScore) || 0,
-          cleanPostUtmeScore
-        );
-        enrichedResult = { ...result, predictionId };
-        setAiResult(enrichedResult);
-      } else {
-        // 0 AI API calls / 0 tokens consumed for guests
-        // Fast UI feedback delay for smooth math calculation
-        await new Promise(res => setTimeout(res, 350));
-        setAiResult(null);
-      }
+      const report = buildRuleBasedAdmissionReport({
+        uniName: activeUni.name,
+        courseName: activeCourse,
+        jambScore: parseFloat(jambScore) || 0,
+        postUtmeScore: cleanPostUtmeScore,
+        subjects,
+        jambSubjects: cleanJambList,
+        stateOfOrigin: stateOfOrigin || candidateQuota.quotaLabel,
+        scoringSystem: resolvedScoringSystem,
+        oauScale: oauScoreScale,
+        sittings,
+        isAwaitingResult: isAR,
+        isPostUtmePending: isPostUtmePending && effectiveUsesPostUtme,
+        isDirectEntry,
+        dePoints: parseFloat(dePoints) || 12,
+        availableCourses,
+        isCourseSuspectedNotOffered,
+        uniCategory: activeUni?.category,
+      });
 
-      // Ensure forward mode is active for full audit
-      setCalcMode('forward');
-
-      // Compute authoritative aggregate directly from active inputs to prevent state lag or direct mode override
-      const rawFreshTotal = calculateAggregateScore(
-        parseFloat(jambScore) || 0,
-        cleanPostUtmeScore,
-        activeOlevelPoints,
-        activeUni.name,
-        resolvedScoringSystem,
-        oauScoreScale
-      ) - (sittings > 1 ? 2 : 0);
-      const authoritativeAggregate = parseFloat(Math.min(100, Math.max(0, rawFreshTotal)).toFixed(2));
-
-      // Deterministically enforce official stamped cutoffs
-      const officialCutoffMatch = getOfficialInstitutionCutoff(targetUni?.name || activeUni.name, activeCourse, stateOfOrigin);
-      if (officialCutoffMatch) {
-        const officialCutoff = officialCutoffMatch.cutoff;
-        const diff = parseFloat((authoritativeAggregate - officialCutoff).toFixed(2));
-        const baseProb = diff >= 6 ? 96 : diff >= 3 ? 90 : diff >= 0 ? 82 : diff >= -2 ? 65 : diff >= -5 ? 45 : 20;
-        const verdict = diff >= 0 ? "Strong / Above Cut-off" : (diff >= -2.5 ? "Borderline / Competitive Catchment" : "Below Cut-off Line");
-
-        const isSurplus = diff >= 0;
-        const detailedStrategyMarkdown = user ? `### 1. Verdict Summary
-- **Verdict Status:** **${verdict}**
-- **Admission Probability:** **${baseProb}%** (${isSurplus ? `Surplus of +${diff}% above departmental benchmark` : `${Math.abs(diff)}% deficit vs departmental benchmark`})
-
-### 2. The Reality Check
-Your calculated aggregate score of **${authoritativeAggregate}%** was audited directly against the official **${officialCutoffMatch.institution}** **${officialCutoffMatch.cutoffQuotaUsed}** departmental cut-off mark of **${officialCutoff}%** for the **${officialCutoffMatch.cutoffYear}** academic session. 
-
-**Official Policy Details:** ${officialCutoffMatch.explanation}
-
-${isSurplus 
-  ? `With a positive margin of **+${diff}%** over the official departmental benchmark, you are in a highly competitive position for admission consideration under the merit/quota system.` 
-  : `Your aggregate score is **${Math.abs(diff)}%** below the official departmental cutoff of **${officialCutoff}%**. While primary merit admission requires caution, remain alert for supplementary lists, catchment adjustments, or change of course options.`}
-
-### 3. Actionable Next Steps
-*   **Monitor Official Portals:** Check your JAMB CAPS portal and the university's official admission screening portal daily for status updates ('Admission in Progress' or 'Approved').
-*   **Verify O'Level Uploads:** Ensure your WAEC/NECO results are correctly uploaded and verified on JAMB CAPS to prevent automatic system disqualification.
-*   **Prepare Backup Options:** If your score is close or slightly below the cutoff, keep a change of course or related department backup ready in case departmental quotas fill up rapidly.` : '';
-
-        const officialResultPayload = {
-          departmentalCutoff: officialCutoffMatch.departmentalCutoff,
-          cutoff: officialCutoffMatch.departmentalCutoff,
-          cutoffValue: officialCutoff,
-          cutoffIsOfficial: true,
-          cutoffType: 'official_departmental_cutoff',
-          cutoffSource: officialCutoffMatch.cutoffSource,
-          cutoffYear: officialCutoffMatch.cutoffYear,
-          cutoffQuotaUsed: officialCutoffMatch.cutoffQuotaUsed,
-          verdict,
-          probability: baseProb,
-          scoreDiff: diff,
-          detailedStrategy: detailedStrategyMarkdown,
-          reliability: 'High',
-          isOffered: true,
-          predictionId
-        };
-
-        result = { ...(result || {}), ...officialResultPayload };
-        enrichedResult = { ...(enrichedResult || {}), ...officialResultPayload };
-        setAiResult(enrichedResult);
-      } else if (!user) {
-        // Guests receive NO AI analysis or strategy - pure aggregate math only
-        result = null;
-        enrichedResult = null;
-        setAiResult(null);
-      }
-
+      const authoritativeAggregate = report.calculation.aggregateScore;
+      setAiResult(report);
+      setTargetAggregateInput(String(report.cutoffValue));
       setShowResults(true);
 
-      // Increment persistent global calculations metric for site analytics
-      incrementGlobalCalculationCount().catch(err => console.error("Error incrementing global calculation count:", err));
+      trackCalculatorUsed({
+        calculator_type: 'jamb_aggregate',
+        university: activeUni.name,
+        course: activeCourse,
+        aggregate_score: authoritativeAggregate,
+        jamb_score: jambScore,
+        post_utme_score: effectiveUsesPostUtme ? postUtmeScore : '0',
+        state_of_origin: stateOfOrigin
+      });
 
-      const olevelsString = subjects.map(s => `${s.name}: ${s.grade}`).join(', ');
-      
-      let finalVerdict = result?.verdict || 'Guest Calculation Audit';
-      let finalProbability = typeof result?.probability === 'number' ? result.probability : 50;
-      let isDisqualified = false;
-      let parsedCutoffVal = officialCutoffMatch ? officialCutoffMatch.cutoff : 55;
-
-      if (result) {
-        // Calculate deterministic values for authenticated users
-        isDisqualified = result.probability === 0 || 
-          (result.verdict && result.verdict.toLowerCase().includes('disqualif')) ||
-          (result.departmentalCutoff === 'N/A' && !result.cutoffIsOfficial) ||
-          result.subjectCombinationValidation?.valid === false;
-
-        const rawCutoffMatch = (result.departmentalCutoff || result.cutoff || '').toString().match(/(\d+(\.\d+)?)/);
-        parsedCutoffVal = rawCutoffMatch ? parseFloat(rawCutoffMatch[1]) : (isDisqualified ? 0 : (officialCutoffMatch ? officialCutoffMatch.cutoff : 55));
-        if (parsedCutoffVal > 100 && (parseFloat(aggregateScore.toString()) || 0) <= 100) {
-          // If a raw JAMB-scale cutoff (e.g. 220) was returned for a 100% aggregate university, scale appropriately
-          parsedCutoffVal = parsedCutoffVal / 4;
-        }
-
-        if (isDisqualified) {
-          finalVerdict = result.verdict || 'Disqualified / Invalid Subject Combination';
-          finalProbability = 0;
-          parsedCutoffVal = 0;
-        } else if (parsedCutoffVal > 0 && !officialCutoffMatch) {
-          const deterministic = enforceAdmissionTiers(
-            parseFloat(aggregateScore.toString()) || 0,
-            parsedCutoffVal,
-            targetUni.name,
-            activeCourse || courseSearch || targetCourse,
-            stateOfOrigin,
-            !!isELDSState,
-            !!isCatchmentState,
-            isAR,
-            isPostUtmePending && effectiveUsesPostUtme,
-            parseFloat(jambScore) || 0,
-            cleanPostUtmeScore,
-            formulaText,
-            olevelsString
-          );
-          if (deterministic?.verdict) finalVerdict = deterministic.verdict;
-          if (typeof deterministic?.probability === 'number') finalProbability = deterministic.probability;
-        } else if (officialCutoffMatch) {
-          finalVerdict = result.verdict;
-          finalProbability = result.probability;
-        }
-
-        const cleanDeptCutoff = isDisqualified ? 'N/A' : (officialCutoffMatch ? officialCutoffMatch.departmentalCutoff : `${Number(parsedCutoffVal.toFixed(2))}%`);
-        result.departmentalCutoff = cleanDeptCutoff;
-        result.cutoff = cleanDeptCutoff;
-        result.cutoffValue = parsedCutoffVal;
-        result.probability = finalProbability;
-        result.verdict = finalVerdict;
-
-        // Absolute consistency guarantee: If the course is accredited or selected from verified list, isOffered is true
-        if (officialCutoffMatch || (availableCourses && availableCourses.length > 0 && availableCourses.some(c => c.toLowerCase().trim() === (activeCourse || '').toLowerCase().trim())) || !isDisqualified) {
-          result.isOffered = true;
-        }
-
-        enrichedResult = { ...result, isOffered: result.isOffered !== false, predictionId };
-        setAiResult(enrichedResult);
-
-        // GA4 Event: admission_analysis
+      if (user) {
         trackAdmissionAnalysis({
-          university: targetUni.name,
-          course: activeCourse || courseSearch || targetCourse,
+          university: activeUni.name,
+          course: activeCourse,
           aggregate_score: authoritativeAggregate,
-          verdict: finalVerdict,
-          probability: finalProbability,
-          is_official_cutoff: !!result.cutoffIsOfficial,
-          cutoff_used: cleanDeptCutoff,
-          quota: result.cutoffQuotaUsed || (isELDSState ? 'ELDS Quota' : (isCatchmentState ? `Catchment Quota (${stateOfOrigin})` : 'National Merit Quota')),
+          verdict: report.verdict,
+          probability: report.probability,
+          is_official_cutoff: report.cutoffIsOfficial,
+          cutoff_used: report.departmentalCutoff,
+          quota: report.cutoffQuotaUsed,
         });
       }
 
-      // Save prediction record for BOTH registered and guest calculations so admin analytics tally matches 100%
+      incrementGlobalCalculationCount().catch(err => console.error("Error incrementing global calculation count:", err));
+      recordBasicCalculationUsage(user?.uid).catch(err => console.error("Error recording basic usage:", err));
+
+      const olevelsString = subjects.map(s => `${s.name}: ${s.grade}`).join(', ');
       savePredictionRecord({
-        predictionId,
+        predictionId: report.predictionId,
         userId: user?.uid || 'guest',
         userEmail: user?.email || '',
         userName: user?.displayName || (user ? 'Registered Scholar' : 'Guest Scholar (Anonymous)'),
@@ -3153,28 +2920,27 @@ ${isSurplus
         postUtmeScore: cleanPostUtmeScore,
         usesPostUtme: effectiveUsesPostUtme,
         postUtmeNotUsed: !effectiveUsesPostUtme,
-        verdict: user ? finalVerdict : 'Guest Calculation (Math Only)',
-        confidence: user ? (result?.reliability || 'High') : 'Basic Math Calculation',
-        predictedProbability: user ? finalProbability : 0,
-        departmentalCutoff: user ? (isDisqualified ? 'N/A' : (result?.departmentalCutoff || (officialCutoffMatch ? officialCutoffMatch.departmentalCutoff : `${Number(parsedCutoffVal.toFixed(2))}%`))) : 'Locked (Guest)',
-        institutionalCutoff: user ? (result?.institutionalCutoff || (officialCutoffMatch ? officialCutoffMatch.institutionalCutoff : '')) : '',
+        verdict: user ? report.verdict : 'Guest Calculation (Math Only)',
+        confidence: user ? report.reliability : 'Basic Math Calculation',
+        predictedProbability: user ? report.probability : 0,
+        departmentalCutoff: user ? report.departmentalCutoff : (report.cutoffIsOfficial ? report.departmentalCutoff : 'Locked (Guest)'),
+        institutionalCutoff: report.institutionalCutoff,
         stateOfOrigin: stateOfOrigin || '',
         isELDSState: !!isELDSState,
         isCatchmentState: !!isCatchmentState,
-        cutoffType: user ? (result?.cutoffType || (result?.cutoffIsOfficial ? 'official_departmental_cutoff' : 'estimated_benchmark')) : 'guest_math_only',
-        cutoffIsOfficial: user ? !!(result?.cutoffIsOfficial || officialCutoffMatch?.cutoffIsOfficial) : false,
-        cutoffSource: user ? (result?.cutoffSource || officialCutoffMatch?.cutoffSource || '') : '',
-        cutoffYear: user ? (result?.cutoffYear || officialCutoffMatch?.cutoffYear || '2026/2027') : '',
-        cutoffQuotaUsed: user ? (result?.cutoffQuotaUsed || (isELDSState ? 'ELDS Quota' : (isCatchmentState ? `Catchment Quota (${stateOfOrigin})` : 'National Merit Quota'))) : 'N/A',
-        scoreDiff: user ? (typeof result?.scoreDiff === 'number' ? result.scoreDiff : (officialCutoffMatch ? parseFloat((authoritativeAggregate - officialCutoffMatch.cutoff).toFixed(2)) : 0)) : 0,
+        cutoffType: user ? report.cutoffType : 'guest_math_only',
+        cutoffIsOfficial: report.cutoffIsOfficial,
+        cutoffSource: report.cutoffSource,
+        cutoffYear: report.cutoffYear,
+        cutoffQuotaUsed: user ? report.cutoffQuotaUsed : 'N/A',
+        scoreDiff: user ? report.scoreDiff : 0,
         predictionDate: new Date().toISOString().split('T')[0],
-        detailedStrategy: user ? (result?.detailedStrategy || '') : '',
-        formulaExplanation: formulaText || '',
+        detailedStrategy: user ? report.detailedStrategy : '',
+        formulaExplanation: report.calculation.formulaExplanation,
         subjects: subjects.map(s => ({ name: s.name, grade: s.grade })),
         olevelsString: olevelsString || ''
       }).catch(err => console.error("Error saving global prediction record:", err));
 
-      // Automatically save this calculation attempt to history with local storage persistence
       const newAttempt: SavedProfile = {
         id: Math.random().toString(36).substring(2, 9),
         uniName: activeUni.name,
@@ -3186,7 +2952,7 @@ ${isSurplus
         isAR,
         isPostUtmePending: effectiveUsesPostUtme ? isPostUtmePending : false,
         timestamp: Date.now(),
-        aiResult: enrichedResult,
+        aiResult: report,
       };
 
       setCalculationAttempts(prev => {
@@ -3194,13 +2960,10 @@ ${isSurplus
         const updated = [newAttempt, ...filtered].slice(0, 10);
         try {
           localStorage.setItem('campusai_calculation_attempts', JSON.stringify(updated));
-        } catch (e) {
-          console.error('Failed to save calculation attempts to localStorage:', e);
-        }
+        } catch {}
         return updated;
       });
 
-      // Save active calculation result to localStorage
       try {
         localStorage.setItem('campusai_last_calculation_result', JSON.stringify({
           uniName: activeUni.name,
@@ -3208,83 +2971,120 @@ ${isSurplus
           jambScore,
           postUtmeScore,
           stateOfOrigin,
-          aggregateScore,
+          aggregateScore: authoritativeAggregate,
           isAR,
           isPostUtmePending,
-          aiResult: result,
+          aiResult: report,
           timestamp: Date.now(),
         }));
-      } catch (e) {}
+      } catch {}
 
-      // Globally log the calculation for admin tracking
-      saveGlobalCalculationRecord(newAttempt, user?.uid).catch(err => 
-        console.error('Failed to log global calculation record:', err)
-      );
-
+      saveGlobalCalculationRecord(newAttempt, user?.uid).catch(() => {});
       if (user) {
-        // Persist to account so it shows up on any device/browser
-        saveCalculationAttempt(user.uid, newAttempt).catch(err =>
-          console.error('Failed to save calculation attempt:', err)
-        );
+        saveCalculationAttempt(user.uid, newAttempt).catch(() => {});
       }
 
-      if (user) {
-        await incrementCalculations(user.uid);
-        await incrementMeritUsage(user.uid);
-        logUserActivity({ 
-          userId: user?.uid || 'guest', 
-          type: 'calculation', 
-          title: 'Admission Audit (Registered)', 
-          description: `Calculated aggregate for ${activeCourse} at ${activeUni.name}`,
-          metadata: {
-            predictionId,
-            userEmail: user?.email || '',
-            userName: user?.displayName || (user ? 'Registered Scholar' : 'Guest Scholar'),
-            isGuest: !user,
-            course: activeCourse,
-            university: activeUni.name,
-            subjects: subjects.map(s => ({ name: s.name, grade: s.grade })),
-            formula: formulaText,
-            computedDiscount: computedDiscount,
-            aggregateScore: authoritativeAggregate,
-            jambScore: jambScore,
-            postUtmeScore: postUtmeScore,
-            verdict: result?.verdict || 'Borderline',
-            hasOLevel: computedScoringSystem?.hasOLevel || false
-          }
-        });
-      } else {
-        localStorage.setItem('guest_merit_usage', (guestUsage + 1).toString());
-        logUserActivity({ 
-          userId: 'guest', 
-          type: 'calculation', 
-          title: 'Admission Audit (Guest)', 
-          description: `Calculated aggregate for ${activeCourse} at ${activeUni.name}`,
-          metadata: {
-            predictionId,
-            userEmail: '',
-            userName: 'Guest Scholar',
-            isGuest: true,
-            course: activeCourse,
-            university: activeUni.name,
-            subjects: subjects.map(s => ({ name: s.name, grade: s.grade })),
-            formula: formulaText,
-            computedDiscount: computedDiscount,
-            aggregateScore: authoritativeAggregate,
-            jambScore: jambScore,
-            postUtmeScore: postUtmeScore,
-            verdict: 'Guest Calculation',
-            hasOLevel: computedScoringSystem?.hasOLevel || false
-          }
-        });
-      }
-      
-      // Only deduct a scholar credit if they have premium credits
-      if (user && hasCredits) {
-        await deductScholarCredit(user.uid);
-      }
+      logUserActivity({
+        userId: user?.uid || 'guest',
+        type: 'calculation',
+        title: user ? 'Admission Audit (Rule-Based)' : 'Free Aggregate Calculation (Guest)',
+        description: `Calculated aggregate for ${activeCourse} at ${activeUni.name}`,
+        metadata: {
+          predictionId: report.predictionId,
+          userEmail: user?.email || '',
+          userName: user?.displayName || 'Guest Scholar',
+          isGuest: !user,
+          course: activeCourse,
+          university: activeUni.name,
+          subjects: subjects.map(s => ({ name: s.name, grade: s.grade })),
+          formula: report.calculation.formulaExplanation,
+          aggregateScore: authoritativeAggregate,
+          jambScore,
+          postUtmeScore,
+          verdict: user ? report.verdict : 'Guest Calculation',
+          hasOLevel: report.calculation.usesOLevel,
+        }
+      });
     } finally {
       setIsAnalysisLoading(false);
+    }
+  };
+
+  const handleRunAiAnalysis = async () => {
+    if (!normalizedReport) return;
+    const quota = checkAiAnalysisQuota(user?.uid, user);
+    if (!user || quota.mode === 'guest') {
+      onLoginRequest?.();
+      return;
+    }
+    if (!quota.allowed) {
+      setIsQuotaModalOpen(true);
+      return;
+    }
+
+    setIsAiGenerating(true);
+    setAiError(null);
+    try {
+      const cleanSubjects = Array.from(
+        new Set(
+          ['English Language', jambSubject1, jambSubject2, jambSubject3]
+            .flatMap(s => String(s || '').split(/[_,/+]+/))
+            .map(s => String(s || '').trim())
+            .filter(Boolean)
+        )
+      );
+      const olevelsString = subjects.map(s => `${s.name}: ${s.grade}`).join(', ');
+      const effectiveUsesPostUtme = normalizedReport.calculation.usesPostUtme;
+      const cleanPost = effectiveUsesPostUtme
+        ? (isPostUtmePending ? (postUtmeScore && !isNaN(parseFloat(postUtmeScore)) ? parseFloat(postUtmeScore) : 70) : (parseFloat(postUtmeScore) || 0))
+        : 0;
+
+      const enriched = await generateAiAdmissionAnalysis(normalizedReport, {
+        oLevels: olevelsString,
+        jambSubjects: cleanSubjects,
+        role: user?.role,
+        isAwaitingResult: isAR,
+        isPostUtmePending: isPostUtmePending && effectiveUsesPostUtme,
+        jambScore: parseFloat(jambScore) || 0,
+        postUtmeScore: cleanPost,
+        olevelPoints: normalizedReport.calculation.olevelTotalPoints,
+        isPremiumTier: quota.mode === 'scholar_credit' || (user?.scholarCredits || 0) > 0,
+      });
+
+      // Only consume quota AFTER the AI analysis succeeds cleanly
+      await consumeAiAnalysisQuota(user.uid, user);
+      setAiQuotaVersion(v => v + 1);
+      setAiResult(enriched);
+
+      // Persist upgraded AI report snapshot to local & account history
+      try {
+        const lastRaw = localStorage.getItem('campusai_last_calculation_result');
+        if (lastRaw) {
+          const parsedLast = JSON.parse(lastRaw);
+          parsedLast.aiResult = enriched;
+          localStorage.setItem('campusai_last_calculation_result', JSON.stringify(parsedLast));
+        }
+      } catch {}
+
+      logUserActivity({
+        userId: user.uid,
+        type: 'calculation',
+        title: 'AI Admission Analysis Generated',
+        description: `Generated cohesive AI strategy (${quota.mode}) for ${enriched.course} at ${enriched.university}`,
+        metadata: {
+          predictionId: enriched.predictionId,
+          tier: enriched.aiTierUsed,
+          probability: enriched.probability,
+          cutoff: enriched.departmentalCutoff,
+        },
+      });
+    } catch (err: any) {
+      console.error('On-demand AI analysis failed:', err);
+      setAiError(
+        err?.message || 'AI analysis is temporarily busy. Your rule-based report stays intact and no quota was used.'
+      );
+    } finally {
+      setIsAiGenerating(false);
     }
   };
 
@@ -5171,1893 +4971,139 @@ ${isSurplus
         <div className="w-full">
           <AnimatePresence mode="wait">
             {showResults ? (
-              <motion.div key="results" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }} className="flex flex-col space-y-8">
-
-                {/* Main result card */}
-                <div className="bg-white/5 border border-white/10 rounded-[32px] p-8 md:p-10 relative overflow-hidden">
-                  <button onClick={() => setShowResults(false)} className="absolute top-4 right-4 p-2 bg-white/10 rounded-full hover:bg-white/20 transition-all">
-                    <X size={16} />
-                  </button>
-
-                  {/* Admission Snapshot Card ALWAYS VISIBLE */}
-                  <div className="mb-6 p-5 bg-black/40 rounded-[20px] border border-white/5 shadow-inner">
-                    <h4 className="text-[10px] font-black uppercase tracking-widest text-gray-400 mb-4 flex items-center gap-2">
-                      <Activity size={12} className="text-blue-400" /> Admission Snapshot
-                    </h4>
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                      <div>
-                        <p className="text-[9px] font-black uppercase text-gray-500 tracking-widest">Institution</p>
-                        <p className="text-xs md:text-sm font-bold text-white mt-1 truncate">{targetUni?.name}</p>
-                      </div>
-                      <div>
-                        <p className="text-[9px] font-black uppercase text-gray-500 tracking-widest">Course</p>
-                        <p className="text-xs md:text-sm font-bold text-white mt-1 truncate">{courseSearch || targetCourse}</p>
-                      </div>
-                      <div>
-                        <p className="text-[9px] font-black uppercase text-gray-500 tracking-widest">{(isAR || isPostUtmePending) ? 'Projected' : 'Aggregate'}</p>
-                        <p className="text-lg md:text-xl font-black text-emerald-400 mt-1">{aggregateScore}%</p>
-                      </div>
-                      <div>
-                        <p className="text-[9px] font-black uppercase text-gray-500 tracking-widest">Quota</p>
-                        <p className="text-xs md:text-sm font-bold text-purple-400 mt-1">{stateOfOrigin || 'General'}</p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {isAnalysisLoading ? (
-                     <div className="flex flex-col items-center justify-center py-10 space-y-6">
-                        <CalculationAnimation />
-                        <span className="text-sm font-bold text-gray-400 animate-pulse font-mono uppercase tracking-wider">Analyzing Admission Chances...</span>
-                     </div>
-                  ) : !user ? (
-                    /* GUEST VIEW: Aggregate Math Summary + High-Converting Sign-In Gate */
-                      <div className="space-y-6 mt-4">
-                        {/* Formula & Calculation Breakdown Card */}
-                        <div className="p-5 bg-black/40 rounded-2xl border border-white/10 text-left space-y-4 shadow-xl">
-                          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
-                            <div className="flex items-center gap-2">
-                              <Calculator size={16} className="text-emerald-400" />
-                              <span className="text-xs font-black uppercase tracking-wider text-white">
-                                Aggregate Score Formula Breakdown
-                              </span>
-                            </div>
-                            <span className="px-2.5 py-1 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded-md font-black text-[9px] uppercase tracking-wider flex items-center gap-1">
-                              <Check size={10} /> Verified Math Exact
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-                            {/* UTME Score Contribution */}
-                            <div className="p-3.5 bg-white/[0.02] border border-white/5 rounded-xl">
-                              <p className="text-[9px] font-extrabold uppercase tracking-wider text-gray-400">JAMB UTME (400)</p>
-                              <p className="text-lg font-black text-white mt-0.5">{jambScore || '0'}<span className="text-xs text-gray-500 font-normal"> / 400</span></p>
-                              <p className="text-[9px] text-gray-400 mt-1 font-medium leading-tight">
-                                {computedScoringSystem?.hasPostUtme ? 'Scaled to 50% ratio' : 'Scaled to institutional weight'}
-                              </p>
-                            </div>
-
-                            {/* Post-UTME / Screening Score Contribution */}
-                            <div className="p-3.5 bg-white/[0.02] border border-white/5 rounded-xl">
-                              <p className="text-[9px] font-extrabold uppercase tracking-wider text-gray-400">Post-UTME / Screening</p>
-                              <p className="text-lg font-black text-white mt-0.5">
-                                {(!computedScoringSystem || computedScoringSystem.hasPostUtme !== false) ? (
-                                  <>
-                                    {isPostUtmePending ? 'Pending' : (postUtmeScore ? `${postUtmeScore}` : '0')}
-                                    <span className="text-xs text-gray-500 font-normal">{isPostUtmePending ? ' (Projected)' : (isOau ? ' / 40' : ' / 100')}</span>
-                                  </>
-                                ) : (
-                                  <span className="text-xs font-semibold text-gray-400">Not used</span>
-                                )}
-                              </p>
-                              <p className="text-[9px] text-gray-400 mt-1 font-medium leading-tight">
-                                {(!computedScoringSystem || computedScoringSystem.hasPostUtme !== false)
-                                  ? (isOau ? 'OAU 40% direct contribution (40 marks max)' : 'Institutional screening contribution')
-                                  : 'Not used in aggregate calculation'}
-                              </p>
-                            </div>
-
-                            {/* Calculated Total Aggregate */}
-                            <div className="p-3.5 bg-emerald-500/5 border border-emerald-500/20 rounded-xl sm:col-span-2 md:col-span-1">
-                              <p className="text-[9px] font-extrabold uppercase tracking-wider text-emerald-400">Total Calculated Aggregate</p>
-                              <p className="text-xl font-black text-emerald-400 mt-0.5">{aggregateScore}%</p>
-                              <p className="text-[9px] text-emerald-300/80 mt-1 font-medium leading-tight truncate">
-                                {computedScoringSystem?.explanation || "Standard Institutional Scoring Formula"}
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="p-3 bg-white/[0.02] rounded-xl border border-white/5 text-[9.5px] text-gray-300 flex items-start gap-2">
-                            <Info size={14} className="text-blue-400 shrink-0 mt-0.5" />
-                            <span>
-                              <strong>Scoring Formula:</strong> {computedScoringSystem?.explanation || "Pure Academic Formula (JAMB / 4)."}
-                            </span>
-                          </div>
-
-                          {/* Official Stamped Departmental Benchmark (Public Verifiable Audit) */}
-                          {aiResult && (aiResult.cutoff || aiResult.departmentalCutoff) && (
-                            <div className="p-4 bg-gradient-to-r from-amber-500/10 via-emerald-500/10 to-blue-500/10 border border-amber-500/30 rounded-2xl space-y-3">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="px-2.5 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-full font-black text-[9px] uppercase tracking-wider flex items-center gap-1">
-                                  <CheckCircle2 size={11} className="text-emerald-400" />
-                                  {aiResult.cutoffIsOfficial ? 'Official Approved Benchmark' : 'Institutional Baseline'}
-                                </span>
-                                <span className="text-[10px] font-bold text-gray-300">
-                                  {aiResult.cutoffQuotaUsed || (stateOfOrigin ? `${stateOfOrigin} Quota` : 'National Merit Quota')}
-                                </span>
-                              </div>
-
-                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-1">
-                                <div className="p-2.5 bg-black/40 border border-white/5 rounded-xl">
-                                  <span className="text-[8px] font-black uppercase tracking-wider text-gray-400 block">Departmental Cut-Off</span>
-                                  <span className="text-base font-black text-amber-400 font-mono mt-0.5 block">
-                                    {aiResult.departmentalCutoff || `${aiResult.cutoff}%`}
-                                  </span>
-                                </div>
-                                <div className="p-2.5 bg-black/40 border border-white/5 rounded-xl">
-                                  <span className="text-[8px] font-black uppercase tracking-wider text-gray-400 block">Your Margin (Δ)</span>
-                                  <span className={`text-base font-black font-mono mt-0.5 block ${(aiResult.scoreDiff ?? (aggregateScore - (parseFloat(aiResult.cutoff) || 0))) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                    {(aiResult.scoreDiff ?? (aggregateScore - (parseFloat(aiResult.cutoff) || 0))) >= 0 ? '+' : ''}
-                                    {Number((aiResult.scoreDiff ?? (aggregateScore - (parseFloat(aiResult.cutoff) || 0)))).toFixed(2)}%
-                                  </span>
-                                </div>
-                                <div className="p-2.5 bg-black/40 border border-white/5 rounded-xl col-span-2 sm:col-span-1">
-                                  <span className="text-[8px] font-black uppercase tracking-wider text-gray-400 block">Calibrated Probability</span>
-                                  <span className="text-base font-black text-cyan-400 font-mono mt-0.5 block">
-                                    {aiResult.probability}% ({aiResult.verdict || (aggregateScore >= (parseFloat(aiResult.cutoff) || 0) ? 'Strong' : 'Borderline')})
-                                  </span>
-                                </div>
-                              </div>
-
-                              {aiResult.cutoffSource && (
-                                <div className="space-y-2 border-t border-white/5 pt-2">
-                                  <p className="text-[8.5px] text-gray-400 flex items-center gap-1.5">
-                                    <Database size={11} className="text-amber-400 shrink-0" />
-                                    <span>Source: <strong className="text-gray-300">{aiResult.cutoffSource}</strong> ({aiResult.cutoffYear || '2026/2027'})</span>
-                                  </p>
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <a
-                                      href="https://ibass.jamb.gov.ng"
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="px-2.5 py-1 bg-blue-500/20 hover:bg-blue-500/30 text-blue-300 border border-blue-500/30 rounded-lg text-[9px] font-bold flex items-center gap-1 transition-all"
-                                    >
-                                      <ExternalLink size={10} /> Verify on JAMB IBASS
-                                    </a>
-                                    <a
-                                      href="https://www.jamb.gov.ng"
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="px-2.5 py-1 bg-purple-500/20 hover:bg-purple-500/30 text-purple-300 border border-purple-500/30 rounded-lg text-[9px] font-bold flex items-center gap-1 transition-all"
-                                    >
-                                      <ExternalLink size={10} /> Official University Portal
-                                    </a>
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Primary Gated Callout / Sign In Prompt */}
-                        <div className="p-6 md:p-8 bg-gradient-to-b from-blue-900/30 via-black/60 to-purple-950/30 border-2 border-blue-500/30 rounded-[28px] text-left shadow-2xl relative overflow-hidden">
-                          <div className="absolute top-0 right-0 w-64 h-64 bg-blue-500/10 rounded-full blur-3xl -mr-16 -mt-16 pointer-events-none" />
-                          <div className="absolute bottom-0 left-0 w-64 h-64 bg-purple-500/10 rounded-full blur-3xl -ml-16 -mb-16 pointer-events-none" />
-
-                          <div className="relative z-10 space-y-5">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="px-3 py-1 bg-blue-500/20 text-blue-300 border border-blue-500/30 rounded-full font-black text-[9px] uppercase tracking-widest flex items-center gap-1.5 shadow-sm">
-                                <Lock size={11} className="text-blue-400" /> Guest Scholar • Full Analysis Gated
-                              </span>
-                              <span className="text-[9.5px] font-bold text-gray-400">
-                                Target: <strong className="text-white">{targetUni?.name}</strong>
-                              </span>
-                            </div>
-
-                            <div>
-                              <h3 className="text-xl md:text-2xl font-black text-white tracking-tight">
-                                Get Full Admission Analysis & Strategy
-                              </h3>
-                              <p className="text-xs md:text-sm text-gray-300 mt-2 leading-relaxed">
-                                Your aggregate score of <strong className="text-emerald-400">{aggregateScore}%</strong> has been calculated! To get your full admission analysis, official departmental cut-off benchmarks, and AI admission strategy, log in below:
-                              </p>
-                            </div>
-
-                            {/* Feature Highlights Grid */}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-                              <div className="p-3.5 bg-white/[0.04] border border-white/10 rounded-xl flex items-start gap-2.5">
-                                <div className="p-1.5 bg-blue-500/20 text-blue-400 rounded-lg shrink-0 mt-0.5">
-                                  <ShieldCheck size={14} />
-                                </div>
-                                <div>
-                                  <p className="text-xs font-bold text-white">Official Cut-Off Benchmark</p>
-                                  <p className="text-[10px] text-gray-400 mt-0.5 leading-snug">
-                                    Compare your {aggregateScore}% directly against merit, catchment, and ELDS cutoffs.
-                                  </p>
-                                </div>
-                              </div>
-
-                              <div className="p-3.5 bg-white/[0.04] border border-white/10 rounded-xl flex items-start gap-2.5">
-                                <div className="p-1.5 bg-emerald-500/20 text-emerald-400 rounded-lg shrink-0 mt-0.5">
-                                  <Sparkles size={14} />
-                                </div>
-                                <div>
-                                  <p className="text-xs font-bold text-white">Admission Probability & Gauge</p>
-                                  <p className="text-[10px] text-gray-400 mt-0.5 leading-snug">
-                                    Detailed chance forecast (Strong, Competitive, or Borderline) with score margin.
-                                  </p>
-                                </div>
-                              </div>
-
-                              <div className="p-3.5 bg-white/[0.04] border border-white/10 rounded-xl flex items-start gap-2.5">
-                                <div className="p-1.5 bg-purple-500/20 text-purple-400 rounded-lg shrink-0 mt-0.5">
-                                  <Brain size={14} />
-                                </div>
-                                <div>
-                                  <p className="text-xs font-bold text-white">AI Strategy & Action Plan</p>
-                                  <p className="text-[10px] text-gray-400 mt-0.5 leading-snug">
-                                    Custom step-by-step checklist, JAMB CAPS transfer tactics, and screening prep.
-                                  </p>
-                                </div>
-                              </div>
-
-                              <div className="p-3.5 bg-white/[0.04] border border-white/10 rounded-xl flex items-start gap-2.5">
-                                <div className="p-1.5 bg-cyan-500/20 text-cyan-400 rounded-lg shrink-0 mt-0.5">
-                                  <FileText size={14} />
-                                </div>
-                                <div>
-                                  <p className="text-xs font-bold text-white">Result Slip PDF / Image Export</p>
-                                  <p className="text-[10px] text-gray-400 mt-0.5 leading-snug">
-                                    Export, print, and save your official verified admission calculation slip.
-                                  </p>
-                                </div>
-                              </div>
-                            </div>
-
-                            {/* CTA Button */}
-                            <div className="pt-3 space-y-3">
-                              <button
-                                onClick={onLoginRequest}
-                                className="w-full py-4 bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 hover:from-blue-500 hover:via-indigo-500 hover:to-purple-500 text-white font-black text-xs md:text-sm uppercase tracking-wider rounded-2xl flex items-center justify-center gap-2.5 shadow-xl shadow-blue-500/25 active:scale-[0.98] transition-all cursor-pointer"
-                              >
-                                <LogIn size={18} /> Log In to Get Full Analysis (100% Free)
-                              </button>
-
-                              <p className="text-center text-[10px] text-gray-400 font-medium flex items-center justify-center gap-1.5">
-                                <span>✨ 1-Click Google Sign In</span>
-                                <span>•</span>
-                                <span>Free for Nigerian Scholars</span>
-                                <span>•</span>
-                                <span>Save calculation history</span>
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Blurred Teaser Silhouette */}
-                        <div className="relative rounded-2xl overflow-hidden border border-white/5 opacity-40 select-none pointer-events-none filter blur-[2px]">
-                          <div className="p-5 bg-black/40 space-y-4">
-                            <div className="h-6 bg-white/10 rounded-lg w-1/3 mx-auto"></div>
-                            <div className="h-28 bg-white/5 rounded-xl"></div>
-                            <div className="grid grid-cols-3 gap-3">
-                              <div className="h-20 bg-white/5 rounded-xl"></div>
-                              <div className="h-20 bg-white/5 rounded-xl"></div>
-                              <div className="h-20 bg-white/5 rounded-xl"></div>
-                            </div>
-                            <div className="h-24 bg-white/5 rounded-xl"></div>
-                          </div>
-                        </div>
-                      </div>
-                    ) : aiResult ? (() => {
-                      let chanceLevel = '🔴 Unlikely';
-                      let chanceColor = 'text-red-500';
-                      let chanceBg = 'bg-red-500/10 border-red-500/20';
-
-                      if (admissionProbability >= 75) {
-                        chanceLevel = '🟢 Strong Chance';
-                        chanceColor = 'text-emerald-500';
-                        chanceBg = 'bg-emerald-500/10 border-emerald-500/20';
-                      } else if (admissionProbability >= 50) {
-                        chanceLevel = '🟡 Competitive';
-                        chanceColor = 'text-amber-400';
-                        chanceBg = 'bg-amber-500/10 border-amber-500/20';
-                      } else if (admissionProbability >= 30) {
-                        chanceLevel = '🟠 Borderline';
-                        chanceColor = 'text-orange-500';
-                        chanceBg = 'bg-orange-500/10 border-orange-500/20';
-                      }
-
-                      if (aiResult.isOffered === false) {
-                        chanceLevel = '🔴 Not Accredited';
-                        chanceColor = 'text-red-500';
-                        chanceBg = 'bg-red-500/10 border-red-500/20';
-                      }
-
-                      return (
-                        <>
-                          <div className="flex flex-col items-center mb-8">
-                            <div className={`px-6 py-2.5 rounded-full border mb-6 font-black text-sm md:text-base uppercase tracking-widest flex items-center justify-center ${chanceBg} ${chanceColor} shadow-lg`}>
-                               {chanceLevel}
-                            </div>
-                            
-                            {/* Transfer / Change of Course Awareness */}
-                          {(admissionProbability < 50 || aiResult.isOffered === false) && (
-                            <div className="w-full mb-6 p-4 bg-blue-500/10 border border-blue-500/20 rounded-2xl flex items-start gap-3">
-                              <Info size={20} className="text-blue-400 shrink-0 mt-0.5" />
-                              <div className="text-left">
-                                <h4 className="text-xs font-black text-blue-100 uppercase tracking-wider mb-1">Information on Transfers/Change of Course</h4>
-                                <p className="text-[10px] text-blue-200/80 leading-relaxed">
-                                  Please note that admission is not guaranteed based on cutoff scores alone. Many universities have policies regarding <strong>change of course</strong> or <strong>transfers</strong> into related programs that have remaining availability if a student does not meet the primary cutoff. We recommend checking the university's official admissions portal or contacting the admissions office directly to inquire about their specific policies for your program of interest.
-                                </p>
-                              </div>
-                            </div>
-                          )}
-                          
-                          <ProbabilityGauge probability={aiResult.isOffered === false ? 0 : admissionProbability} />
-                          </div>
-
-                          <div className="my-8">
-                            <AdUnit type="billboard" placement="calculator" />
-                          </div>
-
-                          {/* 3-Pillar Verification & Model Audit Matrix */}
-                          <div className="w-full my-4 p-4.5 bg-black/40 rounded-2xl border border-white/10 text-left space-y-4 shadow-xl">
-                            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
-                              <div className="flex items-center gap-2">
-                                <ShieldCheck size={16} className="text-emerald-400" />
-                                <span className="text-xs font-black uppercase tracking-wider text-white">
-                                  Verification & Ground Truth Audit
-                                </span>
-                              </div>
-                              <span className="text-[10px] font-mono text-gray-400">
-                                Quota: <span className="font-bold text-white">{aiResult.cutoffQuotaUsed || candidateQuota.quotaLabel}</span>
-                              </span>
-                            </div>
-
-                            {/* 3 Independent Pillars */}
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                              {/* Pillar 1: Cutoff Ground Truth */}
-                              <div className="p-3.5 bg-white/[0.02] border border-white/5 rounded-xl flex flex-col justify-between">
-                                <div>
-                                  <div className="flex items-center justify-between gap-1 mb-2">
-                                    <span className="text-[9px] font-extrabold uppercase tracking-wider text-gray-400">1. Cutoff Benchmark</span>
-                                    {aiResult.cutoffIsOfficial || (targetUni && (targetUni.name.includes('Ibadan') || targetUni.name.toLowerCase() === 'ui')) ? (
-                                      <span className="px-2 py-0.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded-md font-black text-[8.5px] flex items-center gap-1">
-                                        <Check size={10} /> Official High
-                                      </span>
-                                    ) : (
-                                      <span className="px-2 py-0.5 bg-amber-500/10 text-amber-400 border border-amber-500/20 rounded-md font-black text-[8.5px]">
-                                        Historical Est.
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-lg font-black text-white">
-                                    {aiResult.cutoffValue ? `${aiResult.cutoffValue}%` : (aiResult.departmentalCutoff || aiResult.cutoff || 'N/A')}
-                                  </p>
-                                  <p className="text-[9.5px] text-gray-400 mt-1 font-medium leading-tight">
-                                    {aiResult.cutoffSource || (targetUni?.name.includes('Ibadan') ? 'Official UI 2026/2026 Senate Release' : 'Historical Departmental Benchmark')}
-                                  </p>
-                                </div>
-                                <div className="mt-3 pt-2 border-t border-white/5 text-[9px] font-mono text-emerald-400/90 flex items-center gap-1 font-bold">
-                                  <span>Cutoff Confidence: {aiResult.cutoffIsOfficial ? 'Verified High ✅' : 'Historical Est. 🟡'}</span>
-                                </div>
-                              </div>
-
-                              {/* Pillar 2: Aggregate Calculation */}
-                              <div className="p-3.5 bg-white/[0.02] border border-white/5 rounded-xl flex flex-col justify-between">
-                                <div>
-                                  <div className="flex items-center justify-between gap-1 mb-2">
-                                    <span className="text-[9px] font-extrabold uppercase tracking-wider text-gray-400">2. Aggregate Math</span>
-                                    <span className="px-2 py-0.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded-md font-black text-[8.5px] flex items-center gap-1">
-                                      <Check size={10} /> Verified Exact
-                                    </span>
-                                  </div>
-                                  <p className="text-lg font-black text-emerald-400">
-                                    {aggregateScore}%
-                                  </p>
-                                  <p className="text-[9.5px] text-gray-400 mt-1 font-medium leading-tight">
-                                    {computedScoringSystem?.explanation || "Official 50% JAMB + 50% Post-UTME Ratio"}
-                                  </p>
-                                </div>
-                                <div className="mt-3 pt-2 border-t border-white/5 text-[9px] font-mono text-emerald-400/90 flex items-center gap-1 font-bold">
-                                  <span>Calculation: Verified Math ✅</span>
-                                </div>
-                              </div>
-
-                              {/* Pillar 3: Admission Probability */}
-                              <div className="p-3.5 bg-white/[0.02] border border-blue-500/20 rounded-xl flex flex-col justify-between">
-                                <div>
-                                  <div className="flex items-center justify-between gap-1 mb-2">
-                                    <span className="text-[9px] font-extrabold uppercase tracking-wider text-gray-400">3. Probability (CampusAI Model Estimate)</span>
-                                    <span className="px-2 py-0.5 bg-blue-500/10 text-cyan-400 border border-blue-500/20 rounded-md font-black text-[8.5px] flex items-center gap-1">
-                                      <Sparkles size={10} /> Model Estimate
-                                    </span>
-                                  </div>
-                                  <div className="flex items-baseline gap-2">
-                                    <p className="text-base font-black text-cyan-400">
-                                      {aiResult.isOffered === false ? 0 : admissionProbability}% — CampusAI Model Estimate
-                                    </p>
-                                    {(() => {
-                                      const cVal = parseFloat(String(aiResult.cutoffValue || aiResult.departmentalCutoff || '0').replace(/[^0-9.]/g, ''));
-                                      const aggVal = parseFloat(aggregateScore.toString()) || 0;
-                                      const diff = cVal > 0 ? (aggVal - cVal) : 0;
-                                      const isSurplus = diff >= 0;
-                                      return (
-                                        <span className={`text-[10px] font-bold ${isSurplus ? 'text-emerald-400' : diff >= -1.5 ? 'text-amber-400' : 'text-red-400'}`}>
-                                          ({isSurplus ? `+${diff.toFixed(2)}%` : `${diff.toFixed(2)}%`})
-                                        </span>
-                                      );
-                                    })()}
-                                  </div>
-                                  <p className="text-[9.5px] text-gray-400 mt-1 font-medium leading-tight">
-                                    Statistical model forecast based on score margin vs applicant distribution. Not an official university probability.
-                                  </p>
-                                </div>
-                                <div className="mt-3 pt-2 border-t border-white/5 text-[9px] font-mono text-cyan-400/90 flex items-center gap-1 font-bold">
-                                  <span>Probability: CampusAI Model Estimate ⚠️</span>
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="mt-3 flex flex-wrap items-center justify-center sm:justify-start gap-2 mb-6">
-                            <div className="p-2 bg-blue-500/5 rounded-lg border border-blue-500/10 inline-flex items-center gap-1.5">
-                              {aiResult.isOffered === false
-                                ? <><X size={10} className="text-red-400" /><span className="text-[8px] font-black text-red-400 uppercase tracking-widest">Course Not Accredited</span></>
-                                : <><ShieldCheck size={10} className="text-blue-400" /><span className="text-[8px] font-black text-blue-400 uppercase tracking-widest">Deterministic Engine Verified</span></>}
-                            </div>
-                            {user?.scholarCredits > 0 && (
-                              <div className="p-2 bg-amber-500/5 rounded-lg border border-amber-500/10 inline-flex items-center gap-1.5">
-                                <Crown size={10} className="text-amber-500" />
-                                <span className="text-[8px] font-black text-amber-500 uppercase tracking-widest">{user.scholarCredits} Premium Trials Left</span>
-                              </div>
-                            )}
-                          </div>
-
-                          {/* Non-intrusive Save Results & Admission Checklist Conversion Card */}
-                          <div className="w-full my-5 p-5 rounded-2xl bg-gradient-to-r from-blue-950/60 via-slate-900/80 to-indigo-950/60 border border-cyan-500/30 shadow-xl text-left flex flex-col sm:flex-row items-center justify-between gap-4">
-                            <div className="space-y-1">
-                              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-cyan-400/10 text-cyan-300 border border-cyan-400/20 text-[9px] font-black uppercase tracking-wider">
-                                <BookmarkCheck size={11} />
-                                <span>Save My Results & Checklist</span>
-                              </div>
-                              <h4 className="text-sm font-black text-white">
-                                Save my results and admission checklist
-                              </h4>
-                              <p className="text-[11px] text-gray-300 leading-relaxed max-w-xl">
-                                Pin this composite aggregate calculation, historical cutoff margin, and official Post-UTME screening requirements to your free student workspace.
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const activeCourseName = targetCourse || courseSearch || 'General';
-                                trackResultSaved({ 
-                                  tool_name: 'aggregate_calculator', 
-                                  result_id: aiResult.predictionId || targetUni?.id || 'calc_result',
-                                  institution: targetUni?.name,
-                                  course: activeCourseName
-                                });
-                                if (!user) {
-                                  onLoginRequest?.();
-                                } else {
-                                  setIsPdfExportModalOpen(true);
-                                }
-                              }}
-                              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-md shadow-cyan-500/20 transition-all shrink-0 cursor-pointer"
-                            >
-                              <BookmarkCheck size={15} />
-                              <span>Save my results & checklist</span>
-                            </button>
-                          </div>
-
-                        {/* Export & Upload Action Bar */}
-                        <div className="flex items-center gap-3 my-6 pt-5 border-t border-white/10 flex-wrap justify-center sm:justify-start">
-                          <button
-                            onClick={() => setIsPdfExportModalOpen(true)}
-                            className="px-5 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-[11px] uppercase tracking-wider rounded-xl flex items-center gap-2 transition-all shadow-lg shadow-blue-500/20 active:scale-95"
-                          >
-                            <FileText size={16} /> Export Result Slip (PDF / Image)
-                          </button>
-                          <button
-                            onClick={() => setIsUploadHubModalOpen(true)}
-                            className="px-5 py-3 bg-white/5 hover:bg-white/10 border border-white/10 text-white font-black text-[11px] uppercase tracking-wider rounded-xl flex items-center gap-2 transition-all active:scale-95"
-                          >
-                            <Upload size={16} /> Upload Additional Documents
-                          </button>
-                        </div>
-
-                        {/* Evidence Panel */}
-                      {aiResult.evidencePanel && Array.isArray(aiResult.evidencePanel) && aiResult.evidencePanel.filter((e: any) => e && (e.value || e.type || e.sourceUrl)).length > 0 && (
-                        <div className="mt-6 p-5 bg-black/40 rounded-2xl border border-white/5 shadow-inner">
-                          <details className="group" open>
-                            <summary className="text-[10px] font-black text-gray-400 uppercase tracking-widest flex items-center justify-between cursor-pointer list-none select-none">
-                              <span className="flex items-center gap-2"><Database size={12} className="text-emerald-400" /> Evidence Used</span>
-                              <ChevronDown size={14} className="transition-transform group-open:rotate-180" />
-                            </summary>
-                            <div className="mt-4 pt-4 border-t border-white/5 space-y-3">
-                              {aiResult.evidencePanel.filter((e: any) => e && (e.value || e.type || e.sourceUrl)).map((evidence: any, idx: number) => {
-                                const conf = evidence.confidenceLevel || 'Medium';
-                                const typeLabel = evidence.type ? String(evidence.type).replace(/_/g, ' ') : 'HISTORICAL BENCHMARK';
-                                const valueText = evidence.value || 'Data extracted from official institutional records and JAMB guidelines.';
-                                const sourceUrl = evidence.sourceUrl;
-                                
-                                let formattedSource = 'Official University Portal';
-                                if (sourceUrl && sourceUrl !== 'Unknown') {
-                                  try {
-                                    const urlObj = new URL(sourceUrl);
-                                    formattedSource = urlObj.hostname.replace(/^www\./, '');
-                                  } catch {
-                                    formattedSource = String(sourceUrl).substring(0, 30);
-                                  }
-                                }
-                                
-                                return (
-                                  <div key={idx} className="p-3 bg-white/[0.02] border border-white/5 rounded-xl text-left">
-                                    <div className="flex items-center justify-between mb-1">
-                                      <span className="text-[9px] font-black uppercase text-gray-400">{typeLabel}</span>
-                                      <span className={`text-[8px] font-black uppercase px-2 py-0.5 rounded-full ${
-                                        conf.toLowerCase() === 'high' ? 'bg-emerald-500/10 text-emerald-400' :
-                                        conf.toLowerCase() === 'medium' ? 'bg-cyan-500/10 text-cyan-400' :
-                                        'bg-amber-500/10 text-amber-400'
-                                      }`}>
-                                        {conf} Confidence
-                                      </span>
-                                    </div>
-                                    <p className="text-sm font-bold text-white mb-2">{valueText}</p>
-                                    <div className="flex items-center justify-between text-[9px] text-gray-500">
-                                      <span className="truncate max-w-[280px]">
-                                        Source: {sourceUrl && sourceUrl.startsWith('http') ? (
-                                          <a href={sourceUrl} target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:underline">
-                                            {formattedSource}
-                                          </a>
-                                        ) : (
-                                          formattedSource
-                                        )}
-                                      </span>
-                                      {evidence.retrievedDate && <span>Retrieved: {evidence.retrievedDate}</span>}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </details>
-                        </div>
-                      )}
-
-                  {/* Post-UTME status */}
-                  {targetUni && (() => {
-                    const fs = getPostUtmeStatus(targetUni.name);
-                    return (
-                      <div className={`mt-3 p-4 rounded-xl border ${fs.badgeColor} flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left transition-all ${isLimitedView ? 'blur-sm select-none pointer-events-none' : ''}`}>
-                        <div className="flex items-start gap-3 flex-1 min-w-0">
-                          <div className={`w-8 h-8 rounded-xl ${fs.iconBg} flex items-center justify-center shrink-0 mt-0.5`}>
-                            <Sparkles className={fs.textColor} size={14} />
-                          </div>
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-[9px] font-black uppercase tracking-widest text-gray-400">Post-UTME Status:</span>
-                              <span className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md ${fs.textColor} ${fs.iconBg} font-mono`}>{fs.statusText}</span>
-                            </div>
-                            <p className="text-[10px] text-gray-300 font-semibold leading-relaxed mt-1">{fs.details}</p>
-                          </div>
-                        </div>
-                        {fs.portalLink && fs.isOut && (
-                          <a href={fs.portalLink} target="_blank" rel="noopener noreferrer" className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-emerald-500 hover:bg-emerald-400 text-black font-black text-[9px] uppercase tracking-widest rounded-lg transition-all active:scale-95 shrink-0 self-start sm:self-center">
-                            Open Portal <ArrowRight size={10} />
-                          </a>
-                        )}
-                      </div>
-                    );
-                  })()}
-
-                  {/* Subject Combination validation */}
-                  {aiResult.subjectCombinationValidation && (
-                    <div className={`mt-5 p-3 rounded-xl border flex items-start gap-2.5 ${aiResult.subjectCombinationValidation.valid ? 'bg-emerald-500/10 border-emerald-500/20' : 'bg-red-500/10 border-red-500/20'}`}>
-                      {aiResult.subjectCombinationValidation.valid ? <Check size={16} className="text-emerald-400 mt-0.5" /> : <X size={16} className="text-red-400 mt-0.5" />}
-                      <div>
-                        <p className={`text-[10px] font-bold ${aiResult.subjectCombinationValidation.valid ? 'text-emerald-300' : 'text-red-300'}`}>
-                          {aiResult.subjectCombinationValidation.valid ? 'Subject Combination Valid' : 'Invalid Subject Combination'}
-                        </p>
-                        <p className="text-[9px] text-gray-400 mt-0.5 leading-relaxed">{aiResult.subjectCombinationValidation.reason}</p>
-                      </div>
-                    </div>
-                  )}
-
-                                    {(aiResult.strengths?.length > 0 || aiResult.riskFactors?.length > 0) && (
-                    <div className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {aiResult.strengths?.length > 0 && (
-                        <div className="p-5 bg-emerald-500/[0.03] border border-emerald-500/10 rounded-2xl">
-                          <p className="text-[10px] font-black text-emerald-400 uppercase mb-3 tracking-widest flex items-center gap-1.5"><Check size={12} /> Strengths</p>
-                          <div className="flex flex-wrap gap-2">
-                            {aiResult.strengths.map((str: string, idx: number) => (
-                              <span key={idx} className="px-2.5 py-1.5 bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 text-[10px] font-bold rounded-lg flex items-center gap-1.5">
-                                🟢 {str}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                      {aiResult.riskFactors?.length > 0 && (
-                        <div className="p-5 bg-orange-500/[0.03] border border-orange-500/10 rounded-2xl">
-                          <p className="text-[10px] font-black text-orange-400 uppercase mb-3 tracking-widest flex items-center gap-1.5"><TriangleAlert size={12} /> Risk Factors</p>
-                          <div className="flex flex-wrap gap-2">
-                            {aiResult.riskFactors.map((risk: string, idx: number) => (
-                              <span key={idx} className="px-2.5 py-1.5 bg-orange-500/10 text-orange-300 border border-orange-500/20 text-[10px] font-bold rounded-lg flex items-center gap-1.5">
-                                ⚠️ {risk}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="mt-6 p-5 bg-black/40 rounded-2xl border border-white/5 shadow-inner">
-                    <details className="group">
-                      <summary className="text-[10px] font-black text-gray-400 uppercase tracking-widest flex items-center justify-between cursor-pointer list-none select-none">
-                        <span className="flex items-center gap-2"><Activity size={12} className="text-blue-400" /> Why this prediction?</span>
-                        <ChevronDown size={14} className="transition-transform group-open:rotate-180" />
-                      </summary>
-                      <div className="mt-4 pt-4 border-t border-white/5 space-y-3">
-                        <p className="text-[11px] text-gray-300">Your admission chance is based on multiple weighted factors including:</p>
-                        
-                        {aiResult.scoreBreakdown && aiResult.scoreBreakdown.length > 0 ? (
-                          <div className="space-y-2 mt-3">
-                            {aiResult.scoreBreakdown.map((breakdown: any, idx: number) => (
-                              <div key={idx} className="flex items-center justify-between p-2.5 bg-white/[0.02] border border-white/5 rounded-lg">
-                                <span className="text-[10px] font-bold text-gray-400">{breakdown.factor}</span>
-                                <span className={`text-[10px] font-black ${breakdown.impact.startsWith('+') ? 'text-emerald-400' : breakdown.impact.startsWith('-') ? 'text-red-400' : 'text-gray-300'}`}>
-                                  {breakdown.impact}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        ) : (
-                          <ul className="space-y-2 text-[10px] font-semibold text-gray-400">
-                            <li className="flex items-center gap-2"><span>•</span> JAMB score relative to historical performance (approx. 35%)</li>
-                            <li className="flex items-center gap-2"><span>•</span> O'Level grades and required subject matching (approx. 20%)</li>
-                            <li className="flex items-center gap-2"><span>•</span> Aggregate score vs standard estimated competitive benchmarks (approx. 25%)</li>
-                            <li className="flex items-center gap-2"><span>•</span> Departmental competitiveness & quota constraints (approx. 15%)</li>
-                            <li className="flex items-center gap-2"><span>•</span> Catchment/ELDS state considerations (approx. 5%)</li>
-                          </ul>
-                        )}
-                        
-                      </div>
-                    </details>
-                  </div>
-
-                  <div className="mt-6 p-5 bg-black/40 rounded-2xl border border-white/5 overflow-hidden">
-                    <p className="text-[10px] font-black text-gray-400 uppercase mb-3 tracking-widest flex items-center gap-2"><Activity size={12} className="text-purple-400" /> Admission Strategy Analysis</p>
-                    <div className="markdown-body text-xs text-gray-200 leading-relaxed font-normal space-y-3">
-                      <Markdown
-                        components={{
-                          p: ({ children }) => <p className="mb-2.5 text-gray-200 text-xs leading-relaxed">{children}</p>,
-                          h1: ({ children }) => <h2 className="font-extrabold text-cyan-400 text-sm uppercase tracking-wide mt-4 mb-2 pb-1 border-b border-white/10 flex items-center gap-1.5">{children}</h2>,
-                          h2: ({ children }) => <h3 className="font-extrabold text-cyan-400 text-xs uppercase tracking-wide mt-4 mb-2 pb-1 border-b border-white/10 flex items-center gap-1.5">{children}</h3>,
-                          h3: ({ children }) => <h3 className="font-extrabold text-cyan-400 text-xs uppercase tracking-wide mt-4 mb-2 pb-1 border-b border-white/10 flex items-center gap-1.5">{children}</h3>,
-                          ul: ({ children }) => <ul className="space-y-1.5 my-2 text-xs text-gray-300 pl-1">{children}</ul>,
-                          ol: ({ children }) => <ol className="space-y-1.5 my-2 text-xs text-gray-300 pl-1 list-decimal list-inside">{children}</ol>,
-                          li: ({ children }) => <li className="flex items-start gap-2 text-xs text-gray-300"><span className="text-cyan-400 font-bold shrink-0">•</span><span className="flex-1">{children}</span></li>,
-                          strong: ({ children }) => <strong className="font-bold text-white">{children}</strong>,
-                          a: ({ href, children }) => {
-                            let finalHref = href || '#';
-                            if (finalHref && !finalHref.startsWith('http://') && !finalHref.startsWith('https://') && !finalHref.startsWith('#')) {
-                              finalHref = 'https://' + finalHref;
-                            }
-                            return (
-                              <a 
-                                href={finalHref} 
-                                target="_blank" 
-                                rel="noopener noreferrer" 
-                                onClick={(e) => e.stopPropagation()}
-                                className="text-cyan-400 hover:underline font-semibold inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                {children}
-                                <ExternalLink size={10} className="inline shrink-0 opacity-70" />
-                              </a>
-                            );
-                          },
-                          pre: ({ children }) => <div className="text-xs text-gray-200 leading-relaxed font-normal my-2">{children}</div>,
-                          code: ({ children }) => <span className="text-xs text-gray-200 font-normal">{children}</span>
-                        }}
-                      >
-                        {formatStrategyMarkdown(aiResult.detailedStrategy || aiResult.recommendation || 'No specific strategy analysis available.')}
-                      </Markdown>
-                    </div>
-                  </div>
-
-                  {/* Strategic Action Plan */}
-                  {true && (() => {
-                    const postInfo = getPostUtmeStatus(targetUni?.name || 'institution');
-                    const isClosed = postInfo.statusText !== "Registration Active" && postInfo.statusText !== "Form Awaiting / TBA";
-
-                    return (
-                    <div className="mt-6 p-6 bg-gradient-to-br from-amber-500/[0.03] to-orange-500/[0.02] border border-amber-500/20 rounded-2xl text-left space-y-5">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-xl bg-amber-500/10 flex items-center justify-center text-amber-400 shrink-0">
-                          <Sliders size={15} />
-                        </div>
-                        <div>
-                          <h5 className="text-xs font-black uppercase tracking-widest text-amber-400">STRATEGIC ACTION PLAN</h5>
-                          <p className="text-[9.5px] text-gray-400 font-semibold mt-0.5">Custom corrective steps for {targetUni?.name || 'your institution'}</p>
-                        </div>
-                      </div>
-
-                      <div className="p-3 bg-amber-500/5 rounded-xl border border-amber-500/10">
-                        <p className="text-[10px] text-amber-200 leading-relaxed font-semibold">
-                          {parseFloat(aggregateScore.toString()) >= parseFloat(String(aiResult.cutoffValue || aiResult.departmentalCutoff || '0').replace(/[^0-9.]/g, '')) ? (
-                            <>✅ Your calculated aggregate of <span className="text-white font-extrabold">{aggregateScore}%</span> is above the {aiResult.cutoffIsOfficial ? 'official' : 'historical/projected'} benchmark of <span className="text-white font-extrabold">{aiResult.cutoffValue || aiResult.departmentalCutoff || aiResult.cutoff}</span> for {targetCourse || courseSearch}. This suggests you are competitive, but it does not guarantee admission. Follow the action plan to maximize your chances.</>
-                          ) : (
-                            <>⚠️ Your calculated aggregate of <span className="text-white font-extrabold">{aggregateScore}%</span> is below the {aiResult.cutoffIsOfficial ? 'official' : 'historical/projected'} benchmark of <span className="text-white font-extrabold">{aiResult.cutoffValue || aiResult.departmentalCutoff || aiResult.cutoff}</span> for {targetCourse || courseSearch}. You may need a backup plan. Follow the action plan for strategies.</>
-                          )}
-                        </p>
-                      </div>
-
-                      {/* Interactive Checklist (Dynamic based on admission probability) */}
-                      <div className="space-y-3.5">
-                        <p className="text-[9px] font-black text-gray-400 uppercase tracking-widest flex items-center gap-1.5">
-                          <span>📋</span> ACTION PLAN CHECKLIST
-                        </p>
-                        
-                        <div className="space-y-2.5">
-                          {(admissionProbability >= 65 ? [
-                            {
-                              id: 'step1',
-                              title: isClosed ? 'Verify Post-UTME Screening' : 'Complete Post-UTME registration',
-                              desc: isClosed 
-                                ? `Post-UTME registration for ${targetUni?.name || 'this institution'} is closed. Verify that your screening details are correctly recorded.`
-                                : `Ensure you have registered for the Post-UTME screening on the official ${targetUni?.name || 'institution'} portal.`
-                            },
-                            {
-                              id: 'step2',
-                              title: 'Upload O\'Level to JAMB CAPS',
-                              desc: 'Log in to your JAMB CAPS portal and verify that your WAEC/NECO results are correctly uploaded.',
-                              hasLink: true,
-                              link: 'https://jamb.gov.ng/efacility',
-                              linkLabel: 'Open JAMB e-Facility'
-                            },
-                            {
-                              id: 'step3',
-                              title: 'Monitor admission list',
-                              desc: 'Keep checking your JAMB CAPS status regularly for any updates on your admission.'
-                            }
-                          ] : [
-                            {
-                              id: 'step1',
-                              title: 'Verify portal activation & deadlines',
-                              desc: `The 2026 JAMB Change of Course/Institution portal is officially active. Log in to the official JAMB e-Facility portal to complete your adjustments before the deadline.`,
-                              hasLink: true,
-                              link: 'https://jamb.gov.ng/efacility',
-                              linkLabel: 'Open JAMB e-Facility'
-                            },
-                            {
-                              id: 'step2',
-                              title: 'Change of Course',
-                              desc: 'Consider switching to a less competitive course within the same institution to improve your chances.'
-                            },
-                            {
-                              id: 'step3',
-                              title: 'Alternative institutions',
-                              desc: 'Explore state or private universities that have lower cutoff marks for your desired course.'
-                            },
-                            {
-                              id: 'step4',
-                              title: 'Consider supplementary admission',
-                              desc: 'Monitor for supplementary forms when the main admission lists have been concluded.'
-                            }
-                          ]).map((step, sIdx) => {
-                            const isChecked = checkedRescueSteps[step.id];
-                            return (
-                              <div
-                                key={step.id}
-                                onClick={() => toggleRescueStep(step.id)}
-                                className={`p-3 rounded-xl border transition-all cursor-pointer select-none flex gap-3 items-start ${
-                                  isChecked 
-                                    ? 'bg-amber-500/10 border-amber-500/30' 
-                                    : 'bg-white/[0.02] border-white/5 hover:border-white/10'
-                                }`}
-                              >
-                                <div className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 mt-0.5 border transition-all ${
-                                  isChecked 
-                                    ? 'bg-amber-500 border-amber-500 text-black' 
-                                    : 'border-gray-500 bg-black/20 text-transparent'
-                                }`}>
-                                  <Check size={12} strokeWidth={3} />
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                  <p className={`text-[10px] font-black uppercase tracking-tight ${isChecked ? 'text-amber-300' : 'text-white'}`}>
-                                    {sIdx + 1}. {step.title}
-                                  </p>
-                                  <p className="text-[9.5px] text-gray-400 leading-relaxed font-semibold mt-0.5">{step.desc}</p>
-                                  
-                                  {step.hasLink && (
-                                    <a
-                                      href={step.link}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      onClick={(e) => e.stopPropagation()}
-                                      className="inline-flex items-center gap-1 mt-2 text-[9px] font-black text-amber-400 hover:text-amber-300 uppercase tracking-widest border-b border-amber-400/30 pb-0.5 transition-all"
-                                    >
-                                      {step.linkLabel} <ExternalLink size={8} />
-                                    </a>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {/* Post-UTME Exam / CAPS Marketplace Strategy */}
-                      <div className="space-y-3 pt-2">
-                        <p className="text-[9px] font-black text-gray-400 uppercase tracking-widest flex items-center gap-1.5">
-                          <span>📚</span> Preparatory & CAPS Marketplace Advice
-                        </p>
-                        <div className="p-4 bg-white/[0.02] border border-white/5 rounded-xl space-y-2.5">
-                          {isPostUtmePending && !((targetUni?.name || '').toLowerCase().includes("futa") || (targetUni?.name || '').toLowerCase().includes("akure") || (targetUni?.name || '').toLowerCase().includes("lasu") || (targetUni?.name || '').toLowerCase().includes("lagos state")) && (!computedScoringSystem || computedScoringSystem.hasPostUtme !== false) ? (
-                            <div>
-                              <p className="text-[10px] font-bold text-white uppercase tracking-tight">🎯 Pull Up Your Post-UTME Grade</p>
-                              <p className="text-[9.5px] text-gray-400 leading-relaxed mt-0.5 font-semibold">
-                                Since your Post-UTME exam/screening is still pending, this is your prime opportunity! Scoring extremely high (above 85%) on the screening paper will dynamically elevate your aggregate score, completely compensating for a lower UTME score. Prioritize solving official post-UTME past questions daily.
-                              </p>
-                            </div>
-                          ) : (
-                            <div>
-                              <p className="text-[10px] font-bold text-white uppercase tracking-tight">📲 Upload O'Level Results to JAMB CAPS</p>
-                              <p className="text-[9.5px] text-gray-400 leading-relaxed mt-0.5 font-semibold">
-                                Ensure your SSCE (WAEC/NECO/NABTEB) results are fully uploaded on JAMB CAPS. If not uploaded, JAMB will completely exclude you from the automated admission ranking pools. You can check your status at any registered JAMB CBT center.
-                              </p>
-                              <a 
-                                href="https://buyresultsverificationcode.ng" 
-                                target="_blank" 
-                                rel="noopener noreferrer" 
-                                className="inline-flex items-center gap-1.5 mt-2 text-[9.5px] text-emerald-400 hover:text-emerald-300 font-bold transition-colors bg-emerald-500/10 px-2 py-1 rounded border border-emerald-500/20"
-                              >
-                                Get Verification Code <ExternalLink size={10} />
-                              </a>
-                            </div>
-                          )}
-                          <div className="pt-2 border-t border-white/5">
-                            <p className="text-[10px] font-bold text-white uppercase tracking-tight">💼 Monitor JAMB CAPS Transfer Marketplace</p>
-                            <p className="text-[9.5px] text-gray-400 leading-relaxed mt-0.5 font-semibold">
-                              Sometimes institutions transfer borderline candidates to less competitive, vacant programs. Regularly log in to JAMB CAPS, navigate to "Transfer", and immediately accept any transfer offers you see to avoid losing admission.
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Alternative Rescue Target Courses with 1-Click Re-Calculate */}
-                      {aiResult.alternatives && aiResult.alternatives.length > 0 && (
-                        <div className="space-y-3 pt-2">
-                          <p className="text-[9px] font-black text-gray-400 uppercase tracking-widest flex items-center gap-1.5">
-                            <span>🎓</span> Recommended Safe Haven Alternative Courses
-                          </p>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            {aiResult.alternatives.map((alt: any, idx: number) => (
-                              <div key={idx} className="p-3 bg-white/[0.02] hover:bg-white/[0.04] border border-white/5 rounded-xl flex flex-col justify-between transition-all">
-                                <div>
-                                  <div className="flex justify-between items-start gap-2 mb-1">
-                                    <h6 className="font-extrabold text-white text-[10px] uppercase tracking-tight">{alt.name}</h6>
-                                    <span className="shrink-0 px-1.5 py-0.5 bg-emerald-500/10 text-emerald-400 rounded-md text-[7px] font-black tracking-widest uppercase">{alt.matchPercentage}</span>
-                                  </div>
-                                  <p className="text-[9.5px] text-gray-400 leading-tight font-semibold mt-1">{alt.reasoning}</p>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    let courseName = alt.name;
-                                    let matchedUni = null;
-                                    if (alt.name.includes(" at ")) {
-                                      const parts = alt.name.split(" at ");
-                                      courseName = parts[0].trim();
-                                      const schoolName = parts[1]?.trim();
-                                      if (schoolName) {
-                                        matchedUni = universityData.find((u: any) => 
-                                          u.name?.toLowerCase().includes(schoolName.toLowerCase()) || 
-                                          schoolName.toLowerCase().includes(u.name?.toLowerCase())
-                                        );
-                                      }
-                                    }
-                                    if (matchedUni) {
-                                      setTargetUni(matchedUni);
-                                      setUniSearch(matchedUni.name);
-                                    }
-                                    setTargetCourse(courseName);
-                                    setCourseSearch(courseName);
-                                    // Trigger calculating this new course synchronously
-                                    handleLaunchAuditInternal(true, true, matchedUni || targetUni, courseName);
-                                  }}
-                                  className="mt-3.5 w-full py-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/20 rounded-lg text-[8.5px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1"
-                                >
-                                  <RefreshCw size={9} /> Try Re-Calculate
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                    );
-                  })()}
-
-                  {/* Predictive Range & Sources Cited (Protects admission credibility and cites official sources) */}
-                  <div className="mt-5 space-y-4">
-                    {/* Prediction disclaimer and range */}
-                    <div className="p-4 bg-amber-500/5 rounded-2xl border border-amber-500/10 text-left">
-                      <div className="flex items-center gap-1.5 mb-1">
-                        <AlertCircle size={12} className="text-amber-500" />
-                        <span className="text-[9px] font-black text-amber-500 uppercase tracking-widest">Confidence Interval & Prediction Disclaimer</span>
-                      </div>
-                      <p className="text-[11px] text-gray-200 font-semibold leading-relaxed">
-                        {aiResult.predictionConfidenceInterval || (() => {
-                          const val = parseFloat(aiResult.cutoffValue || aiResult.departmentalCutoff || aiResult.cutoff);
-                          if (!isNaN(val)) {
-                            const isPercentage = (aiResult.cutoffValue || aiResult.departmentalCutoff || aiResult.cutoff || '').toString().includes('%');
-                            const suffix = isPercentage ? '%' : '';
-                            return `Simulated range: ${(val - 1.5).toFixed(1)}${suffix} - ${(val + 1.5).toFixed(1)}${suffix} aggregate index with a normal competitive variance threshold.`;
-                          }
-                          return "Simulated range: ±2% normal distribution based on catchment and state quota profiles.";
-                        })()}
-                      </p>
-                      <p className="text-[8.5px] text-gray-400 leading-normal mt-1.5">
-                        *Note: This is an AI-powered statistical simulation/forecasting tool. Actual admission cut-offs vary depending on aggregate pools. This does not represent a guaranteed admission decision or replacement for official senate guidelines.
-                      </p>
-                    </div>
-
-                    {/* Sources Cited */}
-                    <div className="p-4 bg-white/[0.02] border border-white/5 rounded-2xl text-left">
-                      <div className="flex items-center gap-1.5 mb-2.5">
-                        <BookOpen size={12} className="text-cyan-400" />
-                        <span className="text-[9px] font-black text-cyan-400 uppercase tracking-widest">Cited References & Grounding Sources</span>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {aiResult.sourcesCited && Array.isArray(aiResult.sourcesCited) && aiResult.sourcesCited.length > 0 ? (
-                          aiResult.sourcesCited.map((src: string, sIdx: number) => {
-                            let isUrl = false;
-                            let displayLabel = src;
-                            let href = src;
-                            
-                            if (typeof src === 'string' && (src.startsWith('http://') || src.startsWith('https://'))) {
-                              isUrl = true;
-                              try {
-                                const urlObj = new URL(src);
-                                const host = urlObj.hostname.replace(/^www\./, '');
-                                let pathStr = urlObj.pathname;
-                                try {
-                                  pathStr = decodeURIComponent(pathStr);
-                                } catch {}
-                                displayLabel = `${host}${pathStr !== '/' ? pathStr : ''}`;
-                                if (displayLabel.length > 50) {
-                                  displayLabel = displayLabel.substring(0, 47) + '...';
-                                }
-                              } catch {
-                                displayLabel = src.length > 50 ? src.substring(0, 47) + '...' : src;
-                              }
-                            }
-                            
-                            return isUrl ? (
-                              <a
-                                key={sIdx}
-                                href={href}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="px-2.5 py-1 bg-white/[0.04] hover:bg-cyan-500/10 border border-white/5 hover:border-cyan-500/30 rounded-lg text-[9px] font-bold text-cyan-300 hover:text-cyan-200 flex items-center gap-1.5 max-w-full transition-all truncate group"
-                                title={src}
-                              >
-                                <Database size={8} className="text-cyan-400/60 shrink-0 group-hover:text-cyan-400" />
-                                <span className="truncate max-w-[320px]">{displayLabel}</span>
-                              </a>
-                            ) : (
-                              <span key={sIdx} className="px-2.5 py-1 bg-white/[0.04] border border-white/5 rounded-lg text-[9px] font-bold text-gray-300 flex items-center gap-1.5 max-w-full truncate">
-                                <Database size={8} className="text-cyan-400/60 shrink-0" />
-                                <span className="truncate max-w-[320px]">{src}</span>
-                              </span>
-                            );
-                          })
-                        ) : (
-                          <>
-                            <span className="px-2.5 py-1 bg-white/[0.04] border border-white/5 rounded-lg text-[9px] font-bold text-gray-300 flex items-center gap-1">
-                              <Database size={8} className="text-cyan-400/60" /> JAMB CAPS 2024 Portal
-                            </span>
-                            <span className="px-2.5 py-1 bg-white/[0.04] border border-white/5 rounded-lg text-[9px] font-bold text-gray-300 flex items-center gap-1">
-                              <Database size={8} className="text-cyan-400/60" /> Official {targetUni?.name || 'Institution'} Admissions Bulletin
-                            </span>
-                            <span className="px-2.5 py-1 bg-white/[0.04] border border-white/5 rounded-lg text-[9px] font-bold text-gray-300 flex items-center gap-1">
-                              <Database size={8} className="text-cyan-400/60" /> Historical Merit Admission Lists
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Accuracy & Outcome Feedback System */}
-                  <div className="mt-5 p-5 bg-gradient-to-r from-cyan-950/40 via-slate-900/40 to-indigo-950/40 border border-cyan-500/20 rounded-2xl text-left space-y-4">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <h5 className="text-[11px] font-black uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                          <Sparkles size={13} /> Help Calibrate CampusAI Accuracy
-                        </h5>
-                        <p className="text-[10px] text-gray-300 mt-0.5 font-medium">Was this admission prediction helpful to you?</p>
-                      </div>
-                      
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => {
-                            setPredictionHelpfulState(true);
-                            if (aiResult?.predictionId) {
-                              updatePredictionHelpfulness(aiResult.predictionId, true);
-                            }
-                          }}
-                          className={`px-3 py-1.5 rounded-xl text-[10px] font-bold transition-all flex items-center gap-1.5 ${
-                            predictionHelpfulState === true 
-                              ? 'bg-emerald-500 text-black font-black' 
-                              : 'bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10'
-                          }`}
-                        >
-                          👍 Yes, Helpful
-                        </button>
-
-                        <button
-                          onClick={() => {
-                            setPredictionHelpfulState(false);
-                            if (aiResult?.predictionId) {
-                              updatePredictionHelpfulness(aiResult.predictionId, false);
-                            }
-                          }}
-                          className={`px-3 py-1.5 rounded-xl text-[10px] font-bold transition-all flex items-center gap-1.5 ${
-                            predictionHelpfulState === false 
-                              ? 'bg-rose-500 text-white font-black' 
-                              : 'bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10'
-                          }`}
-                        >
-                          👎 Not Helpful
-                        </button>
-                      </div>
-                    </div>
-
-                    {!showOutcomeForm && !outcomeFormSubmitted && (
-                      <div className="pt-3 border-t border-white/5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <span className="text-[9.5px] text-gray-400 font-semibold">Have you received your official JAMB / Post-UTME outcome?</span>
-                        <button
-                          onClick={() => setShowOutcomeForm(true)}
-                          className="px-3 py-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-[9.5px] font-black uppercase rounded-lg transition-all self-start sm:self-auto"
-                        >
-                          Confirm Admission Outcome
-                        </button>
-                      </div>
-                    )}
-
-                    {showOutcomeForm && !outcomeFormSubmitted && (
-                      <div className="pt-3 border-t border-white/10 space-y-3">
-                        <p className="text-[10px] font-bold text-gray-200">Select your actual admission outcome:</p>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                          {[
-                            { id: 'admitted', label: '✅ Admitted' },
-                            { id: 'not_admitted', label: '❌ Not Admitted' },
-                            { id: 'changed_course', label: '🔄 Changed Course' },
-                            { id: 'still_waiting', label: '⏳ Still Waiting' }
-                          ].map(item => (
-                            <button
-                              key={item.id}
-                              onClick={() => setSelectedOutcomeStatus(item.id as any)}
-                              className={`p-2 rounded-xl text-[10px] font-bold border transition-all text-center ${
-                                selectedOutcomeStatus === item.id 
-                                  ? 'bg-cyan-500 text-black border-cyan-400 font-extrabold' 
-                                  : 'bg-white/5 text-gray-300 border-white/10 hover:bg-white/10'
-                              }`}
-                            >
-                              {item.label}
-                            </button>
-                          ))}
-                        </div>
-
-                        {selectedOutcomeStatus === 'admitted' && (
-                          <div className="flex items-center gap-2 pt-1">
-                            <span className="text-[9.5px] text-gray-400 font-semibold">Category:</span>
-                            {['merit', 'catchment', 'elds', 'transfer'].map(cat => (
-                              <button
-                                key={cat}
-                                onClick={() => setOutcomeAdmissionType(cat as any)}
-                                className={`px-2.5 py-1 rounded-lg text-[9px] font-bold uppercase ${
-                                  outcomeAdmissionType === cat
-                                    ? 'bg-purple-500 text-white font-black'
-                                    : 'bg-white/5 text-gray-400'
-                                }`}
-                              >
-                                {cat}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-
-                        <div className="flex justify-end gap-2 pt-2">
-                          <button
-                            onClick={() => setShowOutcomeForm(false)}
-                            className="px-3 py-1.5 text-gray-400 hover:text-white text-[10px] font-bold"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            onClick={async () => {
-                              await submitAdmissionOutcome(
-                                aiResult?.predictionId || `pred_${Date.now()}`,
-                                user?.uid || 'guest',
-                                {
-                                  actualOutcome: selectedOutcomeStatus,
-                                  actualUni: targetUni?.name,
-                                  actualCourse: targetCourse || courseSearch,
-                                  admissionType: outcomeAdmissionType
-                                }
-                              );
-                              setOutcomeFormSubmitted(true);
-                              setShowOutcomeForm(false);
-                            }}
-                            className="px-4 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-black font-black text-[10px] uppercase rounded-xl transition-all shadow-md"
-                          >
-                            Submit & Calibrate
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {outcomeFormSubmitted && (
-                      <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-[10px] text-emerald-300 font-bold flex items-center gap-2">
-                        <span>🎉</span> Thank you! Your response helps CampusAI maintain real-world admission accuracy for future Nigerian scholars.
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Stats row */}
-                  <div className={`grid grid-cols-1 sm:grid-cols-3 gap-3 pt-5 border-t border-white/10 ${isLimitedView ? 'blur-sm select-none pointer-events-none' : ''}`}>
-                    <div className="p-3 bg-white/5 rounded-xl border border-white/5">
-                      <p className="text-[7px] font-black text-gray-400 uppercase mb-1">School UTME</p>
-                      <p className="text-sm font-black text-white">{aiResult.institutionalCutoff || 'N/A'}</p>
-                    </div>
-                    <div className="p-3 bg-white/5 rounded-xl border border-white/5 relative group cursor-help">
-                      <p className="text-[7px] font-black text-gray-400 uppercase mb-1">Course Aggregate</p>
-                      <p className="text-sm font-black text-cyan-400">{aiResult.departmentalCutoff || aiResult.cutoffValue || aiResult.cutoff}</p>
-                      {aiResult.cutoffType && (
-                        <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[6px] font-bold uppercase tracking-wider bg-white/10 text-gray-300">
-                          {aiResult.cutoffType.replace(/_/g, ' ')} {aiResult.cutoffYear ? `(${aiResult.cutoffYear})` : ''}
-                        </span>
-                      )}
-                      
-                      {/* Tooltip for context */}
-                      <div className="absolute opacity-0 group-hover:opacity-100 transition-opacity bottom-full left-1/2 -translate-x-1/2 mb-2 w-48 bg-gray-900 text-gray-300 text-[9px] p-2 rounded-lg border border-gray-700 pointer-events-none z-10 shadow-xl">
-                        This is {aiResult.cutoffIsOfficial ? 'an official' : 'a projected'} benchmark based on {aiResult.cutoffSource || 'historical data'}. It does not guarantee admission.
-                      </div>
-                    </div>
-                    <div className="p-3 bg-white/5 rounded-xl border border-white/5">
-                      <p className="text-[7px] font-black text-gray-400 uppercase mb-1">Reliability Index</p>
-                      <p className="text-[9px] font-bold leading-tight text-gray-300 line-clamp-2">{aiResult.reliability}</p>
-                    </div>
-                  </div>
-
-                  {/* Interactive upgrades (premium) */}
-                  {!isLimitedView && (
-                    <div className="mt-6 pt-6 border-t border-white/10 space-y-6">
-
-                      {/* What-If-Analysis Simulator Dashboard */}
-                      <div className="p-5 bg-white/[0.03] border border-white/10 rounded-2xl relative overflow-hidden">
-                        <div className="absolute top-0 right-0 w-24 h-24 bg-cyan-500/5 rounded-full blur-2xl pointer-events-none"></div>
-                        <div className="flex justify-between items-start mb-3">
-                          <div>
-                            <h5 className="text-[10px] font-black text-cyan-400 uppercase tracking-widest flex items-center gap-1.5 leading-none">
-                              <Sparkles size={13} className="text-cyan-400 animate-pulse" /> "What-If" Analysis Simulator
-                            </h5>
-                            <p className="text-[8px] text-gray-400 mt-1 uppercase tracking-wider">Tweak your metrics in real-time to preview aggregate & chance changes</p>
-                          </div>
-                          {!isSimulating ? (
-                            <button 
-                              onClick={() => {
-                                setIsSimulating(true);
-                                // Initial values are already hydrated from the user inputs by our useEffect sync!
-                              }}
-                              className="px-2.5 py-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/20 text-[8px] font-black uppercase tracking-wider rounded-lg transition-all"
-                            >
-                              Activate Simulator
-                            </button>
-                          ) : (
-                            <button 
-                              onClick={() => {
-                                setIsSimulating(false);
-                                // Set outputs back to actuals
-                                setSimJamb(parseFloat(jambScore) || 0);
-                                setSimPost(parseFloat(postUtmeScore) || 0);
-                                const english = subjects.find(s => s.name.toLowerCase().includes('english'))?.grade || 'F9';
-                                const math    = subjects.find(s => s.name.toLowerCase().includes('math'))?.grade   || 'F9';
-                                const others = subjects
-                                  .filter(s => !s.name.toLowerCase().includes('english') && !s.name.toLowerCase().includes('math'))
-                                  .sort((a, b) => (GRADE_POINTS[b.grade] || 0) - (GRADE_POINTS[a.grade] || 0))
-                                  .slice(0, 3);
-                                const oTotal = (GRADE_POINTS[english] || 0) + (GRADE_POINTS[math] || 0) + others.reduce((acc, s) => acc + (GRADE_POINTS[s.grade] || 0), 0);
-                                setSimOlevelTotal(oTotal);
-                              }}
-                              className="px-2.5 py-1.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 text-[8px] font-black uppercase tracking-wider rounded-lg transition-all"
-                            >
-                              Reset Sim
-                            </button>
-                          )}
-                        </div>
-
-                        {isSimulating && (
-                          <div className="space-y-4">
-                            {/* Simulator Sliders */}
-                            <div className="space-y-3.5 bg-black/40 p-4 rounded-xl border border-white/5 mt-2">
-                              {/* JAMB slider */}
-                              <div className="space-y-1">
-                                <div className="flex justify-between items-center text-[9px]">
-                                  <span className="text-gray-400 font-bold">Simulate UTME Score:</span>
-                                  <span className="font-mono text-cyan-300 font-black">{simJamb}/400</span>
-                                </div>
-                                <input
-                                  type="range" min="100" max="400" value={simJamb}
-                                  onChange={e => setSimJamb(parseInt(e.target.value))}
-                                  className="w-full h-1 bg-gray-800 rounded-lg appearance-none cursor-pointer accent-cyan-400 outline-none"
-                                />
-                              </div>
-
-                              {/* Post-UTME Slider if exists */}
-                              {computedScoringSystem?.hasPostUtme && (
-                                <div className="space-y-1">
-                                  <div className="flex justify-between items-center text-[9px]">
-                                    <span className="text-gray-400 font-bold">{isOau ? 'Simulate OAU Post-UTME (Max 40):' : 'Simulate Post-UTME:'}</span>
-                                    <span className="font-mono text-pink-300 font-black">{simPost}/{isOau ? '40' : '100'}</span>
-                                  </div>
-                                  <input
-                                    type="range" min="0" max={isOau ? 40 : 100} value={simPost}
-                                    onChange={e => setSimPost(parseInt(e.target.value))}
-                                    className="w-full h-1 bg-gray-800 rounded-lg appearance-none cursor-pointer accent-pink-400 outline-none"
-                                  />
-                                </div>
-                              )}
-
-                              {/* O-Level total point slider */}
-                              {(computedScoringSystem?.explanation?.toLowerCase().includes('point-based') || computedScoringSystem?.explanation?.toLowerCase().includes('futa') || computedScoringSystem?.explanation?.toLowerCase().includes('50:30:20')) && (
-                                <div className="space-y-1">
-                                  <div className="flex justify-between items-center text-[9px]">
-                                    <span className="text-gray-400 font-bold">Simulate O-Level points:</span>
-                                    <span className="font-mono text-emerald-300 font-black">{simOlevelTotal}/50</span>
-                                  </div>
-                                  <input
-                                    type="range" min="10" max="50" value={simOlevelTotal}
-                                    onChange={e => setSimOlevelTotal(parseInt(e.target.value))}
-                                    className="w-full h-1 bg-gray-800 rounded-lg appearance-none cursor-pointer accent-emerald-400 outline-none"
-                                  />
-                                  <p className="text-[7px] text-gray-400 leading-none mt-1">E.g., upgrading subjects from C6 (5pts) to A1 (10pts) or B2 (9pts).</p>
-                                </div>
-                              )}
-                            </div>
-
-                            {/* Comparison Panel */}
-                            <div className="grid grid-cols-2 gap-3 p-3 bg-cyan-950/20 border border-cyan-500/20 rounded-xl">
-                              <div className="border-r border-cyan-500/10 pr-2">
-                                <span className="text-[7.5px] uppercase tracking-widest text-gray-400 font-bold">Original Aggregate</span>
-                                <div className="text-lg font-black text-gray-300 mt-1">{aggregateScore}%</div>
-                                <div className="text-[8px] text-gray-400 mt-0.5">Chance: {admissionProbability}%</div>
-                              </div>
-                              <div className="pl-1">
-                                <span className="text-[7.5px] uppercase tracking-widest text-cyan-400 font-black flex items-center gap-1">
-                                  <Sparkles size={8} className="animate-spin-slow" /> Simulated Target
-                                </span>
-                                <div className="text-lg font-black text-cyan-300 mt-1">{simulatedAggregate}%</div>
-                                <div className={`text-[8px] font-bold mt-0.5 ${simulatedProbability > admissionProbability ? 'text-emerald-400 font-black' : 'text-gray-400'}`}>
-                                  Simulated Chance: {simulatedProbability}% {simulatedProbability > admissionProbability && '▲'}
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Point-Based O-Level Mapper */}
-                      {(!computedScoringSystem || computedScoringSystem.hasOLevel) && (() => {
-                        const uniName = targetUni?.name || 'Default';
-                        const { gradeMap, maxPoints, styleDesc } = getUniversityGradePoints(uniName);
-
-                        const english = subjects.find(s => s.name.toLowerCase().includes('english'))?.grade || 'F9';
-                        const math    = subjects.find(s => s.name.toLowerCase().includes('math'))?.grade   || 'F9';
-                        const others  = subjects
-                          .filter(s => !s.name.toLowerCase().includes('english') && !s.name.toLowerCase().includes('math'))
-                          .sort((a, b) => (gradeMap[b.grade] || 0) - (gradeMap[a.grade] || 0))
-                          .slice(0, 3);
-
-                        const engPts = gradeMap[english] || 0;
-                        const mthPts = gradeMap[math] || 0;
-                        const sumOthers = others.reduce((acc, s) => acc + (gradeMap[s.grade] || 0), 0);
-                        const totalOlevelPts = engPts + mthPts + sumOthers;
-
-                        return (
-                          <div className="p-4 bg-white/[0.02] border border-white/5 rounded-xl">
-                            <div className="flex justify-between items-center mb-3">
-                              <div>
-                                <h5 className="text-[9px] font-black text-cyan-300 uppercase tracking-widest flex items-center gap-1">
-                                  <Database size={12} className="text-cyan-400" /> O-Level Grading Mapper
-                                </h5>
-                                <p className="text-[7px] text-gray-400 uppercase mt-0.5 tracking-wider">Exact point calculation for 5 required subjects</p>
-                              </div>
-                              <span className="font-mono text-[9px] font-black px-2 py-0.5 bg-cyan-500/10 text-cyan-400 rounded-md">
-                                {totalOlevelPts} / {maxPoints} PTS
-                              </span>
-                            </div>
-
-                            <div className="grid grid-cols-5 gap-2 text-center">
-                              <div className="p-2 bg-black/30 border border-white/5 rounded-lg flex flex-col justify-between">
-                                <span className="text-[7px] font-bold text-gray-400 truncate">English</span>
-                                <span className="font-mono text-xs font-black text-white mt-1">{english}</span>
-                                <span className="text-[8px] text-cyan-400 font-extrabold mt-0.5">+{engPts}p</span>
-                              </div>
-                              <div className="p-2 bg-black/30 border border-white/5 rounded-lg flex flex-col justify-between">
-                                <span className="text-[7px] font-bold text-gray-400 truncate">Math</span>
-                                <span className="font-mono text-xs font-black text-white mt-1">{math}</span>
-                                <span className="text-[8px] text-cyan-400 font-extrabold mt-0.5">+{mthPts}p</span>
-                              </div>
-                              {others.map((os, i) => {
-                                const pts = gradeMap[os.grade] || 0;
-                                return (
-                                  <div key={i} className="p-2 bg-black/30 border border-white/5 rounded-lg flex flex-col justify-between">
-                                    <span className="text-[7px] font-bold text-gray-400 truncate leading-none">{String(os.name || '').replace('Subject', 'Sub')}</span>
-                                    <span className="font-mono text-xs font-black text-white mt-1">{os.grade}</span>
-                                    <span className="text-[8px] text-cyan-400 font-extrabold mt-0.5">+{pts}p</span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                            <div className="flex flex-col gap-1 text-[7.5px] text-gray-400 uppercase mt-2.5 px-0.5">
-                              <div className="flex justify-between items-center sm:flex-row flex-col gap-1 text-center sm:text-left">
-                                <span>Scale: {uniName.toLowerCase().includes('lagos') || uniName.toLowerCase().includes('unilag') ? 'A1=4.0, B2=3.6, B3=3.2, C4=2.8, C5=2.4, C6=2.0' : 'A1=10p, B2=9p, B3=8p, C4=7p, C5=6p, C6=5p'}</span>
-                                <span className="font-extrabold text-gray-300">Methodology: {styleDesc}</span>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })()}
-
-                      {/* Interactive Admission Roadmap/Tracker Checklist */}
-                      {targetUni && (() => {
-                        const fs = getPostUtmeStatus(targetUni.name);
-                        const hasPost = !((targetUni?.name || '').toLowerCase().includes("futa") || (targetUni?.name || '').toLowerCase().includes("akure") || (targetUni?.name || '').toLowerCase().includes("lasu") || (targetUni?.name || '').toLowerCase().includes("lagos state")) && (!computedScoringSystem || computedScoringSystem.hasPostUtme !== false);
-                        const tasks = [
-                          "Verify correct course criteria & O-Level alignment on JAMB CAPS",
-                          fs.isOut 
-                            ? `Navigate directly to local ${targetUni.name} portal to register` 
-                            : `Keep tracking active notifications for the release of ${targetUni.name} ${hasPost ? 'Post-UTME form' : 'screening form'}`,
-                          hasPost 
-                            ? "Practice full Post-UTME exams using CampusAI study packs"
-                            : `Maximize O-Level points by uploading verified high-grade results on JAMB CAPS`,
-                          "Upload O-Level Results directly to CAPS in an accredited CBT center",
-                          "Confirm admissions list verification and secure your physical clearance ticket"
-                        ];
-
-                        return (
-                          <div className="p-4 bg-blue-950/10 border border-blue-500/10 rounded-2xl">
-                            <h5 className="text-[9px] font-black text-blue-300 uppercase tracking-widest mb-3 flex items-center gap-1.5 justify-between">
-                              <span className="flex items-center gap-1.5"><Target size={12} className="text-blue-400 animate-spin-slow" /> Admission Tracker Roadmap</span>
-                              <span className="text-[7.5px] font-bold text-blue-400 leading-none">
-                                {Object.keys(checkedRoadmapTasks).filter(k => tasks.includes(k) && checkedRoadmapTasks[k]).length}/{tasks.length} Done
-                              </span>
-                            </h5>
-                            <div className="space-y-2">
-                              {tasks.map((task, i) => {
-                                const isChecked = !!checkedRoadmapTasks[task];
-                                return (
-                                  <button
-                                    key={i}
-                                    onClick={() => {
-                                      const updated = { ...checkedRoadmapTasks, [task]: !isChecked };
-                                      setCheckedRoadmapTasks(updated);
-                                      try {
-                                        localStorage.setItem('campusai_roadmap_checked', JSON.stringify(updated));
-                                      } catch {}
-                                    }}
-                                    className="w-full flex items-start gap-2.5 text-left p-2.5 bg-black/20 hover:bg-black/40 border border-white/[0.02] rounded-xl transition-all"
-                                  >
-                                    <div className={`w-3.5 h-3.5 rounded-md border flex items-center justify-center shrink-0 mt-0.5 transition-colors duration-200 ${isChecked ? 'bg-blue-600 border-blue-500 text-white' : 'border-white/20'}`}>
-                                      {isChecked && <Check size={10} strokeWidth={3} />}
-                                    </div>
-                                    <span className={`text-[9.5px] font-semibold leading-relaxed transition-all ${isChecked ? 'text-gray-500 line-through' : 'text-gray-300'}`}>
-                                      {task}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        );
-                      })()}
-
-                      {/* News & Alerts Subscription Engine */}
-                      {targetUni && (() => {
-                        const isSubscribed = subscribedUnis.includes(targetUni.name);
-                        return (
-                          <div className="space-y-2">
-                            <div className={`p-4 border rounded-xl flex items-center justify-between gap-4 transition-all duration-300 ${isSubscribed ? 'border-emerald-500/30 bg-emerald-950/10' : 'border-emerald-500/10 bg-white/[0.01]'}`}>
-                              <div>
-                                <h6 className="text-[9px] font-black text-emerald-300 uppercase tracking-widest flex items-center gap-1">
-                                  <Activity size={10} className="text-emerald-400" /> CBT Notification Pipeline
-                                </h6>
-                                <p className="text-[8.5px] text-gray-300 mt-0.5">
-                                  {isSubscribed 
-                                    ? `✅ Connected! Alerts queued for ${targetUni.name} Post-UTME.` 
-                                    : `Receive real-time Post-UTME alerts for ${targetUni.name}`}
-                                </p>
-                              </div>
-                              <button 
-                                onClick={() => {
-                                  let updated: string[];
-                                  if (isSubscribed) {
-                                    updated = subscribedUnis.filter(u => u !== targetUni?.name);
-                                  } else {
-                                    updated = [...subscribedUnis, targetUni.name];
-                                  }
-                                  setSubscribedUnis(updated);
-                                  try {
-                                    localStorage.setItem('campusai_subscribed_unis', JSON.stringify(updated));
-                                  } catch {}
-                                }}
-                                className={`px-3 py-1.5 text-[8.5px] font-black uppercase tracking-wider rounded-lg transition-all active:scale-95 ${isSubscribed ? 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-emerald-500 text-black hover:bg-emerald-400'}`}
-                              >
-                                {isSubscribed ? 'Unsubscribe' : 'Subscribe'}
-                              </button>
-                            </div>
-                            <p className="text-[7.5px] text-gray-500 dark:text-slate-300 leading-normal uppercase font-bold tracking-wide px-1">
-                              ⚠️ Note: Direct carrier SMS and native browser push notifications are often restricted on local mobile networks. Subscribing saves this choice to your secure local offline cache. Whenever new cutoff indices are published, CampusAI highlights visual alert notifications inside your dashboard!
-                            </p>
-                          </div>
-                        );
-                      })()}
-
-                      {/* Breakdown toggle */}
-                      {quotaBreakdown && (
-                        <div className="space-y-2">
-                          <button
-                            onClick={() => setShowBreakdown(!showBreakdown)}
-                            className="w-full py-2.5 px-4 bg-white/5 border border-white/5 rounded-xl hover:bg-white/10 transition-all flex items-center justify-between text-[9px] font-black uppercase tracking-wider text-gray-300"
-                          >
-                            <span className="flex items-center gap-1.5"><Calculator size={12} className="text-cyan-400" />{showBreakdown ? 'Hide Core Calculations' : 'See Calculation Breakdown'}</span>
-                            <ChevronDown size={12} className={`transition-transform duration-250 ${showBreakdown ? 'rotate-180' : ''}`} />
-                          </button>
-
-                          <AnimatePresence>
-                            {showBreakdown && (
-                              <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} className="overflow-hidden">
-                                <div className="p-4 bg-white/[0.02] border border-white/5 rounded-2xl text-[9.5px] font-medium leading-relaxed space-y-3.5 text-gray-300">
-                                  <div>
-                                    <span className="text-[7.5px] font-black text-gray-500 uppercase tracking-widest block mb-1">Institution Formula Model</span>
-                                    <p className="bg-black/20 p-2 rounded-lg font-mono text-[9px] text-cyan-300 border border-white/5">{computedScoringSystem?.explanation || "Pure Academic Formula (JAMB / 4)"}</p>
-                                  </div>
-                                  {(() => {
-                                    const jambVal = parseFloat(jambScore) || 0;
-                                    const postVal = parseFloat(postUtmeScore) || 0;
-                                    const desc = computedScoringSystem?.explanation?.toLowerCase() || '';
-                                    const formula = computedScoringSystem?.formula || '';
-                                    const normalizedUni = targetUni?.name?.toLowerCase() || '';
-                                    
-                                    let jambContribText = '';
-                                    let postContribText = '';
-                                    let olevelContribText = '';
-                                    
-                                    if (formula === 'fuoye' || normalizedUni.includes('fuoye') || normalizedUni.includes('oye-ekiti')) {
-                                      jambContribText = `UTME: ${jambVal} / 400 * 60 = ${(jambVal / 400 * 60).toFixed(2)} pts (60%)`;
-                                      olevelContribText = `O'Level: ${activeOlevelPoints.toFixed(1)} pts (30% max, sum of best 5)`;
-                                      postContribText = `+${sittings === 1 ? '10' : '6'} pts (${sittings === 1 ? 'One Sitting' : 'Two Sittings'})`;
-                                    } else if (formula === 'futa_75_25' || normalizedUni.includes('futa') || desc.includes('75:25')) {
-                                      jambContribText = `UTME: ${jambVal} / 400 * 75 = ${(jambVal / 400 * 75).toFixed(2)} pts (75%)`;
-                                      olevelContribText = `O'Level: ${activeOlevelPoints.toFixed(1)} / 25 pts (25% max, sum of 5 required subjects)`;
-                                    } else if (formula === 'lasu_60_40' || normalizedUni.includes('lasu') || desc.includes('60:40')) {
-                                      jambContribText = `${jambVal} / 400 * 60 = ${(jambVal / 400 * 60).toFixed(2)} pts (60%)`;
-                                      olevelContribText = `${activeOlevelPoints} pts (40%)`;
-                                    } else if (formula === '50:30:20' || desc.includes('50:30:20')) {
-                                      jambContribText = `${jambVal} / 400 * 50 = ${(jambVal / 400 * 50).toFixed(2)} pts (50%)`;
-                                      postContribText = `${postVal} / 100 * 30 = ${(postVal / 100 * 30).toFixed(2)} pts (30%)`;
-                                      olevelContribText = `${activeOlevelPoints} pts (20%)`;
-                                    } else if (formula === '50:20:30' || desc.includes('50:20:30') || desc.includes('kwasu')) {
-                                      jambContribText = `${jambVal} / 400 * 50 = ${(jambVal / 400 * 50).toFixed(2)} pts (50%)`;
-                                      postContribText = `${postVal} / 100 * 20 = ${(postVal / 100 * 20).toFixed(2)} pts (20%)`;
-                                      olevelContribText = `${activeOlevelPoints} / 50 * 30 = ${(activeOlevelPoints / 50 * 30).toFixed(2)} pts (30%)`;
-                                    } else if (formula === '50:40:10' || desc.includes('50:40:10') || normalizedUni.includes('awolowo') || normalizedUni.includes('oau')) {
-                                      jambContribText = `${jambVal} / 8 = ${(jambVal / 8).toFixed(2)} pts (50%)`;
-                                      postContribText = `${postVal} / 40 = ${postVal.toFixed(2)} pts (40% raw score out of 40)`;
-                                      olevelContribText = `${activeOlevelPoints.toFixed(2)} / 10 pts (10% max from 5 O'Level subjects)`;
-                                    } else if (formula === 'lasu_point_based') {
-                                      jambContribText = `${jambVal} / 8 = ${(jambVal / 8).toFixed(2)} pts (50%)`;
-                                      olevelContribText = `${activeOlevelPoints} pts (50%)`;
-                                    } else if (desc.includes('point-based')) {
-                                      if (normalizedUni.includes('futa') || (normalizedUni.includes('technology') && normalizedUni.includes('akure'))) {
-                                        jambContribText = `UTME: ${jambVal} / 400 * 75 = ${(jambVal / 400 * 75).toFixed(2)} pts (75%)`;
-                                        olevelContribText = `O'Level: ${activeOlevelPoints.toFixed(1)} / 25 pts (25% max, sum of 5 required subjects)`;
-                                      } else {
-                                        jambContribText = `${jambVal} / 8 = ${(jambVal / 8).toFixed(2)} pts (50%)`;
-                                        olevelContribText = `${activeOlevelPoints} pts (50%)`;
-                                      }
-                                    } else {
-                                      jambContribText = `${jambVal} / 8 = ${(jambVal / 8).toFixed(2)} pts (50%)`;
-                                      postContribText = computedScoringSystem?.hasPostUtme 
-                                        ? `${postVal} / 2 = ${(postVal / 2).toFixed(2)} pts (50%)`
-                                        : '';
-                                    }
-
-                                    const colsCount = [jambContribText, postContribText, olevelContribText].filter(Boolean).length;
-                                    const gridClass = colsCount === 3 ? 'grid-cols-3' : colsCount === 2 ? 'grid-cols-2' : 'grid-cols-1';
-
-                                    return (
-                                      <div className={`grid ${gridClass} gap-3 pb-2.5 border-b border-white/5`}>
-                                        {jambContribText && (
-                                          <div>
-                                            <span className="text-[7.5px] font-black text-gray-500 uppercase tracking-widest block">UTME Contribution</span>
-                                            <p className="font-extrabold text-white text-[10px]">{jambContribText}</p>
-                                          </div>
-                                        )}
-                                        {postContribText && (
-                                          <div>
-                                            <span className="text-[7.5px] font-black text-gray-500 uppercase tracking-widest block">
-                                              {normalizedUni.includes('fuoye') || normalizedUni.includes('oye-ekiti') ? 'Sitting Bonus' : 'Post-UTME Weight'}
-                                            </span>
-                                            <p className="font-extrabold text-white text-[10px]">{postContribText}</p>
-                                          </div>
-                                        )}
-                                        {olevelContribText && (
-                                          <div>
-                                            <span className="text-[7.5px] font-black text-gray-500 uppercase tracking-widest block">O'Level Weight</span>
-                                            <p className="font-extrabold text-white text-[10px]">{olevelContribText}</p>
-                                          </div>
-                                        )}
-                                      </div>
-                                    );
-                                  })()}
-                                  <div className="space-y-1.5 pt-1.5">
-                                    <span className="text-[7.5px] font-black text-gray-500 uppercase tracking-widest block border-b border-white/5 pb-1">Statutory Admission Pools & Quota Analyser</span>
-                                    <div className="flex justify-between text-[9px]">
-                                      <span>General National Merit Cutoff:</span>
-                                      <strong className="text-white font-mono">{quotaBreakdown.pureMeritCutoff}%</strong>
-                                    </div>
-                                    {stateOfOrigin && (isCatchmentState || isELDSState) ? (
-                                      <>
-                                        <div className="flex justify-between text-[9px] text-cyan-350">
-                                          <span>Target Admission Quota Pool:</span>
-                                          <span className="font-extrabold uppercase text-[8px] tracking-wider text-cyan-400">
-                                            {isCatchmentState ? '📍 Catchment Pool (35%)' : '✨ ELDS Pool (20%)'}
-                                          </span>
-                                        </div>
-                                        <div className="flex justify-between text-[9px] text-cyan-400 font-bold border-t border-white/5 pt-1">
-                                          <span>Estimated Pool Target Cutoff:</span>
-                                          <strong className="font-mono">~{quotaBreakdown.adjustedCutoff}%</strong>
-                                        </div>
-                                        <p className="text-[7.5px] text-gray-400 leading-normal font-sans py-1">
-                                          *Note: The quota provides preferential evaluation under a designated sub-pool of candidates. No physical percentage points are added to your raw aggregate score; you compete strictly against other candidates in this separate pool, which historically has a lower competitive threshold.
-                                        </p>
-                                      </>
-                                    ) : (
-                                      <div className="flex justify-between text-[9px] text-zinc-400">
-                                        <span>Target Admission Quota Pool:</span>
-                                        <span className="font-extrabold uppercase text-[8px] tracking-wider text-zinc-400">
-                                          📢 National Merit Pool (45%)
-                                        </span>
-                                      </div>
-                                    )}
-                                    <div className="flex justify-between border-t border-white/5 pt-1.5 font-black text-[9.5px]">
-                                      <span>Estimated Pool Buffer:</span>
-                                      <span className={`font-mono ${quotaBreakdown.scoreBuffer >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                        {quotaBreakdown.scoreBuffer >= 0 ? `+${quotaBreakdown.scoreBuffer}%` : `${quotaBreakdown.scoreBuffer}%`}
-                                        <span className="text-[7px] uppercase tracking-wider ml-1.5 px-1.5 py-0.5 bg-white/5 rounded-md font-bold">
-                                          {quotaBreakdown.scoreBuffer >= 2.5 ? 'Comfortable' : quotaBreakdown.scoreBuffer >= 0 ? 'Borderline' : 'High Risk'}
-                                        </span>
-                                      </span>
-                                    </div>
-                                  </div>
-                                  <div className="pt-2 border-t border-white/5 space-y-1">
-                                    <span className="text-[7.5px] font-black text-gray-500 uppercase tracking-widest block">Operational Integrity Audits</span>
-                                    <div className="flex items-center gap-1 text-[8.5px]">
-                                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-                                      <span>Sittings Mode: <strong className="text-white">{sittings === 1 ? 'Single sitting (No penalty)' : 'Multiple sittings (-2 points applied)'}</strong></span>
-                                    </div>
-                                    <div className="flex items-center gap-1 text-[8.5px]">
-                                      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isAR ? 'bg-amber-500' : 'bg-emerald-500'}`} />
-                                      <span>Awaiting Results: <strong className="text-white">{isAR ? 'Active (Predicted grades modeled)' : 'Inactive'}</strong></span>
-                                    </div>
-                                  </div>
-                                </div>
-                              </motion.div>
-                            )}
-                          </AnimatePresence>
-                        </div>
-                      )}
-
-                      {/* Save scenario */}
-                      <button
-                        onClick={handleSaveScenario}
-                        className="w-full py-2.5 border border-white/5 hover:border-cyan-500/20 rounded-xl hover:bg-cyan-500/5 transition-all text-[9px] font-black uppercase tracking-widest text-cyan-400 flex items-center justify-center gap-2 select-none active:scale-95"
-                      >
-                        💾 Save Current Scenario
-                      </button>
-                    </div>
-                  )}
-
-                    {/* Limited view paywall overlay for registered users on free tier */}
-                    {user && isLimitedView && (
-                      <div className="absolute inset-x-0 bottom-0 top-[60%] bg-gradient-to-t from-gray-900 via-gray-900/90 to-transparent flex flex-col items-center justify-end p-8 text-center">
-                        <div className="p-1 px-3 bg-amber-500/10 border border-amber-500/20 rounded-full text-[8px] font-black text-amber-400 uppercase tracking-widest mb-3">
-                          Daily Limit Reached
-                        </div>
-                        <h6 className="text-sm font-black mb-2">
-                          Daily Limit Reached
-                        </h6>
-                        <p className="text-[10px] text-gray-400 mb-4 max-w-[200px]">
-                          You have used your 1 free full-strategist calculation for today. Upgrade to check unlimited matches!
-                        </p>
-                        <button
-                          onClick={() => onPremiumRequired?.()}
-                          className="px-6 py-2.5 bg-gradient-to-r from-amber-500 to-yellow-500 text-black text-[10px] font-black uppercase tracking-widest rounded-lg shadow-xl hover:from-amber-400 hover:to-yellow-400 transition-all cursor-pointer"
-                        >
-                          Activate Scholar Pack
-                        </button>
-                      </div>
-                    )}
-                    </>
+              <AdmissionReportView
+                user={user}
+                report={normalizedReport}
+                targetUni={targetUni}
+                targetCourse={targetCourse || courseSearch}
+                jambScore={jambScore}
+                postUtmeScore={postUtmeScore}
+                subjects={subjects}
+                stateOfOrigin={stateOfOrigin}
+                sittings={sittings}
+                isAR={isAR}
+                isPostUtmePending={isPostUtmePending}
+                isOau={isOau}
+                computedScoringSystem={computedScoringSystem}
+                isAnalysisLoading={isAnalysisLoading}
+                isAiGenerating={isAiGenerating}
+                aiError={aiError}
+                aiQuota={aiQuota}
+                postUtmeStatus={targetUni ? getPostUtmeStatus(targetUni.name) : null}
+                targetAggregateInput={targetAggregateInput}
+                setTargetAggregateInput={setTargetAggregateInput}
+                reverseSolveFor={reverseSolveFor}
+                setReverseSolveFor={setReverseSolveFor}
+                isSimulating={isSimulating}
+                setIsSimulating={setIsSimulating}
+                simJamb={simJamb}
+                setSimJamb={setSimJamb}
+                simPost={simPost}
+                setSimPost={setSimPost}
+                simOlevelTotal={simOlevelTotal}
+                setSimOlevelTotal={setSimOlevelTotal}
+                simulatedAggregate={simulatedAggregate}
+                simulatedProbability={simulatedProbability}
+                onResetSimulator={() => {
+                  setIsSimulating(false);
+                  setSimJamb(parseFloat(jambScore) || 0);
+                  setSimPost(parseFloat(postUtmeScore) || 0);
+                  setSimOlevelTotal(calculateOlevelTotalPoints(subjects, targetUni?.name || ''));
+                }}
+                checkedRescueSteps={checkedRescueSteps}
+                onToggleRescueStep={toggleRescueStep}
+                checkedRoadmapTasks={checkedRoadmapTasks}
+                onToggleRoadmapTask={(task) => {
+                  const updated = { ...checkedRoadmapTasks, [task]: !checkedRoadmapTasks[task] };
+                  setCheckedRoadmapTasks(updated);
+                  try {
+                    localStorage.setItem('campusai_roadmap_checked', JSON.stringify(updated));
+                  } catch {}
+                }}
+                subscribedUnis={subscribedUnis}
+                onToggleSubscribeUni={(uniName) => {
+                  const isSub = subscribedUnis.includes(uniName);
+                  const updated = isSub ? subscribedUnis.filter(u => u !== uniName) : [...subscribedUnis, uniName];
+                  setSubscribedUnis(updated);
+                  try {
+                    localStorage.setItem('campusai_subscribed_unis', JSON.stringify(updated));
+                  } catch {}
+                }}
+                onClose={() => setShowResults(false)}
+                onLoginRequest={() => onLoginRequest?.()}
+                onSignUpRequest={() => (onSignUpRequest ? onSignUpRequest() : onLoginRequest?.())}
+                onOpenScholarModal={() => {
+                  if (onPremiumRequired) onPremiumRequired();
+                  else window.dispatchEvent(new CustomEvent('campusai_open_payment'));
+                }}
+                onRunAiAnalysis={handleRunAiAnalysis}
+                onDiscussWithAI={onDiscussWithAI}
+                onExportPdf={() => setIsPdfExportModalOpen(true)}
+                onOpenUploadHub={() => setIsUploadHubModalOpen(true)}
+                onShareResults={handleShareResults}
+                onSaveScenario={handleSaveScenario}
+                onTryAlternative={(altName) => {
+                  let nextCourse = altName;
+                  let matchedUni = null;
+                  if (altName.includes(' at ')) {
+                    const parts = altName.split(' at ');
+                    nextCourse = parts[0].trim();
+                    const schoolName = parts[1]?.trim();
+                    if (schoolName) {
+                      matchedUni = universityData.find((u: any) =>
+                        u.name?.toLowerCase().includes(schoolName.toLowerCase()) ||
+                        schoolName.toLowerCase().includes(u.name?.toLowerCase())
+                      );
+                    }
+                  }
+                  if (matchedUni) {
+                    setTargetUni(matchedUni);
+                    setUniSearch(matchedUni.name);
+                  }
+                  setTargetCourse(nextCourse);
+                  setCourseSearch(nextCourse);
+                  handleLaunchAuditInternal(true, true, matchedUni || targetUni, nextCourse);
+                }}
+                feedbackStatus={feedbackStatus}
+                onSelectHelpful={async (helpful) => {
+                  setFeedbackStatus(helpful ? 'helpful' : 'not_helpful');
+                  setPredictionHelpfulState(helpful);
+                  if (normalizedReport?.predictionId) {
+                    updatePredictionHelpfulness(normalizedReport.predictionId, helpful).catch(() => {});
+                  }
+                  await logUserActivity({
+                    userId: user?.uid || 'guest-feedback',
+                    type: 'calculation',
+                    title: 'Accuracy Feedback',
+                    description: `FEEDBACK: ${helpful ? 'Helpful' : 'Not Helpful'} prediction for ${targetCourse || courseSearch} at ${targetUni?.name}`,
+                  });
+                }}
+                showOutcomeForm={showOutcomeForm}
+                setShowOutcomeForm={setShowOutcomeForm}
+                outcomeFormSubmitted={outcomeFormSubmitted}
+                selectedOutcomeStatus={selectedOutcomeStatus}
+                setSelectedOutcomeStatus={setSelectedOutcomeStatus}
+                outcomeAdmissionType={outcomeAdmissionType}
+                setOutcomeAdmissionType={setOutcomeAdmissionType}
+                onSubmitOutcome={async () => {
+                  await submitAdmissionOutcome(
+                    normalizedReport?.predictionId || `pred_${Date.now()}`,
+                    user?.uid || 'guest',
+                    {
+                      actualOutcome: selectedOutcomeStatus,
+                      actualUni: targetUni?.name,
+                      actualCourse: targetCourse || courseSearch,
+                      admissionType: outcomeAdmissionType,
+                    }
                   );
-                })() : null}
-                </div>
-
-                {!user && aiResult && (
-                  <div className="p-6 md:p-8 bg-gradient-to-br from-blue-700 via-indigo-700 to-cyan-900 rounded-[24px] shadow-2xl text-white relative overflow-hidden border border-blue-400/30">
-                    <div className="absolute top-0 right-0 w-32 h-32 bg-cyan-400/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
-                    <div className="flex items-center gap-3 mb-3 relative z-10">
-                      <div className="p-2.5 bg-white/20 rounded-xl backdrop-blur-md">
-                        <Sparkles size={20} className="text-yellow-300 animate-pulse" />
-                      </div>
-                      <div>
-                        <h5 className="text-sm font-black uppercase tracking-tight text-white">Unlock Full Admission Diagnostic</h5>
-                        <p className="text-[9.5px] text-cyan-200 font-medium">Detailed AI probability strategy & history storage</p>
-                      </div>
-                    </div>
-                    <p className="text-xs text-blue-50/90 leading-relaxed mb-5 relative z-10">
-                      Great job calculating your aggregate score of <strong className="text-cyan-300">{aggregateScore}%</strong>! Create a free account to unlock your personalized AI admission forecast, compare multiple universities, and save your admission progress.
-                    </p>
-                    <button
-                      onClick={() => onLoginRequest?.()}
-                      className="w-full py-3.5 bg-white hover:bg-cyan-50 text-blue-900 rounded-xl font-black text-[11px] uppercase tracking-wider flex items-center justify-center gap-2 shadow-xl hover:shadow-cyan-500/20 active:scale-95 transition-all cursor-pointer relative z-10"
-                    >
-                      <Sparkles size={16} className="text-blue-600" /> Sign Up / Sign In To Unlock Full Report
-                    </button>
-                  </div>
-                )}
-
-                {user && aiResult && (
-                  <>
-                    {/* AI Analysis */}
-                    <div className={`p-6 md:p-8 bg-blue-600 rounded-[24px] shadow-lg text-white relative overflow-hidden ${isLimitedView ? 'opacity-50 grayscale' : ''}`}>
-                  <div className="flex items-center gap-3 mb-4">
-                    <Lightbulb size={18} className="text-white" />
-                    <h5 className="text-lg font-black uppercase tracking-tighter">AI Analysis</h5>
-                  </div>
-                  <p className="text-xs font-bold leading-relaxed italic opacity-95 mb-6">
-                    {isLimitedView
-                      ? user ? "Activate Scholar Pack to unlock detailed strategic counsel and probability mapping for your specific merit profile..."
-                              : "Sign in to unlock detailed strategic counsel and probability mapping for your specific merit profile..."
-                      : `"${aiResult.recommendation}"`}
-                  </p>
-                  <button
-                    onClick={() => !isLimitedView && onDiscussWithAI?.(`My aggregate for ${targetCourse} at ${targetUni?.name} is ${aggregateScore}%. What are my chances?`)}
-                    disabled={isLimitedView}
-                    className="w-full px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-black text-[10px] uppercase tracking-widest flex items-center justify-center gap-2 shadow-lg shadow-blue-500/20 active:scale-95 transition-all disabled:opacity-50"
-                  >
-                    <Brain size={14} /> {isLimitedView ? 'Strategy Locked' : 'Strategy Sync'}
-                  </button>
-                </div>
-
-                {/* Share */}
-                <button
-                  onClick={handleShareResults}
-                  className="w-full py-4 border-2 border-white/10 rounded-[24px] flex items-center justify-center gap-3 group hover:border-blue-500/30 transition-all active:scale-95"
-                >
-                  <div className="w-8 h-8 rounded-full bg-blue-500/10 flex items-center justify-center group-hover:scale-110 transition-transform">
-                    <Share2 size={14} className="text-blue-500" />
-                  </div>
-                  <div className="text-left">
-                    <p className="text-[10px] font-black text-white uppercase tracking-widest leading-none mb-1">Invite Friends</p>
-                    <p className="text-[8px] font-medium text-gray-500 uppercase tracking-widest">Share analysis & help others</p>
-                  </div>
-                </button>
-
-                {/* Google review */}
-                {!reviewPromptDismissed && (
-                  <div className="p-5 bg-gradient-to-r from-amber-500/15 to-yellow-500/5 border border-amber-500/20 rounded-[24px] space-y-3 relative overflow-hidden group">
-                    <div className="absolute top-0 right-0 w-24 h-24 bg-amber-500/5 rounded-full blur-2xl -mr-3 -mt-3 pointer-events-none transition-transform group-hover:scale-125" />
-                    <button type="button" onClick={handleDismissReviewPrompt} className="absolute top-4 right-4 text-gray-400 hover:text-white transition-colors z-20 cursor-pointer p-1 rounded-lg hover:bg-white/5" aria-label="Dismiss review prompt">
-                      <X size={14} />
-                    </button>
-                    <div className="flex items-center gap-3 relative z-10">
-                      <div className="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center shrink-0">
-                        <Award size={16} className="text-amber-400 animate-pulse" />
-                      </div>
-                      <div className="text-left">
-                        <h6 className="text-[10px] font-black text-amber-300 uppercase tracking-widest leading-none mb-1">Supported by your results?</h6>
-                        <p className="text-[8px] font-bold text-gray-400 uppercase tracking-widest">Help other students on Google</p>
-                      </div>
-                    </div>
-                    <p className="text-[9.5px] font-semibold leading-relaxed text-gray-300 relative z-10 text-left pr-4">
-                      If our <strong>2026 Admissions Strategist</strong> helped you calculate your aggregate score, please support us with a 5-star review on Google! It takes only 10 seconds.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => { window.open('https://g.page/r/CSYvNrgamqOHEBM/review', '_blank'); handleReviewed(); }}
-                      className="w-full py-3 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-black font-black text-[9.5px] uppercase tracking-[0.1em] rounded-xl transition-all flex items-center justify-center gap-2 shadow-lg active:scale-95 cursor-pointer relative z-10"
-                    >
-                      ⭐⭐⭐⭐⭐ Write Google Review
-                    </button>
-                  </div>
-                )}
-
-                {/* Alternatives */}
-                {user && !isLimitedView && aiResult.alternatives?.length > 0 && (
-                  <div className="bg-white/5 border border-white/10 rounded-[24px] p-6 md:p-8">
-                    <div className="flex items-center gap-3 mb-4">
-                      <ArrowRight size={18} className="text-gray-400" />
-                      <h5 className="text-lg font-black uppercase tracking-tighter text-white">Alternatives</h5>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {aiResult.alternatives.map((alt: any, idx: number) => (
-                        <div key={idx} className="p-4 bg-white/5 hover:bg-white/10 transition-colors border border-white/5 rounded-xl flex flex-col justify-between">
-                          <div>
-                            <div className="flex justify-between items-start mb-2 gap-2">
-                              <h6 className="font-bold text-white text-[10px] leading-tight">{alt.name}</h6>
-                              <span className="shrink-0 px-2 py-0.5 bg-cyan-500/10 text-cyan-400 rounded-md text-[7px] font-black tracking-widest uppercase">{alt.matchPercentage}</span>
-                            </div>
-                            <p className="text-[9px] text-gray-400 leading-tight font-medium line-clamp-2 mb-3">{alt.reasoning}</p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              let courseName = alt.name;
-                              let matchedUni = null;
-                              if (alt.name.includes(" at ")) {
-                                const parts = alt.name.split(" at ");
-                                courseName = parts[0].trim();
-                                const schoolName = parts[1]?.trim();
-                                if (schoolName) {
-                                  matchedUni = universityData.find((u: any) => 
-                                    u.name?.toLowerCase().includes(schoolName.toLowerCase()) || 
-                                    schoolName.toLowerCase().includes(u.name?.toLowerCase())
-                                  );
-                                }
-                              }
-                              if (matchedUni) {
-                                setTargetUni(matchedUni);
-                                setUniSearch(matchedUni.name);
-                              }
-                              setTargetCourse(courseName);
-                              setCourseSearch(courseName);
-                              // Trigger calculating this new course synchronously
-                              handleLaunchAuditInternal(true, true, matchedUni || targetUni, courseName);
-                            }}
-                            className="w-full py-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 border border-cyan-500/20 rounded-lg text-[8px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1 mt-auto"
-                          >
-                            <RefreshCw size={8} /> Try Re-Calculate
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Entry budget */}
-                {user && aiResult.fresherBudget && (
-                  <div className="bg-emerald-950/30 border border-emerald-500/20 rounded-[24px] p-6 md:p-8">
-                    <div className="flex items-center gap-3 mb-4">
-                      <Wallet size={18} className="text-emerald-400" />
-                      <h5 className="text-lg font-black uppercase tracking-tighter text-white">Entry Budget</h5>
-                    </div>
-                    <div className="text-[10px] text-gray-300 leading-relaxed font-medium bg-emerald-500/5 p-4 rounded-xl border border-emerald-500/10 whitespace-pre-wrap">
-                      {aiResult.fresherBudget}
-                    </div>
-                  </div>
-                )}
-
-                {/* Feedback */}
-                <div className="bg-white/5 border border-white/10 rounded-[24px] p-6 space-y-6">
-                  <div>
-                    <h5 className="text-[14px] font-black uppercase tracking-tighter text-white flex items-center gap-2">
-                      <span>📊</span> Help Us Improve Accuracy
-                    </h5>
-                    <p className="text-[10px] text-gray-400 mt-1">Your feedback aggregates directly to guide algorithms and upcoming cutoff calibrations.</p>
-                  </div>
-
-                  {/* Helpful or not */}
-                  <div className="p-4 bg-white/[0.02] border border-white/5 rounded-2xl">
-                    <p className="text-[11px] font-bold text-gray-200 uppercase tracking-wide mb-3 text-left">Is this admission prediction helpful?</p>
-                    {feedbackStatus === 'none' ? (
-                      <div className="flex gap-2">
-                        <button type="button"
-                          onClick={async () => { setFeedbackStatus('helpful'); await logUserActivity({ userId: user?.uid || 'guest-feedback', type: 'calculation', title: 'Accuracy Feedback', description: `FEEDBACK: 👍 Helpful prediction for ${targetCourse || courseSearch} at ${targetUni?.name}` }); }}
-                          className="flex-grow py-3 px-4 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 rounded-xl font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer active:scale-95"
-                        >👍 Helpful</button>
-                        <button type="button"
-                          onClick={async () => { setFeedbackStatus('not_helpful'); await logUserActivity({ userId: user?.uid || 'guest-feedback', type: 'calculation', title: 'Accuracy Feedback', description: `FEEDBACK: 👎 Unhelpful prediction for ${targetCourse || courseSearch} at ${targetUni?.name}` }); }}
-                          className="flex-grow py-3 px-4 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/20 rounded-xl font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer active:scale-95"
-                        >👎 Not Helpful</button>
-                      </div>
-                    ) : (
-                      <div className="p-2 text-center text-emerald-400 text-[10px] font-bold uppercase tracking-wider bg-emerald-500/5 rounded-xl border border-emerald-500/10 flex items-center justify-center gap-2">
-                        <span>🎉</span> Thank you! Your response has been recorded.
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Admission tracker */}
-                  <div className="p-4 bg-white/[0.02] border border-white/5 rounded-2xl">
-                    <p className="text-[11px] font-bold text-gray-200 uppercase tracking-wide mb-1 text-left">Admissions Status Tracker</p>
-                    <p className="text-[8px] text-gray-500 uppercase tracking-widest mb-3 text-left">Keep track after the admission list is out</p>
-                    {admissionStatus === 'none' ? (
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <button type="button"
-                          onClick={async () => { setAdmissionStatus('gained'); await logUserActivity({ userId: user?.uid || 'guest-feedback', type: 'calculation', title: 'Admission Outcome', description: `OUTCOME: 🎉 Gained Admission for ${targetCourse || courseSearch} at ${targetUni?.name}!` }); }}
-                          className="flex-1 py-3 px-4 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 border border-cyan-500/20 rounded-xl font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer active:scale-95"
-                        >🎉 Yes, I was Admitted!</button>
-                        <button type="button"
-                          onClick={async () => { setAdmissionStatus('not_yet'); await logUserActivity({ userId: user?.uid || 'guest-feedback', type: 'calculation', title: 'Admission Outcome', description: `OUTCOME: ⏳ Not admitted / pending for ${targetCourse || courseSearch} at ${targetUni?.name}` }); }}
-                          className="flex-1 py-3 px-4 bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 rounded-xl font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer active:scale-95"
-                        >⏳ Not Admitted / Other</button>
-                      </div>
-                    ) : admissionStatus === 'gained' ? (
-                      <div className="space-y-3">
-                        <div className="p-3 text-center text-cyan-400 text-[10px] font-bold uppercase tracking-wider bg-cyan-500/5 rounded-xl border border-cyan-500/10 flex flex-col items-center justify-center gap-1">
-                          <span className="text-lg">🎓 Big Congratulations!</span>
-                          <span>Your success has been successfully verified!</span>
-                        </div>
-                        <div className="p-3.5 bg-gradient-to-r from-amber-500/10 to-yellow-500/5 rounded-xl border border-amber-500/20 text-center space-y-2">
-                          <p className="text-[10px] font-bold text-amber-300 uppercase">Share Your Success Story!</p>
-                          <p className="text-[8px] text-gray-400 leading-normal uppercase">Nothing builds trust like mutual success. Let other candidates hear your testimony on our community boards!</p>
-                          <button type="button"
-                            onClick={() => window.open(`https://wa.me/2349169760634?text=Hello CampusAI! CampusAI predicted my admission correctly. I have been admitted for ${targetCourse || courseSearch} at ${targetUni?.name}!`, '_blank')}
-                            className="w-full py-2.5 bg-amber-500 text-black font-black text-[9px] uppercase tracking-widest rounded-lg hover:bg-amber-400 transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"
-                          >💬 Submit Testimony</button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="p-3.5 text-center text-gray-400 text-[9.5px] font-bold uppercase tracking-wide bg-white/5 rounded-xl border border-white/5 flex flex-col items-center justify-center gap-1">
-                        <span>Keep pushing, Scholar!</span>
-                        <span className="text-[8px] font-normal lowercase leading-relaxed">Consider evaluating alternative programs listed inside your report below to boost your safety options.</span>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Disclaimer + WhatsApp */}
-                <div className="px-6 py-4 flex flex-col gap-4">
-                  <div className="p-4 bg-white/5 border border-white/10 rounded-2xl space-y-2">
-                    <div className="flex items-center gap-1.5 text-cyan-400">
-                      <ShieldCheck size={14} />
-                      <span className="text-[7.5px] font-black uppercase tracking-widest font-mono">AI Model Last updated: August 4, 2026</span>
-                    </div>
-                    <div className="flex items-start gap-3">
-                      <Info size={16} className="text-gray-400 shrink-0 mt-0.5" />
-                      <p className="text-[9px] text-gray-400 font-medium leading-relaxed italic">
-                        Estimates are based on historical data, official institutional cutoffs, and statutory catchment quotas. Final admission decisions are strictly decided by the institutions' senates and JAMB.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => window.open('https://wa.me/2349169760634?text=Hello CampusAI, I have a question about my admission chances.', '_blank')}
-                    className="w-full py-3 bg-emerald-600/10 border border-emerald-600/20 text-emerald-400 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2 hover:bg-emerald-600 hover:text-white transition-all group"
-                  >
-                    <MessageCircle size={14} className="group-hover:animate-bounce" /> Ask on WhatsApp
-                  </button>
-
-                  {/* Contextual Admission Bulletins for the Audited Institution */}
-                  <div className="pt-2">
-                    <SideNewsWidget 
-                      context="calculator" 
-                      institution={targetUni?.name}
-                      limit={2}
-                      title={`Latest ${targetUni?.name ? `${targetUni.name} & ` : ''}Admission Bulletins`}
-                    />
-                  </div>
-                </div>
-                  </>
-                )}
-              </motion.div>
-
+                  setOutcomeFormSubmitted(true);
+                  setShowOutcomeForm(false);
+                  setAdmissionStatus(selectedOutcomeStatus === 'admitted' ? 'gained' : 'not_yet');
+                }}
+                reviewPromptDismissed={reviewPromptDismissed}
+                onDismissReview={handleDismissReviewPrompt}
+                onReviewed={handleReviewed}
+              />
             ) : (
               /* Awaiting state with live contextual admission news */
               <div className="space-y-6">
@@ -7066,12 +5112,12 @@ ${isSurplus
                     <Brain size={28} />
                   </div>
                   <h3 className="text-base font-black uppercase tracking-tight mb-1 text-white">Awaiting Parameters</h3>
-                  <p className="text-gray-400 text-[10px] font-medium max-w-[260px]">Enter your JAMB score & subjects to map your 2026 admission probability matrix.</p>
+                  <p className="text-gray-400 text-[10px] font-medium max-w-[260px]">Enter your JAMB score & subjects to calculate your aggregate and 2026 admission matrix.</p>
                 </div>
 
                 {/* Relevant live news bulletins while student is working */}
-                <SideNewsWidget 
-                  context="calculator" 
+                <SideNewsWidget
+                  context="calculator"
                   institution={targetUni?.name}
                   limit={3}
                 />
@@ -8553,7 +6599,7 @@ ${isSurplus
               hasPostUtme: computedScoringSystem ? computedScoringSystem.hasPostUtme : !((targetUni?.name || '').toLowerCase().includes('futa') || (targetUni?.name || '').toLowerCase().includes('akure') || (targetUni?.name || '').toLowerCase().includes('lasu')),
               olevelPoints: activeOlevelPoints,
               computedScoringSystem,
-              aiResult
+              aiResult: normalizedReport || aiResult
             }}
           />
         </Suspense>

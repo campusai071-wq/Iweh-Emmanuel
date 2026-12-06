@@ -119,8 +119,9 @@ export const ContextualNewsRail: React.FC<ContextualNewsRailProps> = ({ onReadAr
 
   const pathname = location.pathname;
 
-  // Don't show on admin, auth, or full screen exam modes
+  // Don't show on homepage, admin, auth, or news pages
   const shouldHide = useMemo(() => {
+    if (pathname === '/') return true;
     if (pathname.startsWith('/admin')) return true;
     if (pathname.startsWith('/login') || pathname.startsWith('/signup') || pathname.startsWith('/auth')) return true;
     if (pathname === '/news' || pathname.startsWith('/news/')) return true; // already on news page

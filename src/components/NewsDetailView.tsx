@@ -26,6 +26,7 @@ import { OfficialPdfDownloadCard } from './OfficialPdfDownloadCard';
 import { ResponsiveMarkdownTable, TableHead, TableBody, TableRow, TableHeaderCell, TableCell } from './ResponsiveMarkdownTable';
 import { formatNewsPostTime } from '../utils/dateUtils';
 import AdUnit from './AdUnit';
+import { getAuthHeaders } from '../lib/authHeaders';
 
 interface NewsDetailViewProps {
   news?: NewsItem;
@@ -1259,9 +1260,10 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
                       type="button"
                       onClick={async () => {
                         try {
+                          const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
                           await fetch('/api/admin/clear-seo-cache', {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers,
                             body: JSON.stringify({ slug: news.slug || news.id })
                           });
                           alert("✅ Link preview cache purged successfully! If sharing on Facebook, you can also click 'Refresh on Facebook Debugger'.");
@@ -1825,7 +1827,6 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
                       <div className="flex items-center justify-between mb-1.5">
                         <div className="flex items-center gap-2">
                           <span className="font-black text-xs md:text-sm dark:text-white uppercase tracking-tight">{comment.displayName}</span>
-                          {comment.uid === '5ej852963@gmail.com' && <ShieldCheck size={14} className="text-blue-500" />}
                         </div>
                         <div className="flex items-center gap-3">
                           <span className="text-[8px] font-bold text-gray-400 uppercase">

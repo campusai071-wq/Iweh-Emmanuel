@@ -2,7 +2,6 @@ import axios from 'axios';
 import { getApiUrl } from './utils';
 import universityData from '../data/universities';
 import masterCourses from '../data/masterCourses.json';
-import { BASELINE_RELEASES } from '../data/postUtmeData';
 
 export type UnifiedResultType =
   | 'internal-tool'
@@ -113,16 +112,6 @@ const CORE_PLATFORM_FEATURES: InternalFeatureItem[] = [
     badge: 'Topic Analytics'
   },
   {
-    id: 'tool-cbt-locator',
-    title: 'JAMB CBT Center & Campus Locator',
-    subtitle: 'Grounded Maps & Accredited Venues',
-    url: '/cbt-locator',
-    content: 'Find accredited JAMB CBT registration and examination centers nationwide, campus landmarks, and student hostels with Google Maps grounding.',
-    keywords: ['cbt center', 'center locator', 'locator', 'jamb center', 'accredited centers', 'where to register', 'exam center', 'maps', 'cbt venues'],
-    type: 'internal-resource',
-    badge: 'Center Locator'
-  },
-  {
     id: 'tool-study-hub',
     title: 'Study Hub & Topic Revision Drills',
     subtitle: 'Subject Mastery, Formulas & Notes',
@@ -151,16 +140,6 @@ const CORE_PLATFORM_FEATURES: InternalFeatureItem[] = [
     keywords: ['syllabus', 'syllabuses', 'utme syllabus', 'jamb syllabus', 'curriculum', 'topics', 'recommended text', 'exam scope', 'waec syllabus'],
     type: 'internal-resource',
     badge: 'Syllabus Explorer'
-  },
-  {
-    id: 'tool-postutme-hub',
-    title: '2026 Post-UTME Screening Hub & Release Calendar',
-    subtitle: 'Registration Schedules & Cut-off Dates',
-    url: '/postutme',
-    content: 'Live tracking of official 2026 Post-UTME screening forms, registration opening & closing dates, application portals, and departmental cutoffs.',
-    keywords: ['post utme', 'post-utme', 'screening', 'forms', 'registration dates', 'deadline', 'is post utme out', 'screening dates', 'screening calendar'],
-    type: 'internal-resource',
-    badge: 'Screening Hub'
   },
   {
     id: 'tool-university-directory',
@@ -201,16 +180,6 @@ const CORE_PLATFORM_FEATURES: InternalFeatureItem[] = [
     keywords: ['chat', 'ai coach', 'ai advisor', 'tutor', 'admissions help', 'guidance', 'gemini', 'assistant'],
     type: 'internal-tool',
     badge: 'AI Coach'
-  },
-  {
-    id: 'tool-pdf-store',
-    title: 'Academic PDF Store & Vault',
-    subtitle: 'Past Questions & Verified Brochures',
-    url: '/pdf-store',
-    content: 'Official past examination questions, verified subject syllabus brochures, and academic prep PDF downloads.',
-    keywords: ['pdf store', 'pdf', 'past questions', 'downloads', 'materials', 'ebooks', 'vault'],
-    type: 'internal-resource',
-    badge: 'PDF Vault'
   },
   {
     id: 'tool-admission-news',
@@ -312,7 +281,6 @@ export const searchInternalCampusAI = (rawQuery: string): UnifiedSearchResult[] 
 
   const isCalcIntent = normalizedQuery.includes('calc') || normalizedQuery.includes('aggregate') || normalizedQuery.includes('score');
   const isSyllabusIntent = normalizedQuery.includes('syllabus') || normalizedQuery.includes('curriculum') || normalizedQuery.includes('topics');
-  const isPostUtmeIntent = normalizedQuery.includes('post utme') || normalizedQuery.includes('screening') || normalizedQuery.includes('form');
 
   // 0. Numeric JAMB Score Intent Handler (e.g. '280', '310', '180')
   const numMatch = normalizedQuery.match(/^(\d{3})$/);
@@ -371,7 +339,6 @@ export const searchInternalCampusAI = (rawQuery: string): UnifiedSearchResult[] 
     // Intent boosts
     if (isCalcIntent && feat.type === 'internal-calculator') score += 15;
     if (isSyllabusIntent && feat.id === 'tool-syllabus-explorer') score += 25;
-    if (isPostUtmeIntent && feat.id === 'tool-postutme-hub') score += 25;
 
     if (score >= 20) {
       results.push({
@@ -496,35 +463,7 @@ export const searchInternalCampusAI = (rawQuery: string): UnifiedSearchResult[] 
     }
   }
 
-  // 5. Post-UTME Screening Hub Releases
-  if (BASELINE_RELEASES) {
-    for (const [schoolName, release] of Object.entries(BASELINE_RELEASES)) {
-      let score = scoreMatch(schoolName, 1.1);
-      if (isPostUtmeIntent && scoreMatch(schoolName) > 20) {
-        score += 30;
-      }
-
-      if (score >= 28) {
-        results.push({
-          score: score + 5,
-          item: {
-            id: `postutme-${normalizeString(schoolName).replace(/\s+/g, '-')}`,
-            title: `${schoolName} Post-UTME Screening Status`,
-            subtitle: `Status: ${release.statusText || 'Pending'}`,
-            url: '/postutme',
-            content: release.details || `${schoolName} 2026/2027 Post-UTME screening status: ${release.statusText || 'Pending'}. Cut-off: ${release.cutoffScore || 'TBA'}.`,
-            source: 'CampusAI Screening Hub',
-            type: 'internal-resource',
-            badge: release.statusText || 'Post-UTME Hub',
-            isInternal: true,
-            isLocal: true
-          }
-        });
-      }
-    }
-  }
-
-  // 6. Master Degree Programmes / Courses (from masterCourses.json)
+  // 5. Master Degree Programmes / Courses (from masterCourses.json)
   if (Array.isArray(masterCourses)) {
     for (const course of masterCourses as Array<{ id: string; title: string }>) {
       const score = scoreMatch(course.title, 1.2);

@@ -21,8 +21,8 @@ test.describe('CampusAI Homepage', () => {
     
     // Check key tool cards in the tools grid
     await expect(page.getByText('Aggregate Calculator').first()).toBeVisible();
-    await expect(page.getByText('Syllabus Finder').first()).toBeVisible();
-    await expect(page.getByText('UNILAG Calculator').first()).toBeVisible();
+    await expect(page.getByText('Syllabus Explorer').first()).toBeVisible();
+    await expect(page.getByText('JAMB CBT Simulator').first()).toBeVisible();
     await expect(page.getByText('Admission Checklist').first()).toBeVisible();
   });
 });

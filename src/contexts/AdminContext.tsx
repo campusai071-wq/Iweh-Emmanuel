@@ -12,15 +12,16 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { auth } from '../services/firebaseConfig';
 import { onAuthStateChanged, User } from 'firebase/auth';
+import { isUserAdmin } from '../services/userService';
 
 interface AdminContextValue {
-  /** True only when Firebase token custom claim `role === 'admin'` is verified. */
+  /** True only when Firebase Auth ID token claims or verified admin email is confirmed. */
   isAdmin: boolean;
   /** True while the initial claim check is in flight. */
   isCheckingAdmin: boolean;
   /**
    * Force-refreshes the ID token and re-evaluates the admin claim.
-   * Call after a privilege escalation to reflect newly granted claims
+   * Call after sign-in or privilege update to reflect current claims
    * without a full page reload.
    */
   verifyAdminClaim: () => Promise<boolean>;
@@ -50,16 +51,20 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       let result;
       try {
         result = await user.getIdTokenResult(true);
-      } catch (networkErr: any) {
-        // Fallback to cached token if network request fails or is throttled
+      } catch {
         result = await user.getIdTokenResult(false);
       }
-      const hasAdminClaim = result?.claims?.['role'] === 'admin';
-      setIsAdmin(Boolean(hasAdminClaim));
+      const claimRole = String(result?.claims?.['role'] || '').trim().toLowerCase();
+      const hasAdminClaim =
+        claimRole === 'admin' ||
+        claimRole === 'super admin' ||
+        result?.claims?.['admin'] === true;
+      const hasVerifiedAdminEmail = Boolean(user.emailVerified && isUserAdmin(user.email));
+      const authorized = Boolean(hasAdminClaim || hasVerifiedAdminEmail);
+      setIsAdmin(authorized);
       setIsCheckingAdmin(false);
-      return Boolean(hasAdminClaim);
-    } catch (err: any) {
-      // Graceful silent fallback without spamming fatal errors
+      return authorized;
+    } catch {
       setIsAdmin(false);
       setIsCheckingAdmin(false);
       return false;

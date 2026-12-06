@@ -1,0 +1,1227 @@
+// @vitest-environment node
+import http from "http";
+import axios from "axios";
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vitest";
+
+// In-memory mock store used when Admin SDK is active (zero real Firebase calls)
+const mockState = vi.hoisted(() => {
+  const apps: any[] = [];
+  const store = new Map<string, Map<string, any>>();
+  let autoIdSeq = 1;
+  const verifyIdTokenMock = vi.fn();
+
+  const ensureCollection = (name: string) => {
+    if (!store.has(name)) {
+      store.set(name, new Map<string, any>());
+    }
+    return store.get(name)!;
+  };
+
+  const reset = () => {
+    apps.length = 0;
+    store.clear();
+    autoIdSeq = 1;
+    verifyIdTokenMock.mockReset();
+  };
+
+  const buildQuery = (collectionName: string, filters: Array<{ field: string; op: string; val: any }> = [], limitVal?: number) => {
+    const executeGet = async () => {
+      const col = ensureCollection(collectionName);
+      let entries = Array.from(col.entries()).map(([id, data]) => ({ id, data: { ...data } }));
+      for (const f of filters) {
+        entries = entries.filter((item) => {
+          if (f.op === "==") return item.data?.[f.field] === f.val;
+          return true;
+        });
+      }
+      if (typeof limitVal === "number") {
+        entries = entries.slice(0, limitVal);
+      }
+      const docs = entries.map((entry) => ({
+        id: entry.id,
+        exists: true,
+        ref: makeDocRef(collectionName, entry.id),
+        data: () => ({ ...entry.data }),
+      }));
+      return {
+        empty: docs.length === 0,
+        size: docs.length,
+        docs,
+        forEach: (cb: (doc: any) => void) => docs.forEach(cb),
+      };
+    };
+
+    const qObj: any = {
+      where: (field: string, op: string, val: any) => buildQuery(collectionName, [...filters, { field, op, val }], limitVal),
+      orderBy: () => qObj,
+      startAfter: () => qObj,
+      limit: (n: number) => buildQuery(collectionName, filters, n),
+      get: executeGet,
+      count: () => ({
+        get: async () => {
+          const snap = await executeGet();
+          return { data: () => ({ count: snap.size }) };
+        },
+      }),
+    };
+    return qObj;
+  };
+
+  const makeDocRef = (collectionName: string, docId: string): any => {
+    const ref: any = {
+      id: docId,
+      get: async () => {
+        const col = ensureCollection(collectionName);
+        const found = col.get(docId);
+        return {
+          id: docId,
+          ref,
+          exists: found !== undefined,
+          data: () => (found ? { ...found } : undefined),
+        };
+      },
+      set: async (data: any, opts?: { merge?: boolean }) => {
+        const col = ensureCollection(collectionName);
+        if (opts?.merge && col.has(docId)) {
+          col.set(docId, { ...col.get(docId), ...data });
+        } else {
+          col.set(docId, { ...data });
+        }
+      },
+      update: async (updates: any) => {
+        const col = ensureCollection(collectionName);
+        const existing = col.get(docId);
+        if (!existing) throw new Error(`Document ${collectionName}/${docId} not found`);
+        col.set(docId, { ...existing, ...updates });
+      },
+      delete: async () => {
+        ensureCollection(collectionName).delete(docId);
+      },
+    };
+    return ref;
+  };
+
+  const mockFirestore = {
+    collection: (name: string) => ({
+      doc: (docId?: string) => makeDocRef(name, docId || `auto_${autoIdSeq++}`),
+      add: async (data: any) => {
+        const id = `auto_${autoIdSeq++}`;
+        ensureCollection(name).set(id, { ...data });
+        return makeDocRef(name, id);
+      },
+      where: (field: string, op: string, val: any) => buildQuery(name, [{ field, op, val }]),
+      orderBy: () => buildQuery(name),
+      limit: (n: number) => buildQuery(name, [], n),
+      get: () => buildQuery(name).get(),
+      count: () => buildQuery(name).count(),
+    }),
+    runTransaction: async <T>(fn: (tx: any) => Promise<T>): Promise<T> => {
+      let hasWritten = false;
+      const queuedWrites: Array<() => Promise<void>> = [];
+      const tx = {
+        get: async (ref: any) => {
+          if (hasWritten) {
+            throw new Error("Firestore transaction read-after-write violation");
+          }
+          return ref.get();
+        },
+        set: (ref: any, data: any, opts?: { merge?: boolean }) => {
+          hasWritten = true;
+          queuedWrites.push(() => ref.set(data, opts));
+        },
+        update: (ref: any, data: any) => {
+          hasWritten = true;
+          queuedWrites.push(() => ref.update(data));
+        },
+      };
+      const result = await fn(tx);
+      for (const write of queuedWrites) {
+        await write();
+      }
+      return result;
+    },
+    batch: () => {
+      const ops: Array<() => Promise<void>> = [];
+      return {
+        delete: (ref: any) => ops.push(() => ref.delete()),
+        set: (ref: any, data: any, opts?: any) => ops.push(() => ref.set(data, opts)),
+        commit: async () => {
+          for (const op of ops) await op();
+        },
+      };
+    },
+  };
+
+  return { apps, store, ensureCollection, reset, mockFirestore, verifyIdTokenMock };
+});
+
+vi.mock("firebase-admin/app", () => ({
+  initializeApp: vi.fn((options: any = {}, name = "[DEFAULT]") => {
+    const app = { name, options };
+    mockState.apps.push(app);
+    return app;
+  }),
+  getApps: vi.fn(() => mockState.apps),
+  getApp: vi.fn((name = "[DEFAULT]") => {
+    const app = mockState.apps.find((a) => a.name === name);
+    if (!app) throw new Error(`App ${name} not initialized`);
+    return app;
+  }),
+  cert: vi.fn((sa: any) => ({ __mockCert: true, projectId: sa?.projectId || sa?.project_id })),
+  applicationDefault: vi.fn(() => ({ __mockAdc: true })),
+}));
+
+vi.mock("firebase-admin/firestore", () => ({
+  getFirestore: vi.fn(() => mockState.mockFirestore),
+  Timestamp: {
+    now: () => ({ toDate: () => new Date(), seconds: Math.floor(Date.now() / 1000), nanoseconds: 0 }),
+    fromMillis: (ms: number) => ({ toDate: () => new Date(ms), seconds: Math.floor(ms / 1000), nanoseconds: 0 }),
+  },
+  FieldValue: {
+    increment: (n: number) => n,
+    serverTimestamp: () => new Date().toISOString(),
+  },
+}));
+
+vi.mock("firebase-admin/auth", () => ({
+  getAuth: vi.fn(() => ({ verifyIdToken: mockState.verifyIdTokenMock })),
+}));
+
+// Prevent any server-side Client SDK network fallback from touching live Firestore during tests
+vi.mock("firebase/app", () => ({
+  initializeApp: vi.fn(() => ({ name: "[CLIENT_MOCK]" })),
+  getApps: vi.fn(() => [{ name: "[CLIENT_MOCK]" }]),
+}));
+
+vi.mock("firebase/firestore", () => ({
+  initializeFirestore: vi.fn(() => ({ __mockClientDb: true })),
+  collection: vi.fn((_db: any, name: string) => ({ __collectionName: name })),
+  query: vi.fn((...args: any[]) => ({ __queryArgs: args })),
+  orderBy: vi.fn(),
+  limit: vi.fn(),
+  where: vi.fn(),
+  startAfter: vi.fn(),
+  doc: vi.fn(),
+  getDoc: vi.fn(async () => ({ exists: () => false, data: () => ({}) })),
+  getDocs: vi.fn(async () => ({ forEach: () => {}, size: 0, docs: [] })),
+  getCountFromServer: vi.fn(async () => ({ data: () => ({ count: 0 }) })),
+  Timestamp: {
+    fromMillis: (ms: number) => ({ seconds: Math.floor(ms / 1000), nanoseconds: 0 }),
+  },
+}));
+
+import { app } from "./server";
+import { resetFirebaseAdminForTesting } from "./firebaseAdmin";
+
+const ADMIN_CRED_ENV_KEYS = [
+  "FIREBASE_SERVICE_ACCOUNT_KEY",
+  "FIREBASE_SERVICE_ACCOUNT_JSON",
+  "FIREBASE_CLIENT_EMAIL",
+  "FIREBASE_PRIVATE_KEY",
+  "FIREBASE_PROJECT_ID",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "FIREBASE_USE_ADC",
+];
+
+function clearAdminCredEnv() {
+  for (const key of ADMIN_CRED_ENV_KEYS) {
+    delete process.env[key];
+  }
+}
+
+function enableMockAdminCredentials() {
+  clearAdminCredEnv();
+  process.env.FIREBASE_SERVICE_ACCOUNT_KEY = JSON.stringify({
+    project_id: "planning-with-ai-e00fb",
+    client_email: "mock-admin@planning-with-ai-e00fb.iam.gserviceaccount.com",
+    private_key: "mock-private-key-line-1\\nline-2",
+  });
+}
+
+const PAYMENT_ENV_KEYS = [
+  "FLUTTERWAVE_SECRET_KEY",
+  "FLUTTERWAVE_WEBHOOK_SECRET",
+  "PROMO_VOUCHER_CODES",
+  "RESEND_API_KEY",
+];
+
+function clearPaymentEnv() {
+  for (const key of PAYMENT_ENV_KEYS) {
+    delete process.env[key];
+  }
+}
+
+describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () => {
+  let server: http.Server;
+  let baseUrl = "";
+  const savedEnv: Record<string, string | undefined> = {};
+  const adminEmail = (process.env.ADMIN_EMAIL || "eiweh123@gmail.com").split(",")[0].trim().toLowerCase();
+  let axiosGetSpy: any;
+
+  const TOKENS = {
+    adminEmail: "valid-admin-email-token",
+    adminClaim: "valid-admin-claim-token",
+    unverifiedAdminEmail: "unverified-admin-email-token",
+    student1: "valid-student-1-token",
+    student2: "valid-student-2-token",
+  };
+
+  function configureDefaultTokenVerifier() {
+    mockState.verifyIdTokenMock.mockImplementation(async (token: string) => {
+      if (token === TOKENS.adminEmail) {
+        return { uid: "admin-uid-1", email: adminEmail, email_verified: true };
+      }
+      if (token === TOKENS.adminClaim) {
+        return { uid: "admin-uid-2", email: "ops@campusai.com.ng", email_verified: false, role: "admin" };
+      }
+      if (token === TOKENS.unverifiedAdminEmail) {
+        return { uid: "spoof-uid-1", email: adminEmail, email_verified: false };
+      }
+      if (token === TOKENS.student1) {
+        return { uid: "user-student-1", email: "scholar@example.com", email_verified: true };
+      }
+      if (token === TOKENS.student2) {
+        return { uid: "user-student-2", email: "other@example.com", email_verified: true };
+      }
+      throw new Error("Invalid or expired Firebase ID token");
+    });
+  }
+
+  beforeAll(async () => {
+    for (const key of [...ADMIN_CRED_ENV_KEYS, ...PAYMENT_ENV_KEYS]) {
+      savedEnv[key] = process.env[key];
+    }
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address();
+        if (address && typeof address === "object") {
+          baseUrl = `http://127.0.0.1:${address.port}`;
+        }
+        resolve();
+      });
+    });
+  });
+
+  afterAll(async () => {
+    for (const key of [...ADMIN_CRED_ENV_KEYS, ...PAYMENT_ENV_KEYS]) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    axiosGetSpy?.mockRestore();
+    resetFirebaseAdminForTesting();
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  });
+
+  beforeEach(() => {
+    mockState.reset();
+    configureDefaultTokenVerifier();
+    clearAdminCredEnv();
+    clearPaymentEnv();
+    axiosGetSpy?.mockRestore();
+    axiosGetSpy = vi.spyOn(axios, "get").mockRejectedValue(new Error("Unexpected external HTTP call in test"));
+    resetFirebaseAdminForTesting();
+  });
+
+  describe("Fail-closed authentication (401) & authorization (403) enforcement", () => {
+    it("rejects missing, legacy hardcoded, and malformed tokens with 401 across admin and account endpoints", async () => {
+      const protectedEndpoints: Array<{ path: string; method: string; body?: any; headers?: Record<string, string> }> = [
+        { path: "/api/diag/firestore", method: "GET" },
+        { path: "/api/diag/firestore", method: "GET", headers: { "x-admin-token": "CAMPUS@2026" } },
+        { path: "/api/diag/keys", method: "GET", headers: { Authorization: "Bearer forged.jwt.token" } },
+        { path: "/api/fstore-count", method: "POST", body: { collectionName: "users" } },
+        { path: "/api/admin/recalibrate-traffic-and-users", method: "POST", body: { email: adminEmail, resetToReal: true } },
+        { path: "/api/unilag/sync-firebase", method: "POST", body: {} },
+        { path: "/api/admin/news/action", method: "POST", headers: { "x-admin-token": "CAMPUS@2026" }, body: { action: "delete", id: "news-123" } },
+        { path: "/api/admin/clear-seo-cache", method: "POST", body: { slug: "test" } },
+        { path: "/api/seed-manual", method: "POST", headers: { "x-admin-token": "CAMPUS@2026" }, body: { title: "Manual Seed Test" } },
+        { path: "/api/activate-premium", method: "POST", body: { uid: "user-1", email: "student@example.com", voucherCode: "EMMANUEL2026" } },
+        { path: "/api/restore-access", method: "POST", body: { uid: "user-1", email: "student@example.com" } },
+        { path: "/api/verify-payment", method: "POST", body: { transaction_id: "tx-123", uid: "user-1" } },
+      ];
+
+      for (const ep of protectedEndpoints) {
+        const res = await fetch(`${baseUrl}${ep.path}`, {
+          method: ep.method,
+          headers: {
+            "Content-Type": "application/json",
+            ...(ep.headers || {}),
+          },
+          ...(ep.method !== "GET" ? { body: JSON.stringify(ep.body || {}) } : {}),
+        });
+        const payload = await res.json();
+        expect(res.status, `Expected 401 for ${ep.method} ${ep.path}`).toBe(401);
+        expect(payload.success).toBe(false);
+      }
+    });
+
+    it("rejects authenticated non-admin students and unverified admin emails with 403", async () => {
+      for (const callerToken of [TOKENS.student1, TOKENS.unverifiedAdminEmail]) {
+        const adminGets = ["/api/diag/firestore", "/api/diag/keys"];
+        for (const p of adminGets) {
+          const res = await fetch(`${baseUrl}${p}`, {
+            headers: { Authorization: `Bearer ${callerToken}` },
+          });
+          expect(res.status, `Expected 403 for GET ${p}`).toBe(403);
+          expect((await res.json()).code).toBe("ADMIN_FORBIDDEN");
+        }
+
+        const countUsers = await fetch(`${baseUrl}/api/fstore-count`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${callerToken}`,
+          },
+          body: JSON.stringify({ collectionName: "users" }),
+        });
+        expect(countUsers.status).toBe(403);
+
+        const newsAction = await fetch(`${baseUrl}/api/admin/news/action`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${callerToken}`,
+          },
+          body: JSON.stringify({ action: "delete", id: "news-1" }),
+        });
+        expect(newsAction.status).toBe(403);
+
+        const overrideRes = await fetch(`${baseUrl}/api/activate-premium`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${callerToken}`,
+          },
+          body: JSON.stringify({ method: "admin_override" }),
+        });
+        expect(overrideRes.status).toBe(403);
+        expect((await overrideRes.json()).code).toBe("ADMIN_FORBIDDEN");
+      }
+
+      // Non-admin trying to verify payment targeting another user's uid -> 403 UID_MISMATCH
+      const mismatchRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student1}`,
+        },
+        body: JSON.stringify({ transaction_id: "tx-abc", uid: "user-student-2" }),
+      });
+      expect(mismatchRes.status).toBe(403);
+      expect((await mismatchRes.json()).code).toBe("UID_MISMATCH");
+    });
+
+    it("fails closed with 403 on Firecrawl webhook when unauthorized and 400 on SSRF target URLs", async () => {
+      const whRes = await fetch(`${baseUrl}/api/webhooks/firecrawl`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ markdown: "# Spoofed update", url: "https://example.com" }),
+      });
+      expect(whRes.status).toBe(403);
+      expect((await whRes.json()).code).toBe("WEBHOOK_UNAUTHORIZED");
+
+      const ssrfUrls = [
+        "http://127.0.0.1:8080/internal",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost:3000/api/diag/health",
+        "http://10.0.0.5/secret",
+      ];
+      for (const badUrl of ssrfUrls) {
+        const scrapeRes = await fetch(`${baseUrl}/api/firecrawl/scrape`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${TOKENS.adminClaim}`,
+          },
+          body: JSON.stringify({ url: badUrl }),
+        });
+        expect(scrapeRes.status, `Expected 400 SSRF block for ${badUrl}`).toBe(400);
+      }
+    });
+  });
+
+  describe("Fail-closed 503 behavior when Admin credentials are missing", () => {
+    it("reports adminSdkAvailable: false in /api/diag/health without crashing", async () => {
+      const res = await fetch(`${baseUrl}/api/diag/health`);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.status).toBe("ok");
+      expect(body.adminSdkAvailable).toBe(false);
+    });
+
+    it("fails closed with 503 for authenticated callers when Admin DB credentials are missing", async () => {
+      const endpoints: Array<{ path: string; method: string; headers?: Record<string, string>; body?: any }> = [
+        {
+          path: "/api/diag/firestore",
+          method: "GET",
+          headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+        },
+        {
+          path: "/api/fstore-count",
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.adminClaim}` },
+          body: { collectionName: "users" },
+        },
+        {
+          path: "/api/admin/recalibrate-traffic-and-users",
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+          body: { resetToReal: true },
+        },
+        {
+          path: "/api/unilag/sync-firebase",
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+          body: {},
+        },
+        {
+          path: "/api/admin/news/action",
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.adminClaim}` },
+          body: { action: "delete", id: "news-123" },
+        },
+        {
+          path: "/api/seed-manual",
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+          body: { title: "Manual Seed Test" },
+        },
+        {
+          path: "/api/activate-premium",
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.student1}` },
+          body: { voucherCode: "EMMANUEL2026" },
+        },
+        {
+          path: "/api/restore-access",
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.student1}` },
+          body: {},
+        },
+        {
+          path: "/api/verify-payment",
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.student1}` },
+          body: { transaction_id: "tx-123", uid: "user-student-1" },
+        },
+        {
+          path: "/api/cbt/report-question",
+          method: "POST",
+          body: { questionId: "q-101", comment: "Test report" },
+        },
+        {
+          path: "/api/calculator/execute",
+          method: "POST",
+          body: { university: "University of Lagos", course: "Computer Science", jambScore: 290, postUtmeScore: 80 },
+        },
+        {
+          path: "/api/webhooks/flutterwave",
+          method: "POST",
+          headers: { "verif-hash": "test-webhook-secret" },
+          body: {
+            event: "charge.completed",
+            data: { id: "tx-1", status: "successful", amount: 500, currency: "NGN", customer: { email: "student@example.com" } },
+          },
+        },
+      ];
+
+      process.env.FLUTTERWAVE_WEBHOOK_SECRET = "test-webhook-secret";
+
+      for (const ep of endpoints) {
+        const res = await fetch(`${baseUrl}${ep.path}`, {
+          method: ep.method,
+          headers: {
+            "Content-Type": "application/json",
+            ...(ep.headers || {}),
+          },
+          ...(ep.method !== "GET" ? { body: JSON.stringify(ep.body || {}) } : {}),
+        });
+
+        const payload = await res.json();
+        expect(res.status, `Expected 503 for ${ep.method} ${ep.path}`).toBe(503);
+        expect(payload.success).toBe(false);
+        expect(payload.code).toBe("ADMIN_SDK_UNAVAILABLE");
+      }
+    });
+
+    it("preserves public read-only and analytics endpoints without crashing", async () => {
+      const newsRes = await fetch(`${baseUrl}/api/fstore-query`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ collectionName: "news", limitCount: 5 }),
+      });
+      expect(newsRes.status).toBe(200);
+      const newsJson = await newsRes.json();
+      expect(newsJson.success).toBe(true);
+      expect(Array.isArray(newsJson.data)).toBe(true);
+
+      const metricsRes = await fetch(`${baseUrl}/api/stats/platform-real-metrics`);
+      expect(metricsRes.status).toBe(200);
+      const metricsJson = await metricsRes.json();
+      expect(metricsJson.success).toBe(true);
+      expect(typeof metricsJson.userCount).toBe("number");
+
+      const usersCountRes = await fetch(`${baseUrl}/api/users/count`);
+      expect(usersCountRes.status).toBe(200);
+      const usersCountJson = await usersCountRes.json();
+      expect(usersCountJson.success).toBe(true);
+    });
+  });
+
+  describe("Authenticated Server-Side Admin & Scholar Operations with initialized Admin SDK", () => {
+    it("verifies Firebase ID tokens and binds Admin, Payment, and Scholar identities securely", async () => {
+      enableMockAdminCredentials();
+
+      const healthRes = await fetch(`${baseUrl}/api/diag/health`);
+      expect(healthRes.status).toBe(200);
+      expect((await healthRes.json()).adminSdkAvailable).toBe(true);
+
+      // Admin via custom claim publishes news via /api/admin/news/action
+      const publishRes = await fetch(`${baseUrl}/api/admin/news/action`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.adminClaim}`,
+        },
+        body: JSON.stringify({
+          action: "publish",
+          news: { title: "UNILAG 2026 Post-UTME Schedule", category: "Admission" },
+        }),
+      });
+      expect(publishRes.status).toBe(200);
+      const publishJson = await publishRes.json();
+      expect(publishJson.success).toBe(true);
+      expect(publishJson.id).toBeTruthy();
+
+      // Verified Admin email reads /api/diag/firestore
+      const diagRes = await fetch(`${baseUrl}/api/diag/firestore`, {
+        headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+      });
+      expect(diagRes.status).toBe(200);
+      const diagJson = await diagRes.json();
+      expect(diagJson.success).toBe(true);
+      expect(diagJson.newsCount).toBe(1);
+
+      // Admin clears SEO cache cleanly
+      const seoClearRes = await fetch(`${baseUrl}/api/admin/clear-seo-cache`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.adminEmail}`,
+        },
+        body: JSON.stringify({ slug: "unilag-2026-post-utme-schedule" }),
+      });
+      expect(seoClearRes.status).toBe(200);
+
+      // Seed a user document and verify /api/fstore-count for users succeeds for verified Admin
+      mockState.ensureCollection("users").set("user-student-1", {
+        email: "scholar@example.com",
+        scholarCredits: 1,
+        is_premium: false,
+      });
+
+      const countRes = await fetch(`${baseUrl}/api/fstore-count`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.adminEmail}`,
+        },
+        body: JSON.stringify({ collectionName: "users" }),
+      });
+      expect(countRes.status).toBe(200);
+      expect(await countRes.json()).toEqual({ success: true, count: 1 });
+
+      // Flutterwave webhook requires valid signature + re-verifies with gateway & enforces idempotency via Admin SDK
+      process.env.FLUTTERWAVE_WEBHOOK_SECRET = "test-wh-secret";
+      process.env.FLUTTERWAVE_SECRET_KEY = "FLWSECK_TEST_MOCK";
+      axiosGetSpy.mockImplementation(async (url: string) => {
+        if (url.includes("/transactions/flw_tx_9001/verify")) {
+          return {
+            data: {
+              status: "success",
+              data: {
+                id: "flw_tx_9001",
+                tx_ref: "ref-flw-9001",
+                status: "successful",
+                amount: 500,
+                currency: "NGN",
+                customer: { email: "scholar@example.com" },
+                meta: { uid: "user-student-1", productType: "pack" },
+              },
+            },
+          };
+        }
+        if (url.includes("/transactions/tx-dev-student2/verify")) {
+          return {
+            data: {
+              status: "success",
+              data: {
+                id: "tx-dev-student2",
+                tx_ref: "ref-student-2",
+                status: "successful",
+                amount: 500,
+                currency: "NGN",
+                customer: { email: "other@example.com" },
+                meta: { uid: "user-student-2", productType: "pack" },
+              },
+            },
+          };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const webhookPayload = {
+        event: "charge.completed",
+        data: {
+          id: "flw_tx_9001",
+          tx_ref: "ref-flw-9001",
+          status: "successful",
+          amount: 500,
+          currency: "NGN",
+          customer: { email: "scholar@example.com" },
+          meta: { uid: "user-student-1", productType: "pack" },
+        },
+      };
+
+      const wh1 = await fetch(`${baseUrl}/api/webhooks/flutterwave`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "verif-hash": "test-wh-secret",
+        },
+        body: JSON.stringify(webhookPayload),
+      });
+      expect(wh1.status).toBe(200);
+      expect(mockState.ensureCollection("users").get("user-student-1").is_premium).toBe(true);
+      expect(mockState.ensureCollection("users").get("user-student-1").scholarCredits).toBe(6);
+
+      const wh2 = await fetch(`${baseUrl}/api/webhooks/flutterwave`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "verif-hash": "test-wh-secret",
+        },
+        body: JSON.stringify(webhookPayload),
+      });
+      expect(wh2.status).toBe(200);
+      expect((await wh2.json()).message).toBe("Webhook already processed");
+      expect(mockState.ensureCollection("users").get("user-student-1").scholarCredits).toBe(6);
+
+      // Student restores access using ONLY their verified Firebase token identity (ignores spoofed body email, adds 0 extra credits on repeat)
+      const restoreRes = await fetch(`${baseUrl}/api/restore-access`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student1}`,
+        },
+        body: JSON.stringify({ uid: "other-user", email: "victim@example.com" }),
+      });
+      expect(restoreRes.status).toBe(200);
+      const restoreJson = await restoreRes.json();
+      expect(restoreJson.success).toBe(true);
+      expect(restoreJson.creditsAdded).toBe(0);
+      expect(mockState.ensureCollection("users").get("user-student-1").scholarCredits).toBe(6);
+
+      // Student cannot gain access using another user's email when student2 has no transactions
+      const restoreOther = await fetch(`${baseUrl}/api/restore-access`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student2}`,
+        },
+        body: JSON.stringify({ email: "scholar@example.com" }),
+      });
+      expect(restoreOther.status).toBe(404);
+      expect((await restoreOther.json()).success).toBe(false);
+
+      // Authenticated payment verification grants credit to caller's verified uid
+      const verifyPayRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student2}`,
+        },
+        body: JSON.stringify({ transaction_id: "tx-dev-student2", tx_ref: "ref-student-2", uid: "user-student-2", type: "pack" }),
+      });
+      expect(verifyPayRes.status).toBe(200);
+      expect(mockState.ensureCollection("users").get("user-student-2")?.is_premium).toBe(true);
+      expect(mockState.ensureCollection("users").get("user-student-2")?.scholarCredits).toBe(5);
+
+      // Authenticated CBT question report binds userId strictly from verified Firebase token
+      const cbtReportRes = await fetch(`${baseUrl}/api/cbt/report-question`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student1}`,
+        },
+        body: JSON.stringify({ questionId: "q-42", reason: "Typo", userId: "spoofed-other-user" }),
+      });
+      expect(cbtReportRes.status).toBe(200);
+      const cbtReports = Array.from(mockState.ensureCollection("question_reports").values());
+      expect(cbtReports[0]?.userId).toBe("user-student-1");
+      expect(cbtReports[0]?.userEmail).toBe("scholar@example.com");
+
+      // Authenticated student voucher activation uses active Firestore voucher and binds strictly to req.authUser.uid
+      mockState.ensureCollection("vouchers").set("SCHOLAR2026", {
+        active: true,
+        credits: 5,
+        maxRedemptions: 10,
+        redemptionCount: 0,
+      });
+
+      const activateRes = await fetch(`${baseUrl}/api/activate-premium`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student2}`,
+        },
+        body: JSON.stringify({ uid: "victim-uid", voucherCode: "SCHOLAR2026" }),
+      });
+      expect(activateRes.status).toBe(200);
+      expect(mockState.ensureCollection("users").get("user-student-2")?.is_premium).toBe(true);
+      expect(mockState.ensureCollection("users").get("user-student-2")?.scholarCredits).toBe(10);
+      expect(mockState.ensureCollection("users").has("victim-uid")).toBe(false);
+
+      // /api/calculator/execute binds authenticated caller identity & forces anonymous when unauthenticated
+      const calcAuthedRes = await fetch(`${baseUrl}/api/calculator/execute`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student1}`,
+        },
+        body: JSON.stringify({
+          university: "University of Lagos",
+          course: "Medicine and Surgery",
+          jambScore: 300,
+          postUtmeScore: 80,
+          userEmail: "spoofed-victim@example.com",
+        }),
+      });
+      expect(calcAuthedRes.status).toBe(200);
+      const calcAuthedJson = await calcAuthedRes.json();
+      expect(mockState.ensureCollection("predictions").get(calcAuthedJson.predictionId)?.userId).toBe("user-student-1");
+      expect(mockState.ensureCollection("predictions").get(calcAuthedJson.predictionId)?.userEmail).toBe("scholar@example.com");
+
+      const calcAnonRes = await fetch(`${baseUrl}/api/calculator/execute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          university: "University of Lagos",
+          course: "Law",
+          jambScore: 280,
+          postUtmeScore: 75,
+          userEmail: "spoofed@example.com",
+        }),
+      });
+      expect(calcAnonRes.status).toBe(200);
+      const calcAnonJson = await calcAnonRes.json();
+      expect(mockState.ensureCollection("predictions").get(calcAnonJson.predictionId)?.userId).toBe("anonymous");
+      expect(mockState.ensureCollection("predictions").get(calcAnonJson.predictionId)?.userEmail).toBe("guest@campusai.com.ng");
+    });
+  });
+
+  describe("Stage 3: Payment Verification, Webhook Fail-Closed, Vouchers & Restore Anti-Replay", () => {
+    it("fails closed when Flutterwave webhook or verification secrets are missing or webhook signature is forged", async () => {
+      enableMockAdminCredentials();
+
+      // Missing FLUTTERWAVE_WEBHOOK_SECRET -> 503 WEBHOOK_NOT_CONFIGURED
+      const unconfiguredWh = await fetch(`${baseUrl}/api/webhooks/flutterwave`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event: "charge.completed", data: { id: "tx-missing-secret", status: "successful" } }),
+      });
+      expect(unconfiguredWh.status).toBe(503);
+      expect((await unconfiguredWh.json()).code).toBe("WEBHOOK_NOT_CONFIGURED");
+
+      // Missing FLUTTERWAVE_SECRET_KEY -> 503 PAYMENT_GATEWAY_UNCONFIGURED on /api/verify-payment
+      const unconfiguredVerify = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student1}`,
+        },
+        body: JSON.stringify({ transaction_id: "tx-123", type: "pack" }),
+      });
+      expect(unconfiguredVerify.status).toBe(503);
+      expect((await unconfiguredVerify.json()).code).toBe("PAYMENT_GATEWAY_UNCONFIGURED");
+
+      // Wrong or missing verif-hash -> 401 INVALID_SIGNATURE
+      process.env.FLUTTERWAVE_WEBHOOK_SECRET = "real-wh-secret";
+      const badSigWh = await fetch(`${baseUrl}/api/webhooks/flutterwave`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "verif-hash": "forged-secret",
+        },
+        body: JSON.stringify({ event: "charge.completed", data: { id: "tx-1", status: "successful" } }),
+      });
+      expect(badSigWh.status).toBe(401);
+      expect((await badSigWh.json()).code).toBe("INVALID_SIGNATURE");
+    });
+
+    it("rejects currency tampering, underpayment, product substitution, and cross-user transaction theft", async () => {
+      enableMockAdminCredentials();
+      process.env.FLUTTERWAVE_SECRET_KEY = "FLWSECK_TEST_MOCK";
+
+      mockState.ensureCollection("users").set("user-student-1", { email: "scholar@example.com", scholarCredits: 1, is_premium: false });
+      mockState.ensureCollection("users").set("user-student-2", { email: "other@example.com", scholarCredits: 0, is_premium: false });
+
+      axiosGetSpy.mockImplementation(async (url: string) => {
+        if (url.includes("/transactions/tx-usd/verify")) {
+          return {
+            data: {
+              status: "success",
+              data: {
+                id: "tx-usd",
+                tx_ref: "ref-usd",
+                status: "successful",
+                amount: 500,
+                currency: "USD",
+                customer: { email: "scholar@example.com" },
+                meta: { uid: "user-student-1", productType: "pack" },
+              },
+            },
+          };
+        }
+        if (url.includes("/transactions/tx-underpaid/verify")) {
+          return {
+            data: {
+              status: "success",
+              data: {
+                id: "tx-underpaid",
+                tx_ref: "ref-underpaid",
+                status: "successful",
+                amount: 100,
+                currency: "NGN",
+                customer: { email: "scholar@example.com" },
+                meta: { uid: "user-student-1" },
+              },
+            },
+          };
+        }
+        if (url.includes("/transactions/tx-channel/verify")) {
+          return {
+            data: {
+              status: "success",
+              data: {
+                id: "tx-channel",
+                tx_ref: "ref-channel",
+                status: "successful",
+                amount: 500,
+                currency: "NGN",
+                customer: { email: "scholar@example.com" },
+                meta: { uid: "user-student-1", productType: "channel" },
+              },
+            },
+          };
+        }
+        if (url.includes("/transactions/tx-owned-by-2/verify")) {
+          return {
+            data: {
+              status: "success",
+              data: {
+                id: "tx-owned-by-2",
+                tx_ref: "ref-owned-2",
+                status: "successful",
+                amount: 500,
+                currency: "NGN",
+                customer: { email: "other@example.com" },
+                meta: { uid: "user-student-2", productType: "pack" },
+              },
+            },
+          };
+        }
+        if (url.includes("/transactions/tx-no-meta/verify")) {
+          return {
+            data: {
+              status: "success",
+              data: {
+                id: "tx-no-meta",
+                tx_ref: "ref-no-meta",
+                status: "successful",
+                amount: 500,
+                currency: "NGN",
+                customer: { email: "victim@example.com" },
+              },
+            },
+          };
+        }
+        throw new Error(`Unexpected verify URL: ${url}`);
+      });
+
+      const usdRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ transaction_id: "tx-usd", type: "pack" }),
+      });
+      expect(usdRes.status).toBe(400);
+      expect((await usdRes.json()).code).toBe("INVALID_CURRENCY");
+
+      const underpaidRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ transaction_id: "tx-underpaid", type: "pack" }),
+      });
+      expect(underpaidRes.status).toBe(400);
+      expect((await underpaidRes.json()).code).toBe("PAYMENT_AMOUNT_MISMATCH");
+
+      const subRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ transaction_id: "tx-channel", type: "pack" }),
+      });
+      expect(subRes.status).toBe(400);
+      expect((await subRes.json()).code).toBe("PRODUCT_TYPE_MISMATCH");
+
+      const stolenMetaRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ transaction_id: "tx-owned-by-2", type: "pack" }),
+      });
+      expect(stolenMetaRes.status).toBe(403);
+      expect((await stolenMetaRes.json()).code).toBe("PAYMENT_USER_MISMATCH");
+
+      const stolenEmailRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ transaction_id: "tx-no-meta", type: "pack" }),
+      });
+      expect(stolenEmailRes.status).toBe(403);
+      expect((await stolenEmailRes.json()).code).toBe("PAYMENT_USER_MISMATCH");
+
+      // Legitimate claim by student2 succeeds once
+      const claimRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student2}` },
+        body: JSON.stringify({ transaction_id: "tx-owned-by-2", tx_ref: "ref-owned-2", type: "pack" }),
+      });
+      expect(claimRes.status).toBe(200);
+      expect(mockState.ensureCollection("users").get("user-student-2")?.scholarCredits).toBe(5);
+
+      // Even if a pre-existing tx record is referenced via verify_by_reference, another user cannot claim it (409)
+      mockState.ensureCollection("transactions").set("tx-shared-victim", {
+        transaction_id: "tx-shared-victim",
+        tx_ref: "ref-shared-victim",
+        uid: "user-student-2",
+        email: "other@example.com",
+        status: "success",
+      });
+      axiosGetSpy.mockResolvedValueOnce({
+        data: {
+          status: "success",
+          data: {
+            id: "tx-shared-victim",
+            tx_ref: "ref-shared-victim",
+            status: "successful",
+            amount: 500,
+            currency: "NGN",
+            customer: { email: "scholar@example.com" },
+          },
+        },
+      });
+      const conflictRes = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ transaction_id: "tx-shared-victim", tx_ref: "ref-shared-victim", type: "pack" }),
+      });
+      expect(conflictRes.status).toBe(409);
+      expect((await conflictRes.json()).code).toBe("TRANSACTION_ALREADY_CLAIMED");
+
+      // Credits remained untouched on student1 across all rejected attempts
+      expect(mockState.ensureCollection("users").get("user-student-1")?.is_premium).toBe(false);
+      expect(mockState.ensureCollection("users").get("user-student-1")?.scholarCredits).toBe(1);
+    });
+
+    it("prevents replay double-crediting across verify-payment, webhooks, and repeated /api/restore-access calls", async () => {
+      enableMockAdminCredentials();
+      process.env.FLUTTERWAVE_SECRET_KEY = "FLWSECK_TEST_MOCK";
+      process.env.FLUTTERWAVE_WEBHOOK_SECRET = "test-wh-secret";
+
+      mockState.ensureCollection("users").set("user-student-1", {
+        email: "scholar@example.com",
+        scholarCredits: 2,
+        is_premium: false,
+      });
+
+      axiosGetSpy.mockResolvedValue({
+        data: {
+          status: "success",
+          data: {
+            id: "tx-replay-1",
+            tx_ref: "ref-replay-1",
+            status: "successful",
+            amount: 500,
+            currency: "NGN",
+            customer: { email: "scholar@example.com" },
+            meta: { uid: "user-student-1", productType: "pack" },
+          },
+        },
+      });
+
+      // First verify grants +5 (total 7)
+      const v1 = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ transaction_id: "tx-replay-1", tx_ref: "ref-replay-1", type: "pack" }),
+      });
+      expect(v1.status).toBe(200);
+      expect((await v1.json()).entitlement?.scholarCredits).toBe(7);
+
+      // Replay verify grants +0 (still 7)
+      const v2 = await fetch(`${baseUrl}/api/verify-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ transaction_id: "tx-replay-1", tx_ref: "ref-replay-1", type: "pack" }),
+      });
+      expect(v2.status).toBe(200);
+      const v2Json = await v2.json();
+      expect(v2Json.alreadyProcessed).toBe(true);
+      expect(mockState.ensureCollection("users").get("user-student-1")?.scholarCredits).toBe(7);
+
+      // Replay via webhook also grants +0
+      const whReplay = await fetch(`${baseUrl}/api/webhooks/flutterwave`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "verif-hash": "test-wh-secret" },
+        body: JSON.stringify({
+          event: "charge.completed",
+          data: { id: "tx-replay-1", tx_ref: "ref-replay-1", status: "successful", amount: 500, currency: "NGN" },
+        }),
+      });
+      expect(whReplay.status).toBe(200);
+      expect((await whReplay.json()).message).toBe("Webhook already processed");
+      expect(mockState.ensureCollection("users").get("user-student-1")?.scholarCredits).toBe(7);
+
+      // Seed an uncredited webhook transaction (credited: false) from before user profile existed
+      mockState.ensureCollection("transactions").set("tx-pending-recovery", {
+        transaction_id: "tx-pending-recovery",
+        tx_ref: "ref-pending-recovery",
+        uid: null,
+        email: "scholar@example.com",
+        amount: 500,
+        currency: "NGN",
+        type: "pack",
+        status: "success",
+        credited: false,
+      });
+
+      // First restore-access credits pending tx once (+5 -> 12)
+      const r1 = await fetch(`${baseUrl}/api/restore-access`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({}),
+      });
+      expect(r1.status).toBe(200);
+      const r1Json = await r1.json();
+      expect(r1Json.creditsAdded).toBe(5);
+      expect(mockState.ensureCollection("users").get("user-student-1")?.scholarCredits).toBe(12);
+
+      // Repeat restore-access adds 0 extra credits (cannot farm credits)
+      const r2 = await fetch(`${baseUrl}/api/restore-access`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({}),
+      });
+      expect(r2.status).toBe(200);
+      const r2Json = await r2.json();
+      expect(r2Json.creditsAdded).toBe(0);
+      expect(r2Json.alreadyRestored).toBe(true);
+      expect(mockState.ensureCollection("users").get("user-student-1")?.scholarCredits).toBe(12);
+    });
+
+    it("blocks hardcoded legacy vouchers and enforces single-use per-user & max-redemption promo voucher rules", async () => {
+      enableMockAdminCredentials();
+      mockState.ensureCollection("users").set("user-student-1", { email: "scholar@example.com", scholarCredits: 1, is_premium: false });
+      mockState.ensureCollection("users").set("user-student-2", { email: "other@example.com", scholarCredits: 1, is_premium: false });
+
+      // Legacy hardcoded vouchers must fail closed
+      for (const legacyCode of ["EMMANUEL2026", "CAMPUSAI_PROMO"]) {
+        const res = await fetch(`${baseUrl}/api/activate-premium`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+          body: JSON.stringify({ voucherCode: legacyCode }),
+        });
+        expect(res.status).toBe(400);
+        expect((await res.json()).code).toBe("INVALID_VOUCHER");
+      }
+
+      // Expired and inactive vouchers fail
+      mockState.ensureCollection("vouchers").set("OLD2025", {
+        active: true,
+        credits: 5,
+        expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      });
+      mockState.ensureCollection("vouchers").set("DISABLED1", {
+        active: false,
+        credits: 5,
+      });
+
+      const expiredRes = await fetch(`${baseUrl}/api/activate-premium`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ voucherCode: "OLD2025" }),
+      });
+      expect(expiredRes.status).toBe(400);
+      expect((await expiredRes.json()).code).toBe("VOUCHER_EXPIRED");
+
+      const disabledRes = await fetch(`${baseUrl}/api/activate-premium`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ voucherCode: "DISABLED1" }),
+      });
+      expect(disabledRes.status).toBe(400);
+      expect((await disabledRes.json()).code).toBe("VOUCHER_INACTIVE");
+
+      // Active single-seat Firestore voucher can be redeemed once by student1, not replayed by student1, and not exceeded by student2
+      mockState.ensureCollection("vouchers").set("LIMITED1", {
+        active: true,
+        credits: 5,
+        maxRedemptions: 1,
+        redemptionCount: 0,
+      });
+
+      const firstUse = await fetch(`${baseUrl}/api/activate-premium`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ voucherCode: "LIMITED1" }),
+      });
+      expect(firstUse.status).toBe(200);
+      expect(mockState.ensureCollection("users").get("user-student-1")?.scholarCredits).toBe(6);
+
+      const replayUse = await fetch(`${baseUrl}/api/activate-premium`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student1}` },
+        body: JSON.stringify({ voucherCode: "LIMITED1" }),
+      });
+      expect(replayUse.status).toBe(409);
+      expect((await replayUse.json()).code).toBe("VOUCHER_ALREADY_REDEEMED");
+
+      const exhaustedUse = await fetch(`${baseUrl}/api/activate-premium`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student2}` },
+        body: JSON.stringify({ voucherCode: "LIMITED1" }),
+      });
+      expect(exhaustedUse.status).toBe(400);
+      expect((await exhaustedUse.json()).code).toBe("VOUCHER_EXHAUSTED");
+
+      // Server env PROMO_VOUCHER_CODES supports one-time per-user claim tracking
+      process.env.PROMO_VOUCHER_CODES = "CAMPUSVIP:3";
+      const envVoucherUse = await fetch(`${baseUrl}/api/activate-premium`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student2}` },
+        body: JSON.stringify({ voucherCode: "CAMPUSVIP" }),
+      });
+      expect(envVoucherUse.status).toBe(200);
+      expect(mockState.ensureCollection("users").get("user-student-2")?.scholarCredits).toBe(4);
+
+      const envVoucherReplay = await fetch(`${baseUrl}/api/activate-premium`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKENS.student2}` },
+        body: JSON.stringify({ voucherCode: "CAMPUSVIP" }),
+      });
+      expect(envVoucherReplay.status).toBe(409);
+      expect((await envVoucherReplay.json()).code).toBe("VOUCHER_ALREADY_REDEEMED");
+    });
+  });
+});

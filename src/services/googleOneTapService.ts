@@ -41,10 +41,55 @@ export interface OneTapOptions {
 }
 
 let isInitialized = false;
+let latestOptions: OneTapOptions = {};
+let retryInterval: ReturnType<typeof setInterval> | null = null;
+
+function isEmbeddedIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    // Cross-origin frame access restriction means we are embedded in an iframe
+    return true;
+  }
+}
+
+export function isIdentityCredentialsAllowed(): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return false;
+  }
+  if (Capacitor.isNativePlatform()) {
+    return false;
+  }
+
+  const doc = document as any;
+  const policy = doc.permissionsPolicy || doc.featurePolicy;
+
+  if (policy && typeof policy.allowsFeature === 'function') {
+    try {
+      return Boolean(policy.allowsFeature('identity-credentials-get'));
+    } catch {
+      return false;
+    }
+  }
+
+  // Without a Permissions Policy API, skip FedCM inside iframes where the parent
+  // document typically has not delegated `identity-credentials-get`.
+  if (isEmbeddedIframe()) {
+    return false;
+  }
+
+  return true;
+}
 
 export const initGoogleOneTap = (options: OneTapOptions = {}) => {
   if (typeof window === 'undefined') return;
   if (Capacitor.isNativePlatform()) return;
+
+  if (!isIdentityCredentialsAllowed()) {
+    console.debug("[GoogleOneTap] Skipping FedCM One Tap: 'identity-credentials-get' is not enabled in this document.");
+    return;
+  }
 
   if (!GOOGLE_CLIENT_ID) {
     console.warn("[GoogleOneTap] Google Client ID is not configured.");
@@ -56,51 +101,55 @@ export const initGoogleOneTap = (options: OneTapOptions = {}) => {
     return;
   }
 
+  latestOptions = options;
+
   const runInit = () => {
-    if (!window.google?.accounts?.id) {
+    if (!window.google?.accounts?.id || !isIdentityCredentialsAllowed() || auth.currentUser) {
       return;
     }
 
     try {
-      window.google.accounts.id.initialize({
-        client_id: GOOGLE_CLIENT_ID,
-        callback: async (response) => {
-          if (!response.credential) return;
-          try {
-            const credential = GoogleAuthProvider.credential(response.credential);
-            const userCred = await signInWithCredential(auth, credential);
-            
-            if (userCred.user) {
-              const referralCode = localStorage.getItem('campusai_referral_code');
-              if (referralCode) {
-                try {
-                  await trackReferral(referralCode, userCred.user.uid);
-                } catch (e) {}
-                localStorage.removeItem('campusai_referral_code');
+      if (!isInitialized) {
+        window.google.accounts.id.initialize({
+          client_id: GOOGLE_CLIENT_ID,
+          callback: async (response) => {
+            if (!response.credential) return;
+            try {
+              const credential = GoogleAuthProvider.credential(response.credential);
+              const userCred = await signInWithCredential(auth, credential);
+
+              if (userCred.user) {
+                const referralCode = localStorage.getItem('campusai_referral_code');
+                if (referralCode) {
+                  try {
+                    await trackReferral(referralCode, userCred.user.uid);
+                  } catch (e) {}
+                  localStorage.removeItem('campusai_referral_code');
+                }
+
+                await initializeUserProfile(userCred.user, undefined, {
+                  displayName: userCred.user.displayName || undefined,
+                  email: userCred.user.email || undefined,
+                  photoURL: userCred.user.photoURL || undefined
+                });
+
+                trackSignUp({ method: 'google_one_tap', role: 'Pre-Admission', user_id: userCred.user.uid });
+                latestOptions.onSuccess?.(userCred.user.email || 'google-user');
               }
-
-              await initializeUserProfile(userCred.user, undefined, {
-                displayName: userCred.user.displayName || undefined,
-                email: userCred.user.email || undefined,
-                photoURL: userCred.user.photoURL || undefined
-              });
-
-              trackSignUp({ method: 'google_one_tap', role: 'Pre-Admission', user_id: userCred.user.uid });
-              options.onSuccess?.(userCred.user.email || 'google-user');
+            } catch (err) {
+              console.error("[GoogleOneTap] Authentication failed:", err);
+              latestOptions.onError?.(err);
             }
-          } catch (err) {
-            console.error("[GoogleOneTap] Authentication failed:", err);
-            options.onError?.(err);
-          }
-        },
-        auto_select: false,
-        cancel_on_tap_outside: true,
-        context: options.context || 'signin',
-        itp_support: true,
-        use_fedcm_for_prompt: true
-      });
+          },
+          auto_select: false,
+          cancel_on_tap_outside: true,
+          context: latestOptions.context || 'signin',
+          itp_support: true,
+          use_fedcm_for_prompt: true
+        });
 
-      isInitialized = true;
+        isInitialized = true;
+      }
 
       window.google.accounts.id.prompt((notification) => {
         if (notification.isNotDisplayed()) {
@@ -119,24 +168,54 @@ export const initGoogleOneTap = (options: OneTapOptions = {}) => {
   if (window.google?.accounts?.id) {
     runInit();
   } else {
+    if (retryInterval) {
+      clearInterval(retryInterval);
+      retryInterval = null;
+    }
     // Retry if script is still loading async
     let attempts = 0;
-    const interval = setInterval(() => {
+    retryInterval = setInterval(() => {
       attempts++;
+      if (!isIdentityCredentialsAllowed() || auth.currentUser) {
+        if (retryInterval) {
+          clearInterval(retryInterval);
+          retryInterval = null;
+        }
+        return;
+      }
       if (window.google?.accounts?.id) {
-        clearInterval(interval);
+        if (retryInterval) {
+          clearInterval(retryInterval);
+          retryInterval = null;
+        }
         runInit();
       } else if (attempts > 20) {
-        clearInterval(interval);
+        if (retryInterval) {
+          clearInterval(retryInterval);
+          retryInterval = null;
+        }
       }
     }, 250);
   }
 };
 
 export const cancelGoogleOneTap = () => {
+  if (retryInterval) {
+    clearInterval(retryInterval);
+    retryInterval = null;
+  }
   if (typeof window !== 'undefined' && window.google?.accounts?.id) {
     try {
       window.google.accounts.id.cancel();
     } catch (e) {}
   }
+};
+
+export const resetGoogleOneTapForTesting = () => {
+  if (retryInterval) {
+    clearInterval(retryInterval);
+    retryInterval = null;
+  }
+  isInitialized = false;
+  latestOptions = {};
 };

@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Home, School, Building2, Brain, Newspaper, Info, Settings, Menu, X, ShieldCheck, LogIn, ChevronDown, Share2, Moon, Sun, User, ShieldAlert, Zap, Gift, Search, Loader2, FileCheck, BookOpen, GraduationCap, Calculator, Landmark, Crown, BarChart3, Activity, UserPlus, Sparkles, MapPin, ExternalLink, Globe, ArrowRight, MessageSquare, Radio, Dna } from 'lucide-react';
+import { Home, School, Building2, Brain, Newspaper, Info, Settings, Menu, X, ShieldCheck, LogIn, ChevronDown, Share2, Moon, Sun, User, ShieldAlert, Zap, Gift, Search, Loader2, FileCheck, BookOpen, GraduationCap, Calculator, Landmark, Crown, BarChart3, Activity, UserPlus, Sparkles, ExternalLink, Globe, ArrowRight, MessageSquare } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { getAsuuStrikeStatus } from '../services/geminiService';
 import { searchUnified, searchInternalCampusAI, SearchResultItem } from '../services/searchService';
@@ -255,15 +255,11 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
   ];
 
   const moreNavItems = [
-    { name: 'Live Voice Coach', icon: <Radio size={16} />, id: 'voice-coach' },
-    { name: '3D STEM Lab', icon: <Sparkles size={16} />, id: '3d-lab' },
-    { name: 'Bioscience Hub', icon: <Dna size={16} />, id: 'bioscience-hub' },
     { name: 'About Us', icon: <Info size={16} />, id: 'about' },
     { name: 'Advertise With Us', icon: <Sparkles size={16} />, id: 'advertise' },
     { name: 'Partner Network', icon: <ShieldCheck size={16} />, id: 'partners' },
     { name: 'Chat Advisor', icon: <Brain size={16} />, id: 'chat' },
     { name: 'Contact Us', icon: <MessageSquare size={16} />, id: 'contact' },
-    { name: 'CBT Center Locator', icon: <MapPin size={16} />, id: 'cbt-locator' },
     { name: 'CAPS Portal', icon: <BarChart3 size={16} />, id: 'jamb-caps' },
     { name: 'CGPA Studio', icon: <Calculator size={16} />, id: 'cgpa-calculator' },
     { name: 'Syllabus', icon: <BookOpen size={16} />, id: 'syllabus' },
@@ -274,9 +270,6 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
 
   const allNavItems = [
     { name: 'Home', icon: <Home size={18} />, id: 'home' },
-    { name: 'Live Voice Coach', icon: <Radio size={18} />, id: 'voice-coach' },
-    { name: '3D STEM Lab', icon: <Sparkles size={18} />, id: '3d-lab' },
-    { name: 'Bioscience Hub', icon: <Dna size={18} />, id: 'bioscience-hub' },
     { name: 'About Us', icon: <Info size={18} />, id: 'about' },
     { name: 'Advertise With Us', icon: <Sparkles size={18} />, id: 'advertise' },
     { name: 'Partner Network', icon: <ShieldCheck size={18} />, id: 'partners' },
@@ -285,7 +278,6 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
     { name: 'Calculator', icon: <Zap size={18} />, id: 'calculator' },
     { name: 'Portals', icon: <Landmark size={18} />, id: 'universities' },
     { name: 'Contact Us', icon: <MessageSquare size={18} />, id: 'contact' },
-    { name: 'CBT Locator', icon: <MapPin size={18} />, id: 'cbt-locator' },
     { name: 'CAPS Portal', icon: <BarChart3 size={18} />, id: 'jamb-caps' },
     { name: 'Syllabus', icon: <BookOpen size={18} />, id: 'syllabus' },
     { name: 'CBT Simulator', icon: <Activity size={18} />, id: 'cbt-simulator' },
@@ -294,8 +286,8 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
     { name: 'Checklist', icon: <FileCheck size={18} />, id: 'checklist' },
   ];
 
-  // STRICT SECURITY CHECK
-  const isAuthorizedAdmin = user?.email === 'eiweh123@gmail.com' || Boolean(admin?.isLoggedIn);
+  // STRICT SECURITY CHECK (backed by verified Firebase Auth AdminContext)
+  const isAuthorizedAdmin = Boolean(admin?.isLoggedIn);
 
   const [isCategoriesOpen, setIsCategoriesOpen] = useState(false);
 
@@ -317,9 +309,8 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
         ? 'bg-white/95 dark:bg-gray-950/95 backdrop-blur-xl border-b border-gray-200 dark:border-gray-800 shadow-sm' 
         : 'bg-white/95 dark:bg-gray-950/95 border-b border-gray-200/80 dark:border-gray-800 backdrop-blur-md'
     }`}>
-      {/* Top Banner: Sponsored Campaign or Pinned Announcement Ribbon */}
-      <AdmissionCountdown />
-      <TopHeaderBanner showImportantBanner={showImportantBanner} onNavigate={onNavigate} />
+      {currentPage !== 'home' && <AdmissionCountdown />}
+      {currentPage !== 'home' && <TopHeaderBanner showImportantBanner={showImportantBanner} onNavigate={onNavigate} />}
 
       <div className={`container mx-auto px-3 sm:px-4 md:px-6 flex justify-between items-center gap-2 ${
         isScrolled ? 'py-2.5' : 'py-3'
@@ -825,7 +816,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
       </div>
 
       {/* 🚨 Live Breaking Admission News Ticker (Right under the header line) */}
-      <TopNewsTickerBar onNavigate={onNavigate} />
+      {currentPage !== 'home' && <TopNewsTickerBar onNavigate={onNavigate} />}
 
       {/* Mobile Menu Drawer */}
       <AnimatePresence>

@@ -27,7 +27,6 @@ export const DEFAULT_LINK_PREVIEWS: LinkPreviewItem[] = [
   { path: '/cutoff-calculator', title: 'Cutoff & Aggregate Finder', subtitle: 'Requirements', imageUrl: '/assets/aistudio/Ui_20260926_172809_0000_bdd29de8.png' },
   { path: '/syllabus', title: 'Syllabus Finder', subtitle: 'JAMB 2026', imageUrl: '/assets/aistudio/Ui_20260926_172502_0000_942cd741.png' },
   { path: '/e-syllabus', title: 'JAMB E-Syllabus', subtitle: 'Official Syllabus', imageUrl: '/assets/aistudio/Ui_20260926_172502_0000_942cd741.png' },
-  { path: '/postutme', title: 'Post-UTME Release Hub', subtitle: 'Admission Status', imageUrl: '/assets/aistudio/Ui_20260926_172502_0000_942cd741.png' },
   { path: '/directory', title: 'University Directory', subtitle: 'Institutions', imageUrl: '/assets/aistudio/Ui_20260926_172848_0000_dafc826e.png' },
   { path: '/admission-checklist', title: 'Admission Checklist', subtitle: 'Documents', imageUrl: '/assets/aistudio/Ui_20260926_172731_0000_22824e3e.png' },
   { path: '/admission-2026-summary', title: '2026/2027 Admission Summary & Review', subtitle: 'Annual Report', imageUrl: '/assets/aistudio/Ui_20260926_172731_0000_22824e3e.png' },

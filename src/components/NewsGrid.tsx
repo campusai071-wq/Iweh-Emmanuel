@@ -26,6 +26,7 @@ import { formatNewsPostTime } from '../utils/dateUtils';
 import AdUnit from './AdUnit';
 import QuotaModal from './QuotaModal';
 import NewsEditModal from './NewsEditModal';
+import { useAdminRole } from '../contexts/AdminContext';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -419,12 +420,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     });
   }, [user?.uid]);
 
-  const isUserAdmin = Boolean(
-    user?.email === 'eiweh123@gmail.com' ||
-    user?.role === 'Super Admin' ||
-    user?.role === 'Admin' ||
-    (typeof window !== 'undefined' && (localStorage.getItem('campusai_admin_token') || localStorage.getItem('campusai_admin_logged_in') === 'true'))
-  );
+  const { isAdmin: isUserAdmin } = useAdminRole();
 
   const handleReadArticle = (news: NewsItem) => {
     incrementAndGetArticleViews(news.id, news.views);
@@ -624,7 +620,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
 
       const timeoutMs = isAuto ? 35000 : 45000;
       const liveData = await Promise.race([
-        fetchLiveNews(user.email),
+        fetchLiveNews(),
         new Promise((_, reject) => setTimeout(() => reject(new Error("Live synchronization timed out.")), timeoutMs))
       ]) as any;
 
@@ -997,7 +993,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
               </div>
             )}
 
-            {user?.email === 'eiweh123@gmail.com' && (
+            {isUserAdmin && (
               <button 
                   onClick={() => handleSyncLiveNews(false)} 
                   disabled={isLoading}
@@ -1104,7 +1100,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
               Displaying fully detailed offline news archives. Core calculation logic stays 100% functional.
             </p>
           </div>
-          {user?.email === 'eiweh123@gmail.com' && (
+          {isUserAdmin && (
             <button
               onClick={() => {
                 setSyncError(null);

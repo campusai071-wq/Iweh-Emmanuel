@@ -37,12 +37,6 @@
     <priority>0.85</priority>
   </url>
   <url>
-    <loc>https://campusai.com.ng/cbt-locator</loc>
-    <lastmod>2026-10-09</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.95</priority>
-  </url>
-  <url>
     <loc>https://campusai.com.ng/study-hub</loc>
     <lastmod>2026-10-09</lastmod>
     <changefreq>daily</changefreq>
@@ -109,18 +103,6 @@
     <priority>0.90</priority>
   </url>
   <url>
-    <loc>https://campusai.com.ng/postutme</loc>
-    <lastmod>2026-10-09</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.95</priority>
-  </url>
-  <url>
-    <loc>https://campusai.com.ng/post-utme</loc>
-    <lastmod>2026-10-09</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.95</priority>
-  </url>
-  <url>
     <loc>https://campusai.com.ng/result-slip</loc>
     <lastmod>2026-10-09</lastmod>
     <changefreq>daily</changefreq>
@@ -131,12 +113,6 @@
     <lastmod>2026-10-09</lastmod>
     <changefreq>daily</changefreq>
     <priority>0.95</priority>
-  </url>
-  <url>
-    <loc>https://campusai.com.ng/pdf-store</loc>
-    <lastmod>2026-10-09</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.90</priority>
   </url>
   <url>
     <loc>https://campusai.com.ng/discussions</loc>

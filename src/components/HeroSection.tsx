@@ -9,13 +9,10 @@ import {
   BookOpen, 
   Sparkles,
   ArrowRight,
-  CheckCircle2,
-  Newspaper,
-  Target,
-  ExternalLink
+  CheckCircle2
 } from 'lucide-react';
 import CalculationAnimation from './CalculationAnimation';
-import { trackCalculatorOpen, trackCbtSessionStarted } from '../services/analytics';
+import { trackCalculatorOpen } from '../services/analytics';
 
 interface HeroSectionProps {
   user: any;
@@ -70,49 +67,6 @@ const HeroSection: React.FC<HeroSectionProps> = ({
     }
   };
 
-  const pathwayCards = [
-    {
-      title: "Check my admission chances",
-      subtitle: "Instant aggregate calculation, probability scoring & historical cutoffs",
-      icon: <Target className="w-5 h-5 text-cyan-400" />,
-      tag: "Free Calculator",
-      badgeColor: "bg-cyan-500/10 text-cyan-300 border-cyan-500/20",
-      cta: "Calculate Chances",
-      action: () => {
-        trackCalculatorOpen({ source: 'hero_pathway_card' });
-        onLaunchCalculator();
-      }
-    },
-    {
-      title: "Practice CBT questions",
-      subtitle: "Timed mock exams with past questions and instant step-by-step AI working",
-      icon: <Activity className="w-5 h-5 text-emerald-400" />,
-      tag: "JAMB & Post-UTME",
-      badgeColor: "bg-emerald-500/10 text-emerald-300 border-emerald-500/20",
-      cta: "Start Free Mock",
-      action: () => {
-        trackCbtSessionStarted({ exam_type: 'JAMB', mode: 'pathway_card' });
-        navigate('/cbt-simulator');
-      }
-    },
-    {
-      title: "Find admission updates",
-      subtitle: "Verified Post-UTME screening forms, closing dates & scholarship bulletins",
-      icon: <Newspaper className="w-5 h-5 text-amber-400" />,
-      tag: "Verified Intelligence",
-      badgeColor: "bg-amber-500/10 text-amber-300 border-amber-500/20",
-      cta: "Read Latest News",
-      action: () => {
-        const newsEl = document.getElementById('news-section');
-        if (newsEl) {
-          newsEl.scrollIntoView({ behavior: 'smooth' });
-        } else {
-          navigate('/news');
-        }
-      }
-    }
-  ];
-
   const tools = [
     {
       id: 'calculator',
@@ -162,11 +116,11 @@ const HeroSection: React.FC<HeroSectionProps> = ({
       
       {/* Hero Content */}
       <div className="container mx-auto px-4 md:px-8 relative z-10">
-        <div className="grid md:grid-cols-2 gap-12 items-center mb-14">
+        <div className="grid md:grid-cols-2 gap-12 items-center">
           <div className="text-left">
-            <div className="inline-block px-4 py-1.5 mb-6 text-[10px] font-black tracking-widest text-emerald-400 uppercase border border-emerald-400/20 rounded-full bg-emerald-400/5">
+            <p className="mb-4 text-xs font-semibold tracking-wider text-emerald-400 uppercase">
               {badgeText}
-            </div>
+            </p>
             <h1 className="text-4xl md:text-6xl font-black mb-6 tracking-tighter leading-[1.1] text-white">
               {title || (
                 <>Master Your <span className="text-emerald-400">CBT, Aggregate</span><br/>& CGPA Success</>
@@ -250,7 +204,7 @@ const HeroSection: React.FC<HeroSectionProps> = ({
                 </AnimatePresence>
               </div>
               
-              {/* Secondary Action 1: Sign Up Free */}
+              {/* Secondary Action: Sign Up Free */}
               {!user && onSignUpRequest && (
                 <motion.button
                   whileHover={{ scale: 1.03 }}
@@ -262,67 +216,11 @@ const HeroSection: React.FC<HeroSectionProps> = ({
                   Sign Up Free
                 </motion.button>
               )}
-
-              {/* Secondary Action 2: Get O'Level Verification Code */}
-              <motion.a 
-                whileHover={{ scale: 1.03 }}
-                whileTap={{ scale: 0.97 }}
-                href="https://buyresultsverificationcode.ng"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="bg-emerald-950/40 hover:bg-emerald-900/50 text-emerald-400 border border-emerald-500/30 font-bold py-4 px-6 rounded-2xl transition-all text-xs sm:text-sm uppercase tracking-wider flex items-center justify-center gap-1.5"
-                title="Get official WAEC/NECO O'Level Result Verification Code for JAMB CAPS"
-              >
-                <span>Get Verification Code</span>
-                <ExternalLink size={13} className="opacity-75" />
-              </motion.a>
             </div>
           </div>
           
           <div className="hidden md:block">
             <CalculationAnimation />
-          </div>
-        </div>
-
-        {/* THREE CLEAR PATHWAY CARDS BELOW HERO */}
-        <div className="pt-6 border-t border-slate-800/70">
-          <div className="text-[11px] font-black uppercase tracking-widest text-slate-400 mb-4 flex items-center gap-2">
-            <span>Fast-Track Admission Pathways</span>
-            <div className="h-px bg-slate-800 flex-1" />
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {pathwayCards.map((card, idx) => (
-              <motion.div
-                key={idx}
-                whileHover={{ y: -3 }}
-                onClick={card.action}
-                className="p-5 rounded-2xl bg-slate-900/70 border border-slate-800/80 hover:border-slate-700 transition-all cursor-pointer group flex flex-col justify-between shadow-lg hover:shadow-cyan-900/10"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2 mb-3">
-                    <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 group-hover:border-slate-700 transition-colors">
-                      {card.icon}
-                    </div>
-                    <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${card.badgeColor}`}>
-                      {card.tag}
-                    </span>
-                  </div>
-
-                  <h3 className="text-sm font-black text-white group-hover:text-cyan-300 transition-colors mb-1.5">
-                    {card.title}
-                  </h3>
-                  <p className="text-xs text-slate-400 leading-relaxed mb-4">
-                    {card.subtitle}
-                  </p>
-                </div>
-
-                <div className="flex items-center justify-between pt-2 border-t border-slate-800/60 text-xs font-bold text-slate-300 group-hover:text-cyan-400">
-                  <span>{card.cta}</span>
-                  <ArrowRight size={14} className="group-hover:translate-x-1 transition-transform" />
-                </div>
-              </motion.div>
-            ))}
           </div>
         </div>
       </div>

@@ -1,10 +1,9 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { Search, ExternalLink, School, Building2, Landmark, X, Filter, Sparkles, Command, Info, History, MapPin, Award, Loader2, BookOpen, GraduationCap, ChevronRight, Users, Microscope, Building, Globe, Calendar, Lock, CheckCircle2, Clock, AlertCircle } from 'lucide-react';
+import { Search, ExternalLink, School, Building2, Landmark, X, Command, Info, History, BookOpen, Users, Microscope, Building, Globe, Calendar, Lock, Loader2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useNavigate, useParams } from 'react-router-dom';
 import universityData from '../data/universities';
 import { getUniversityDetailedInfo, getUniversityCourses, getPostUtmeDates } from '../services/geminiService';
-import { getPostUtmeRecordForSchool, PostUtmeStatusType } from '../services/postUtmeTracker';
 import { PostUtmeInfo } from '../types';
 import { trackInstitutionSearch } from '../services/analytics';
 import SideNewsWidget from './SideNewsWidget';
@@ -33,7 +32,6 @@ const UniversityDirectory: React.FC<UniversityDirectoryProps> = ({ externalHighl
   const { slug: urlSlug } = useParams();
   const [searchTerm, setSearchTerm] = useState('');
   const [activeCategory, setActiveCategory] = useState<'All' | 'Federal' | 'State' | 'Private' | 'Polytechnic' | 'COE' | 'National'>(initialCategory);
-  const [postUtmeFilter, setPostUtmeFilter] = useState<'ALL' | PostUtmeStatusType>('ALL');
   const [selectedUni, setSelectedUni] = useState<{ name: string; category: string; url: string; slug?: string } | null>(null);
   
   // AI State
@@ -50,13 +48,6 @@ const UniversityDirectory: React.FC<UniversityDirectoryProps> = ({ externalHighl
     if (activeCategory !== 'All') {
       results = results.filter(uni => uni.category === activeCategory);
     }
-    
-    if (postUtmeFilter !== 'ALL') {
-      results = results.filter(uni => {
-        const tracker = getPostUtmeRecordForSchool(uni.name);
-        return tracker.status === postUtmeFilter;
-      });
-    }
 
     if (searchTerm.trim()) {
       const term = searchTerm.toLowerCase();
@@ -68,7 +59,7 @@ const UniversityDirectory: React.FC<UniversityDirectoryProps> = ({ externalHighl
     }
     
     return results;
-  }, [searchTerm, activeCategory, postUtmeFilter]);
+  }, [searchTerm, activeCategory]);
 
   const displayedUniversities = filteredUniversities.slice(0, 60);
 
@@ -127,32 +118,6 @@ const UniversityDirectory: React.FC<UniversityDirectoryProps> = ({ externalHighl
     }
   };
 
-  const getPostUtmeCardBadge = (schoolName: string) => {
-    const record = getPostUtmeRecordForSchool(schoolName);
-    switch (record.status) {
-      case 'OPEN':
-        return (
-          <span className="px-2.5 py-1 rounded-full text-[8px] font-black uppercase tracking-wider bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 flex items-center gap-1 shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-            Open
-          </span>
-        );
-      case 'NOT_OPEN':
-        return (
-          <span className="px-2.5 py-1 rounded-full text-[8px] font-black uppercase tracking-wider bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/30 flex items-center gap-1 shrink-0">
-            <Clock size={10} />
-            Not Open
-          </span>
-        );
-      case 'CLOSED':
-        return (
-          <span className="px-2.5 py-1 rounded-full text-[8px] font-black uppercase tracking-wider bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/30 flex items-center gap-1 shrink-0">
-            <AlertCircle size={10} />
-            Closed
-          </span>
-        );
-    }
-  };
 
   const getCategoryTheme = (category: string) => {
     switch (category) {
@@ -252,53 +217,6 @@ const UniversityDirectory: React.FC<UniversityDirectoryProps> = ({ externalHighl
                     {cat}
                   </button>
                 ))}
-              </div>
-
-              {/* Post-UTME Status Quick Filter */}
-              <div className="flex items-center gap-1.5 p-1 bg-gray-100 dark:bg-gray-900 rounded-2xl shrink-0 w-full md:w-auto justify-center">
-                <button
-                  onClick={() => setPostUtmeFilter('ALL')}
-                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all ${
-                    postUtmeFilter === 'ALL'
-                      ? 'bg-blue-600 text-white shadow-sm'
-                      : 'text-gray-500 dark:text-slate-300 hover:text-gray-900'
-                  }`}
-                >
-                  All Statuses
-                </button>
-                <button
-                  onClick={() => setPostUtmeFilter('OPEN')}
-                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all flex items-center gap-1 ${
-                    postUtmeFilter === 'OPEN'
-                      ? 'bg-emerald-600 text-white shadow-sm'
-                      : 'text-gray-500 dark:text-slate-300 hover:text-emerald-500'
-                  }`}
-                >
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                  Open
-                </button>
-                <button
-                  onClick={() => setPostUtmeFilter('NOT_OPEN')}
-                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all flex items-center gap-1 ${
-                    postUtmeFilter === 'NOT_OPEN'
-                      ? 'bg-amber-600 text-white shadow-sm'
-                      : 'text-gray-500 dark:text-slate-300 hover:text-amber-500'
-                  }`}
-                >
-                  <Clock size={10} />
-                  Not Open
-                </button>
-                <button
-                  onClick={() => setPostUtmeFilter('CLOSED')}
-                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all flex items-center gap-1 ${
-                    postUtmeFilter === 'CLOSED'
-                      ? 'bg-rose-600 text-white shadow-sm'
-                      : 'text-gray-500 dark:text-slate-300 hover:text-rose-500'
-                  }`}
-                >
-                  <AlertCircle size={10} />
-                  Closed
-                </button>
               </div>
             </div>
           </div>
@@ -511,7 +429,6 @@ const UniversityDirectory: React.FC<UniversityDirectoryProps> = ({ externalHighl
                               <span className={`flex items-center gap-1.5 text-[9px] md:text-[10px] font-black uppercase tracking-widest ${theme.text}`}>
                                 {theme.icon}{uni.category}
                               </span>
-                              {getPostUtmeCardBadge(uni.name)}
                             </div>
                             <h4 className="font-bold text-base md:text-lg text-gray-900 dark:text-white leading-tight group-hover:text-blue-600 dark:group-hover:text-cyan-400 transition-colors truncate max-w-[150px] sm:max-w-none">{uni.name}</h4>
                           </div>

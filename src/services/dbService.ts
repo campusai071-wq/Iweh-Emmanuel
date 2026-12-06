@@ -6,7 +6,7 @@ import { slugify, stringify, cleanObject, getApiUrl } from './utils';
 import { collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, setDoc, Timestamp, where, updateDoc, getDoc, limit, writeBatch, getDocFromServer, increment, onSnapshot, startAfter } from "firebase/firestore";
 import { handleFirestoreError, OperationType } from './firestoreUtils';
 import axios from 'axios';
-import { ADMIN_TOKEN } from '../lib/adminAuth';
+import { getAuthHeaders } from '../lib/authHeaders';
 import { submitToIndexNow } from './indexNowService';
 
 const NEWS_KEY = 'campusai_published_news';
@@ -822,7 +822,6 @@ export const getPublishedNews = (): NewsItem[] => {
 };
 
 export const publishNewsUpdate = async (news: Omit<NewsItem, 'id'>) => {
-  const token = ADMIN_TOKEN;
   const slug = news.slug || slugify(news.title);
   const todayStr = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "Africa/Lagos" });
   let finalDate = news.date ? news.date.trim() : "";
@@ -833,11 +832,11 @@ export const publishNewsUpdate = async (news: Omit<NewsItem, 'id'>) => {
   let publishedId: string | null = null;
 
   try {
+    const headers = await getAuthHeaders();
     const response = await axios.post(getApiUrl('/api/admin/news/action'), {
       action: 'publish',
-      news,
-      token
-    });
+      news
+    }, { headers });
     if (response.data && response.data.success) {
       publishedId = response.data.id;
     }
@@ -900,13 +899,12 @@ export const publishNewsUpdate = async (news: Omit<NewsItem, 'id'>) => {
 };
 
 export const deleteNewsUpdate = async (id: string) => {
-  const token = ADMIN_TOKEN;
   try {
+    const headers = await getAuthHeaders();
     const response = await axios.post(getApiUrl('/api/admin/news/action'), {
       action: 'delete',
-      id,
-      token
-    });
+      id
+    }, { headers });
     if (response.data && response.data.success) {
       clearNewsCache();
       const current = getPublishedNews();
@@ -926,12 +924,11 @@ export const deleteNewsUpdate = async (id: string) => {
 };
 
 export const purgeAllNews = async () => {
-  const token = ADMIN_TOKEN;
   try {
+    const headers = await getAuthHeaders();
     const response = await axios.post(getApiUrl('/api/admin/news/action'), {
-      action: 'purge',
-      token
-    });
+      action: 'purge'
+    }, { headers });
     if (response.data && response.data.success) {
       clearNewsCache();
       localStorage.removeItem(NEWS_KEY);
@@ -953,7 +950,6 @@ export const purgeAllNews = async () => {
 };
 
 export const updateNewsItem = async (id: string, updates: Partial<NewsItem>) => {
-  const token = ADMIN_TOKEN;
   const syncLocal = () => {
     clearNewsCache();
 
@@ -979,12 +975,12 @@ export const updateNewsItem = async (id: string, updates: Partial<NewsItem>) => 
   };
 
   try {
+    const headers = await getAuthHeaders();
     const response = await axios.post(getApiUrl('/api/admin/news/action'), {
       action: 'update',
       id,
-      updates,
-      token
-    });
+      updates
+    }, { headers });
     if (response.data && response.data.success) {
       syncLocal();
       return;
@@ -1058,7 +1054,6 @@ export const toggleNewsTickerStatus = async (newsId: string, currentTickerStatus
 };
 
 export const updateNewsArticleContent = async (id: string, fullContent: string) => {
-  const token = ADMIN_TOKEN;
   const syncLocal = () => {
     clearNewsCache();
     const current = getPublishedNews();
@@ -1069,12 +1064,12 @@ export const updateNewsArticleContent = async (id: string, fullContent: string) 
   };
 
   try {
+    const headers = await getAuthHeaders();
     const response = await axios.post(getApiUrl('/api/admin/news/action'), {
       action: 'update',
       id,
-      updates: { fullContent },
-      token
-    });
+      updates: { fullContent }
+    }, { headers });
     if (response.data && response.data.success) {
       syncLocal();
       return;
@@ -1118,12 +1113,11 @@ export const updateNewsArticleContent = async (id: string, fullContent: string) 
 };
 
 export const enhanceNewsArticleContent = async (id: string): Promise<string> => {
-  const token = ADMIN_TOKEN;
+  const headers = await getAuthHeaders();
   const response = await axios.post(getApiUrl('/api/admin/news/action'), {
     action: 'enhance',
-    id,
-    token
-  });
+    id
+  }, { headers });
   if (response.data && response.data.success) {
     clearNewsCache();
     return response.data.fullContent;

@@ -19,17 +19,17 @@ export const useDailyReminder = () => {
            const today = new Date().toISOString().split('T')[0];
            const isNewDay = profile.daily_last_reset !== today;
            const dailyRequests = isNewDay ? 0 : (profile.daily_requests || 0);
-           if (dailyRequests < 1) {
+            if (dailyRequests < 1) {
               triggerBrowserNotification(
-                "CampusAI: Daily Calculation 🔔",
-                "You have a free daily calculation waiting! Check your chances for 2026."
+                "CampusAI: Daily AI Analysis Ready",
+                "Your 1 free daily AI admission strategy analysis is waiting for you!"
               );
-           } else {
+            } else {
               triggerBrowserNotification(
-                "CampusAI: Daily Calculation 🔔",
-                "You have used up your free calculation for today. Upgrade to Scholar Pack for unlimited access!"
+                "CampusAI: Daily AI Analysis Used",
+                "Your aggregate calculator remains free & unlimited. Activate Scholar Pack for 5 additional AI reports!"
               );
-           }
+            }
         }
                 
         if (profile.is_premium) {

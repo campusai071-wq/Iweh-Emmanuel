@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
   X, Sparkles, Calculator, MapPin, Globe, MessageSquare, Wallet, 
-  ChevronLeft, ChevronRight, CheckCircle2, Database, Bell, ShieldCheck 
+  ChevronLeft, ChevronRight, CheckCircle2, Database, Bell 
 } from 'lucide-react';
 
 interface TourProps {
@@ -12,7 +12,7 @@ interface TourProps {
 
 const Tour: React.FC<TourProps> = ({ isOpen, onClose }) => {
   const [currentStep, setCurrentStep] = useState(1);
-  const totalSteps = 9;
+  const totalSteps = 8;
 
   useEffect(() => {
     if (isOpen) {
@@ -134,18 +134,6 @@ const Tour: React.FC<TourProps> = ({ isOpen, onClose }) => {
           ]
         };
       case 8:
-        return {
-          icon: <ShieldCheck className="text-teal-500" size={40} />,
-          title: "Post-UTME Release Hub",
-          subtitle: "Live admission forms & results tracker",
-          description: "Never miss an official screening timeline. Check registration portals, exam dates, direct links, and eligibility requirements in real-time.",
-          highlights: [
-            "Real-time tracking of active Post-UTME portals and cutoff scores",
-            "Automated live verification powered by Gemini AI",
-            "Instant checklist for requirements and registration steps"
-          ]
-        };
-      case 9:
         return {
           icon: <Wallet className="text-purple-600" size={40} />,
           title: "Academic Budgets & Costs",

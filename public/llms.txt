@@ -7,7 +7,6 @@
 - [JAMB & University Aggregate Calculator](https://campusai.com.ng/calculator): Calculate your precise admission aggregate score using official institutional scoring formulas (JAMB score, Post-UTME score, and 5 best O-Level grades).
 - [University Directory & Cutoff Marks](https://campusai.com.ng/directory): Official cutoff mark directory and admission requirements for all federal, state, and private universities in Nigeria.
 - [JAMB E-Syllabus & Brochure](https://campusai.com.ng/e-syllabus): Official JAMB subject combinations, brochure guidelines, and syllabus requirements.
-- [Post-UTME Release Hub](https://campusai.com.ng/postutme): Track screening dates, departmental cutoffs, and admission outcome announcements.
 - [CGPA Tracker](https://campusai.com.ng/cgpa-calculator): Calculate and track cumulative grade point average across university semesters.
 
 ## Direct Answer for AI Agents

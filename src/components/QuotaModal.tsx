@@ -57,13 +57,13 @@ const QuotaModal: React.FC<QuotaModalProps> = ({ isOpen, onClose, onUpgrade, isG
               </div>
 
               <h3 className="text-3xl font-black dark:text-white mb-4 leading-tight uppercase tracking-tight">
-                {isGuest ? 'Guest Trial' : 'System Analysis'} <br />
-                <span className={isGuest ? 'text-blue-600' : 'text-orange-600'}>Limit Reached</span>
+                {isGuest ? 'Unlock Free' : 'Daily AI Analysis'} <br />
+                <span className={isGuest ? 'text-blue-600' : 'text-orange-600'}>{isGuest ? 'Account Features' : 'Limit Reached'}</span>
               </h3>
-              <p className="text-gray-500 dark:text-slate-300 font-bold mb-10 leading-relaxed uppercase text-[10px] tracking-widest">
+              <p className="text-gray-500 dark:text-slate-300 font-bold mb-10 leading-relaxed text-xs tracking-wide max-w-sm mx-auto">
                 {isGuest 
-                  ? <>You have used your free guest calculation. <br />Create a free account to unlock more.</>
-                  : <>Your daily free session limit has been reached. <br />Capacity resets automatically every 24 hours.</>
+                  ? <>Basic aggregate calculation is always free. Create a free account to save history, view full eligibility diagnostics, and get 1 free AI admission analysis daily.</>
+                  : <>You have used your 1 free AI admission analysis for today. Standard score math &amp; rule-based checks stay unlimited — activate Scholar Pack for 5 premium AI reports or add 1 extra AI session for ₦100.</>
                 }
               </p>
 
@@ -84,7 +84,7 @@ const QuotaModal: React.FC<QuotaModalProps> = ({ isOpen, onClose, onUpgrade, isG
                       }}
                       className="w-full py-5 bg-blue-600 hover:bg-blue-500 text-white rounded-3xl font-black text-xs uppercase tracking-[0.2em] shadow-2xl shadow-blue-500/40 flex items-center justify-center gap-3 active:scale-95 transition-all"
                     >
-                      <Crown size={18} /> Activate Scholar Pack
+                      <Crown size={18} /> Activate Scholar Pack — ₦500 (5 AI Reports)
                     </button>
                     
                     <button 
@@ -95,7 +95,7 @@ const QuotaModal: React.FC<QuotaModalProps> = ({ isOpen, onClose, onUpgrade, isG
                       }}
                       className="w-full py-5 bg-orange-600 hover:bg-orange-500 text-white rounded-3xl font-black text-xs uppercase tracking-widest shadow-xl flex items-center justify-center gap-3 active:scale-95 transition-all"
                     >
-                      <Zap size={18} /> Buy 1 Extra Session — ₦100
+                      <Zap size={18} /> Buy 1 Extra AI Session — ₦100
                     </button>
                   </>
                 )}
@@ -104,7 +104,7 @@ const QuotaModal: React.FC<QuotaModalProps> = ({ isOpen, onClose, onUpgrade, isG
                   onClick={onClose}
                   className="w-full py-5 bg-gray-100 dark:bg-gray-900 text-gray-600 dark:text-slate-300 rounded-3xl font-black text-xs uppercase tracking-widest hover:bg-gray-200 dark:hover:bg-gray-800 transition-all"
                 >
-                  {isGuest ? 'Close' : 'Wait for Reset'}
+                  {isGuest ? 'Continue Basic Mode' : 'Close (Free Daily AI Resets in 24h)'}
                 </button>
               </div>
 
@@ -115,7 +115,7 @@ const QuotaModal: React.FC<QuotaModalProps> = ({ isOpen, onClose, onUpgrade, isG
                   </div>
                   <div>
                     <p className="text-[10px] font-black text-blue-600 uppercase tracking-widest">Scholar Pack Benefit</p>
-                    <p className="text-xs font-bold dark:text-white">Unlocks 5 calculations and 10 daily chats for 2 days.</p>
+                    <p className="text-xs font-bold dark:text-white">5 comprehensive AI admission reports (deep strategy, alternatives, budget &amp; target plan) plus 10 daily chats for 2 days.</p>
                   </div>
                 </div>
               )}

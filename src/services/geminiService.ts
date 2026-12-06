@@ -1,5 +1,6 @@
 import { generateContent } from "./aiService";
 import { findMatchingSchoolRelease } from "../data/postUtmeData";
+import { getAuthHeaders } from "../lib/authHeaders";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
 
@@ -100,6 +101,12 @@ import { getDelsuCutoffByCourse } from "../data/delsuCutoffs2026_2027";
 import { getOfficialInstitutionCutoff, getOfficialInstitutionProgrammes } from "../utils/officialCutoffProvider";
 import { getVerifiedCoursesForCalculator } from "./jambInstitutionService";
 import { evaluateCandidateQuota, isStateELDS, isStateInCatchment } from "../utils/quotaMapping";
+import {
+  RuleBasedAdmissionReport,
+  DiagnosticInsight,
+  AlternativeRecommendation,
+  computeCalibratedAdmissionOutcome,
+} from "../utils/ruleBasedAdmissionEngine";
 
 // ... (keep the rest of the file, replacing runAIWithFallback calls)
 
@@ -871,7 +878,7 @@ const safeJsonParse = (text: string | undefined | null, fallback: any = {}) => {
 
 // ─── News Sync ─────────────────────────────────────────────────────────────────
 
-export const fetchLiveNews = async (adminEmail: string): Promise<NewsItem[]> => {
+export const fetchLiveNews = async (_adminEmail?: string): Promise<NewsItem[]> => {
   try {
     console.log("[News Sync] Initiating server-side optimized sync...");
     let clientKeys: string[] = [];
@@ -884,10 +891,9 @@ export const fetchLiveNews = async (adminEmail: string): Promise<NewsItem[]> => 
     } catch(e) {}
     
     try {
+      const headers = await getAuthHeaders();
       const response = await axios.post(getApiUrl('/api/news/sync'), { clientKeys, dedicatedKey }, {
-        headers: {
-          'x-admin-email': adminEmail
-        }
+        headers
       });
       console.log("DEBUG fetchLiveNews response data:", response.data);
       if (typeof response.data === 'string' && response.data.trim().startsWith('<')) {
@@ -2970,6 +2976,308 @@ Return JSON:
       predictionConfidenceInterval: `${Math.max(5, enforced.probability - 5)}% to ${Math.min(98, enforced.probability + 5)}%`
     };
   }
+};
+
+export interface GenerateAiAnalysisOptions {
+  oLevels: string;
+  jambSubjects: string[];
+  role?: string;
+  isAwaitingResult?: boolean;
+  isPostUtmePending?: boolean;
+  jambScore: number;
+  postUtmeScore: number;
+  olevelPoints?: number;
+  isPremiumTier?: boolean;
+}
+
+/**
+ * Generates a single cohesive AI admission enrichment pass on top of the deterministic
+ * RuleBasedAdmissionReport. Strictly preserves authoritative aggregateScore, departmentalCutoff,
+ * probability, verdict, scoreDiff, and accreditation flags so numbers never contradict each other
+ * across cards, strategy markdown, gauges, or PDF exports.
+ */
+export const generateAiAdmissionAnalysis = async (
+  baseReport: RuleBasedAdmissionReport,
+  options: GenerateAiAnalysisOptions
+): Promise<RuleBasedAdmissionReport & { evidencePanel?: any[]; aiTierUsed?: 'freemium_daily' | 'scholar_credit' }> => {
+  const {
+    oLevels,
+    jambSubjects,
+    role,
+    isAwaitingResult = false,
+    isPostUtmePending = false,
+    jambScore,
+    postUtmeScore,
+    isPremiumTier = false,
+  } = options;
+
+  const cleanJambSubjects = Array.from(
+    new Set(
+      (jambSubjects || [])
+        .flatMap(s => String(s || '').split(/[_,/+]+/))
+        .map(s => String(s || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  // Sync with any admin Firestore cutoff override so latest admin edits reflect cleanly
+  let activeReport: RuleBasedAdmissionReport = { ...baseReport };
+  try {
+    const manualOverride = await getCutoffOverride(baseReport.university, baseReport.course);
+    if (manualOverride && manualOverride.departmentalCutoff) {
+      const parsedVal = parseFloat(String(manualOverride.departmentalCutoff).replace(/[^0-9.]/g, ''));
+      if (!isNaN(parsedVal) && parsedVal >= 35 && parsedVal <= 98) {
+        const isDisqualified = activeReport.eligibility.overallStatus === 'not_eligible';
+        const disqualificationReason = activeReport.eligibility.checks.find(c => c.severity === 'disqualified')?.detail;
+        const recalculated = computeCalibratedAdmissionOutcome({
+          aggregateScore: activeReport.calculation.aggregateScore,
+          cutoffValue: parsedVal,
+          university: activeReport.university,
+          course: activeReport.course,
+          quotaLabel: activeReport.cutoffQuotaUsed,
+          cutoffYear: activeReport.cutoffYear || '2026/2027',
+          isOfficialCutoff: true,
+          isDisqualified,
+          disqualificationReason,
+          isOffered: activeReport.isOffered,
+          isAwaitingResult,
+          isPostUtmePending,
+          usesPostUtme: activeReport.calculation.usesPostUtme,
+          jambScore,
+          postUtmeScore,
+          olevelTotalPoints: activeReport.calculation.olevelTotalPoints,
+          sittings: 1,
+          officialExplanation: manualOverride.explanation,
+        });
+        activeReport = {
+          ...activeReport,
+          departmentalCutoff: manualOverride.departmentalCutoff,
+          cutoff: manualOverride.departmentalCutoff,
+          cutoffValue: parsedVal,
+          institutionalCutoff: manualOverride.institutionalCutoff || activeReport.institutionalCutoff,
+          cutoffIsOfficial: true,
+          cutoffType: 'official_departmental_cutoff',
+          cutoffSource: manualOverride.explanation || 'Verified Administrative Cutoff Override',
+          scoreDiff: parseFloat((activeReport.calculation.aggregateScore - parsedVal).toFixed(2)),
+          probability: recalculated.probability,
+          scoreBand: recalculated.scoreBand,
+          verdict: recalculated.verdict,
+          predictionConfidenceInterval: recalculated.predictionConfidenceInterval,
+          recommendation: recalculated.recommendation,
+          detailedStrategy: recalculated.detailedStrategy,
+        };
+      }
+    }
+  } catch (overrideErr) {
+    console.warn('[generateAiAdmissionAnalysis] Cutoff override lookup skipped:', overrideErr);
+  }
+
+  // Optional live web grounding only when cutoff is estimated (keeps official-cutoff schools super fast)
+  let groundingContext = '';
+  if (!activeReport.cutoffIsOfficial) {
+    try {
+      const snippet = await searchWeb(
+        `"${activeReport.university}" "${activeReport.course}" cutoff mark OR admission requirements OR tuition fees`
+      );
+      if (snippet && snippet.length > 30) {
+        groundingContext = `ONLINE SEARCH CONTEXT:\n${snippet.substring(0, 4500)}\n\n`;
+      }
+    } catch {
+      groundingContext = '';
+    }
+  }
+
+  // Pull OAU specific notes + learned knowledge fragments
+  let institutionalNotes = '';
+  const uniLower = activeReport.university.toLowerCase();
+  if (uniLower.includes('oau') || uniLower.includes('obafemi awolowo')) {
+    const oauReq = getOAURequirementByCourse(activeReport.course);
+    if (oauReq) {
+      institutionalNotes += `OAU OFFICIAL ENTRY REQUIREMENTS:\n- Faculty: ${oauReq.faculty}\n- UTME Subjects: ${oauReq.utmeRequirements}\n- O'Level: ${oauReq.olevelRequirements}\n- Direct Entry: ${oauReq.directEntryRequirements}\n\n`;
+    }
+  }
+
+  try {
+    const allKnowledge = await getAllKnowledgeFragments();
+    const relevant = allKnowledge.filter(k => {
+      const keyStr = String(k.key || '').toLowerCase();
+      const valStr = String(k.value || '').toLowerCase();
+      return keyStr.includes(uniLower) || valStr.includes(uniLower) || keyStr.includes('general');
+    });
+    if (relevant.length > 0) {
+      institutionalNotes += 'LEARNED KNOWLEDGE BASE:\n' + relevant.map(k => `- ${k.key}: ${k.value}`).join('\n').substring(0, 5000) + '\n\n';
+    }
+  } catch {
+    // Continue cleanly without knowledge fragments
+  }
+
+  let calcDedicatedKey: string | null = null;
+  if (typeof window !== 'undefined') {
+    try {
+      const pref = localStorage.getItem('campusai_calc_key_pref');
+      calcDedicatedKey = resolvePrefKey(pref);
+    } catch {
+      calcDedicatedKey = null;
+    }
+  }
+
+  const prompt = `
+You are CampusAI's Lead Nigerian University Admissions Strategist.
+A candidate has already completed verified mathematical scoring. Your job is to provide ONE comprehensive, accurate, personalised admission analysis covering all sections without changing or contradicting the locked numbers below.
+
+LOCKED AUTHORITATIVE NUMBERS (DO NOT ALTER OR CONTRADICT):
+- Institution: ${activeReport.university}
+- Programme: ${activeReport.course}
+- State of Origin: ${activeReport.stateOfOrigin || 'Not Specified'}
+- Quota Pool: ${activeReport.cutoffQuotaUsed}
+- Calculated Aggregate: ${activeReport.calculation.aggregateScore}%
+- Benchmark Cutoff: ${activeReport.departmentalCutoff} (${activeReport.cutoffIsOfficial ? 'Official Departmental Cutoff' : 'Estimated Historical Benchmark'})
+- Score Difference: ${activeReport.scoreDiff >= 0 ? `+${activeReport.scoreDiff}` : activeReport.scoreDiff}%
+- Calibrated Model Probability: ${activeReport.probability}%
+- Authoritative Verdict: ${activeReport.verdict}
+- Course Accredited / Offered: ${activeReport.isOffered ? 'YES' : 'NO'}
+- Uses Written Post-UTME Exam: ${activeReport.calculation.usesPostUtme ? 'YES' : 'NO'}
+- O'Level Grades Entered: ${oLevels}
+- JAMB Score: ${jambScore > 0 ? `${jambScore}/400` : 'Pending/DE'}
+- Post-UTME Score: ${activeReport.calculation.usesPostUtme ? (isPostUtmePending ? `Projected ${postUtmeScore}` : `${postUtmeScore}`) : 'Not Used'}
+- JAMB Subjects: ${cleanJambSubjects.join(', ')}
+- Formula Breakdown: ${activeReport.calculation.formulaExplanation}
+- Modeled Eligibility Notes: ${activeReport.eligibility.checks.map(c => `${c.label}: ${c.passed ? 'PASS' : 'ISSUE'} (${c.detail})`).join(' | ')}
+- Tier Depth: ${isPremiumTier ? 'Scholar Pack Full Advisory (Deep personalized guidance, alternatives, detailed target score counsel, and realistic fresher budget)' : 'Freemium Daily AI Advisory (Clear personalized insights, key action steps, and relevant safe alternatives)'}
+- Student Role / Focus: ${role || 'UTME Candidate'}
+
+${institutionalNotes}
+${groundingContext}
+
+STRICT RULES:
+1. NEVER invent a different probability percentage or cutoff mark anywhere in your text. When quoting admission chances or benchmark, ALWAYS cite ${activeReport.probability}% and ${activeReport.departmentalCutoff} (${activeReport.verdict}).
+2. If Uses Written Post-UTME Exam is NO, DO NOT claim the candidate must write or score in a Post-UTME CBT exam.
+3. For "alternatives", list 2 to 4 accredited programmes offered at ${activeReport.university} (or matching state universities) compatible with JAMB subjects (${cleanJambSubjects.join(', ')}) with equal or LOWER competitive cutoffs than "${activeReport.course}". Format each name cleanly like "Course Name at Institution".
+4. "diagnosticStrengths" and "diagnosticRisks" must explain BOTH what helps/hurts AND WHY it matters specifically for ${activeReport.university}.
+5. "fresherBudget" must estimate realistic 1st-year Naira (₦) tuition/acceptance/accommodation costs for ${activeReport.university}.
+6. "detailedStrategy" markdown MUST include clear headers:
+   - ### 1. Verdict Summary
+   - ### 2. Strengths, Risks & Why
+   - ### 3. Target Score & Remediation Path
+   - ### 4. CAPS & Screening Execution
+
+Return strictly valid JSON:
+{
+  "recommendation": "Concise 2-3 sentence executive summary citing ${activeReport.probability}% and ${activeReport.verdict}.",
+  "detailedStrategy": "Rich markdown strategy string following the 4 headers above.",
+  "diagnosticStrengths": [{ "title": "string", "detail": "string" }],
+  "diagnosticRisks": [{ "title": "string", "detail": "string" }],
+  "alternatives": [{ "name": "Course at University", "matchPercentage": "88%", "reasoning": "string" }],
+  "fresherBudget": "string",
+  "actionChecklist": [{ "id": "ai_step_1", "title": "string", "desc": "string", "link": "https://jamb.gov.ng/efacility", "linkLabel": "Optional label" }],
+  "sourcesCited": ["string"],
+  "evidencePanel": [{ "type": "institutional_policy", "value": "string", "sourceUrl": "string", "confidenceLevel": "High" }]
+}`;
+
+  const response = await runAIWithFallback(async (ai) => {
+    return await ai.models.generateContent({
+      model: DEFAULT_GEMINI_MODEL,
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingLevel: 'HIGH' },
+      },
+    });
+  }, calcDedicatedKey || undefined);
+
+  const parsed = safeJsonParse(response?.text, {});
+  if (!parsed || typeof parsed !== 'object' || Object.keys(parsed).length === 0) {
+    throw new Error('AI returned an empty analysis response. No credits were deducted.');
+  }
+
+  const normalizedStrengths: DiagnosticInsight[] = Array.isArray(parsed.diagnosticStrengths) && parsed.diagnosticStrengths.length > 0
+    ? parsed.diagnosticStrengths
+        .filter((s: any) => s && (s.title || s.detail))
+        .slice(0, 5)
+        .map((s: any) => ({
+          title: String(s.title || 'Academic Advantage'),
+          detail: String(s.detail || ''),
+        }))
+    : activeReport.diagnosticStrengths;
+
+  const normalizedRisks: DiagnosticInsight[] = Array.isArray(parsed.diagnosticRisks) && parsed.diagnosticRisks.length > 0
+    ? parsed.diagnosticRisks
+        .filter((r: any) => r && (r.title || r.detail))
+        .slice(0, 5)
+        .map((r: any) => ({
+          title: String(r.title || 'Admission Risk'),
+          detail: String(r.detail || ''),
+        }))
+    : activeReport.diagnosticRisks;
+
+  const sanitizedAlternatives: AlternativeRecommendation[] = Array.isArray(parsed.alternatives) && parsed.alternatives.length > 0
+    ? sanitizeAlternativeCourses(
+        parsed.alternatives,
+        activeReport.course,
+        cleanJambSubjects,
+        activeReport.university,
+        activeReport.stateOfOrigin
+      )
+    : activeReport.alternatives;
+
+  const mergedChecklist = Array.isArray(parsed.actionChecklist) && parsed.actionChecklist.length > 0
+    ? parsed.actionChecklist
+        .filter((item: any) => item && item.title)
+        .slice(0, 5)
+        .map((item: any, idx: number) => ({
+          id: String(item.id || `ai_step_${idx + 1}`),
+          title: String(item.title),
+          desc: String(item.desc || ''),
+          ...(item.link ? { link: String(item.link), linkLabel: String(item.linkLabel || 'Open Portal') } : {}),
+        }))
+    : activeReport.actionChecklist;
+
+  const mergedSources = Array.isArray(parsed.sourcesCited) && parsed.sourcesCited.length > 0
+    ? Array.from(new Set([...activeReport.sourcesCited, ...parsed.sourcesCited.map((s: any) => String(s)).filter(Boolean)]))
+    : activeReport.sourcesCited;
+
+  const mergedStrategy =
+    typeof parsed.detailedStrategy === 'string' && parsed.detailedStrategy.trim().length > 60
+      ? parsed.detailedStrategy
+      : activeReport.detailedStrategy;
+
+  const mergedRecommendation =
+    typeof parsed.recommendation === 'string' && parsed.recommendation.trim().length > 25
+      ? parsed.recommendation
+      : activeReport.recommendation;
+
+  return {
+    ...activeReport,
+    // Strictly lock mathematical & statistical calibration fields so gauge, badge, markdown, and PDF never conflict
+    probability: activeReport.probability,
+    verdict: activeReport.verdict,
+    departmentalCutoff: activeReport.departmentalCutoff,
+    cutoff: activeReport.departmentalCutoff,
+    cutoffValue: activeReport.cutoffValue,
+    scoreDiff: activeReport.scoreDiff,
+    isOffered: activeReport.isOffered,
+    cutoffIsOfficial: activeReport.cutoffIsOfficial,
+    cutoffSource: activeReport.cutoffSource,
+    cutoffYear: activeReport.cutoffYear,
+    cutoffQuotaUsed: activeReport.cutoffQuotaUsed,
+    // Enriched AI insights across all 6 sections from one single call
+    recommendation: mergedRecommendation,
+    detailedStrategy: mergedStrategy,
+    diagnosticStrengths: normalizedStrengths,
+    diagnosticRisks: normalizedRisks,
+    strengths: normalizedStrengths.map(d => `${d.title}: ${d.detail}`),
+    riskFactors: normalizedRisks.map(d => `${d.title}: ${d.detail}`),
+    alternatives: sanitizedAlternatives,
+    fresherBudget:
+      typeof parsed.fresherBudget === 'string' && parsed.fresherBudget.trim().length > 15
+        ? parsed.fresherBudget
+        : activeReport.fresherBudget,
+    actionChecklist: mergedChecklist,
+    sourcesCited: mergedSources,
+    evidencePanel: Array.isArray(parsed.evidencePanel) ? parsed.evidencePanel : [],
+    aiEnriched: true,
+    aiTierUsed: isPremiumTier ? 'scholar_credit' : 'freemium_daily',
+  };
 };
 
 // ─── Institutional Info & Portals ─────────────────────────────────────────────

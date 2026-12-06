@@ -7,9 +7,20 @@ import { validateUserProfile } from '../lib/validation';
 
 const JOURNEY_KEY = 'campusai_journey_progress';
 export const DAILY_LIMIT = 1;
+export const DAILY_AI_LIMIT = 1;
 export const QUOTA_KEY = 'campusai_user_profile';
 export const FREE_GUEST_LIMIT = 1;
 export const FREE_USER_LIMIT = 1;
+
+export interface AiAnalysisQuotaStatus {
+  allowed: boolean;
+  mode: 'guest' | 'admin' | 'daily_free' | 'scholar_credit' | 'exhausted';
+  reason?: 'auth_required' | 'quota_exhausted';
+  dailyUsed: number;
+  dailyLimit: number;
+  dailyRemaining: number;
+  scholarCredits: number;
+}
 
 export const ADMIN_EMAILS = ['eiweh123@gmail.com'];
 
@@ -423,6 +434,33 @@ export const updateUserProfile = async (data: Partial<UserProfile>, uid?: string
 };
 
 /**
+ * Updates ONLY local client state/cache after the backend server confirms
+ * a verified payment, voucher redemption, or access restoration.
+ * Never writes entitlement fields directly from the browser to Firestore.
+ */
+export const applyVerifiedEntitlementToCache = (
+  entitlement: Partial<Pick<UserProfile, 'is_premium' | 'scholarCredits' | 'premium_activated_at' | 'role'>> | null | undefined,
+  uid?: string
+) => {
+  if (!entitlement) return null;
+  const profile = getLocalProfile();
+  const targetUid = uid || profile.uid;
+  const updated: UserProfile = {
+    ...profile,
+    uid: targetUid,
+    ...(entitlement.is_premium !== undefined ? { is_premium: Boolean(entitlement.is_premium) } : {}),
+    ...(typeof entitlement.scholarCredits === 'number' ? { scholarCredits: entitlement.scholarCredits } : {}),
+    ...(entitlement.premium_activated_at ? { premium_activated_at: entitlement.premium_activated_at } : {}),
+    ...(entitlement.role ? { role: entitlement.role as UserRole } : {}),
+  };
+
+  persistLocalProfile(updated);
+  window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
+  window.dispatchEvent(new CustomEvent('campusai_profile_updated', { detail: updated }));
+  return updated;
+};
+
+/**
  * PERSISTENT PROFILE MANAGEMENT
  */
 export const saveUserProfile = async (userId: string, data: any) => {
@@ -446,135 +484,219 @@ export const getUserProfile = async (userId: string) => {
   }
 };
 
-export const checkAndIncrementCalculations = async (uid: string) => {
-  const profile = getLocalProfile();
-  const nextCalculations = (profile.lifetime_calculations || 0) + 1;
-  
-  if (profile.is_premium) {
+export const checkAiAnalysisQuota = (
+  uid?: string | null,
+  overrideProfile?: Partial<UserProfile> | null
+): AiAnalysisQuotaStatus => {
+  const stored = getLocalProfile();
+  const profile: UserProfile = {
+    ...stored,
+    ...(overrideProfile || {}),
+    uid: uid || overrideProfile?.uid || stored.uid,
+  };
+
+  const today = new Date().toISOString().split('T')[0];
+  const isNewDay = profile.daily_last_reset !== today;
+  const dailyUsed = isNewDay ? 0 : Math.max(0, Number(profile.daily_requests) || 0);
+  const scholarCredits = Math.max(0, Number(profile.scholarCredits) || 0);
+
+  if (!uid || !isRealUser(uid)) {
+    return {
+      allowed: false,
+      mode: 'guest',
+      reason: 'auth_required',
+      dailyUsed: 0,
+      dailyLimit: DAILY_AI_LIMIT,
+      dailyRemaining: 0,
+      scholarCredits: 0,
+    };
+  }
+
+  if (isUserAdmin(profile)) {
+    return {
+      allowed: true,
+      mode: 'admin',
+      dailyUsed: 0,
+      dailyLimit: Infinity,
+      dailyRemaining: Infinity,
+      scholarCredits: Math.max(scholarCredits, 100),
+    };
+  }
+
+  const dailyRemaining = Math.max(0, DAILY_AI_LIMIT - dailyUsed);
+  if (dailyRemaining > 0) {
+    return {
+      allowed: true,
+      mode: 'daily_free',
+      dailyUsed,
+      dailyLimit: DAILY_AI_LIMIT,
+      dailyRemaining,
+      scholarCredits,
+    };
+  }
+
+  if (scholarCredits > 0) {
+    return {
+      allowed: true,
+      mode: 'scholar_credit',
+      dailyUsed,
+      dailyLimit: DAILY_AI_LIMIT,
+      dailyRemaining: 0,
+      scholarCredits,
+    };
+  }
+
+  return {
+    allowed: false,
+    mode: 'exhausted',
+    reason: 'quota_exhausted',
+    dailyUsed,
+    dailyLimit: DAILY_AI_LIMIT,
+    dailyRemaining: 0,
+    scholarCredits: 0,
+  };
+};
+
+export const consumeAiAnalysisQuota = async (
+  uid: string,
+  overrideProfile?: Partial<UserProfile> | null
+): Promise<AiAnalysisQuotaStatus & { consumed: 'admin' | 'daily_free' | 'scholar_credit' | 'none' }> => {
+  const status = checkAiAnalysisQuota(uid, overrideProfile);
+  if (!status.allowed) {
+    return { ...status, consumed: 'none' };
+  }
+
+  if (status.mode === 'admin') {
+    return { ...status, consumed: 'admin' };
+  }
+
+  const stored = getLocalProfile();
+  const profile: UserProfile = {
+    ...stored,
+    ...(overrideProfile || {}),
+    uid,
+  };
+  const today = new Date().toISOString().split('T')[0];
+
+  if (status.mode === 'daily_free') {
+    const nextDailyUsed = status.dailyUsed + 1;
     const updated: UserProfile = {
       ...profile,
-      lifetime_calculations: nextCalculations
+      uid,
+      daily_requests: nextDailyUsed,
+      daily_last_reset: today,
+      last_active: new Date().toISOString(),
     };
     persistLocalProfile(updated);
     if (db && isRealUser(uid)) {
       try {
         await updateDoc(doc(db, "users", uid), {
-          lifetime_calculations: nextCalculations
+          daily_requests: nextDailyUsed,
+          daily_last_reset: today,
+          last_active: updated.last_active,
         });
       } catch (e) {
-        handleFirestoreError(e, OperationType.UPDATE, `users/${uid}`);
+        console.warn("Failed to sync daily AI usage to Firestore:", e);
       }
     }
     window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
-    return { allowed: true, current: nextCalculations, limit: Infinity };
-  }
-  
-  const today = new Date().toISOString().split('T')[0];
-  const isNewDay = profile.daily_last_reset !== today;
-  
-  const daily_requests = isNewDay ? 0 : (profile.daily_requests || 0);
-  const limit = DAILY_LIMIT;
-
-  if (daily_requests >= limit) {
-    return { allowed: false, current: daily_requests, limit };
+    return {
+      allowed: true,
+      mode: 'daily_free',
+      consumed: 'daily_free',
+      dailyUsed: nextDailyUsed,
+      dailyLimit: DAILY_AI_LIMIT,
+      dailyRemaining: Math.max(0, DAILY_AI_LIMIT - nextDailyUsed),
+      scholarCredits: status.scholarCredits,
+    };
   }
 
-  const updated: UserProfile = { 
-    ...profile, 
-    daily_requests: daily_requests + 1,
-    daily_last_reset: today,
-    lifetime_calculations: nextCalculations 
+  // Scholar credit path (extra AI analysis beyond free 1/day)
+  await deductScholarCredit(uid);
+  const refreshed = getLocalProfile();
+  const nextCredits = Math.max(0, (typeof refreshed.scholarCredits === 'number' ? refreshed.scholarCredits : status.scholarCredits - 1));
+  return {
+    allowed: true,
+    mode: 'scholar_credit',
+    consumed: 'scholar_credit',
+    dailyUsed: status.dailyUsed,
+    dailyLimit: DAILY_AI_LIMIT,
+    dailyRemaining: 0,
+    scholarCredits: nextCredits,
   };
-  
-  persistLocalProfile(updated);
-  
-  if (db && isRealUser(uid)) {
+};
+
+/**
+ * Records a free / rule-based calculation attempt in analytics without consuming
+ * daily AI analysis quota or Scholar Credits.
+ */
+export const recordBasicCalculationUsage = async (uid?: string | null): Promise<{ lifetimeCalculations: number }> => {
+  if (!uid || !isRealUser(uid)) {
     try {
-      await updateDoc(doc(db, "users", uid), { 
-        daily_requests: updated.daily_requests,
-        daily_last_reset: updated.daily_last_reset,
-        lifetime_calculations: updated.lifetime_calculations 
-      });
-    } catch (e) {
-      handleFirestoreError(e, OperationType.UPDATE, `users/${uid}`);
+      const guestUsage = parseInt(localStorage.getItem('guest_merit_usage') || '0', 10) || 0;
+      const next = guestUsage + 1;
+      localStorage.setItem('guest_merit_usage', String(next));
+      return { lifetimeCalculations: next };
+    } catch {
+      return { lifetimeCalculations: 1 };
     }
   }
-  
+
+  const profile = getLocalProfile();
+  const nextCalculations = (profile.lifetime_calculations || 0) + 1;
+  const nextMeritCount = (profile.meritUsageCount || 0) + 1;
+  const updated: UserProfile = {
+    ...profile,
+    uid,
+    lifetime_calculations: nextCalculations,
+    meritUsageCount: nextMeritCount,
+    last_active: new Date().toISOString(),
+  };
+
+  persistLocalProfile(updated);
+
+  if (db && isRealUser(uid)) {
+    try {
+      await updateDoc(doc(db, "users", uid), {
+        lifetime_calculations: nextCalculations,
+        meritUsageCount: nextMeritCount,
+        last_active: updated.last_active,
+      });
+    } catch (e) {
+      console.warn("Failed to sync basic calculation count:", e);
+    }
+  }
+
   window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
-  return { allowed: true, current: updated.daily_requests, limit };
+  return { lifetimeCalculations: nextCalculations };
+};
+
+export const checkAndIncrementCalculations = async (uid: string) => {
+  await recordBasicCalculationUsage(uid);
+  const quota = await consumeAiAnalysisQuota(uid);
+  return {
+    allowed: quota.allowed,
+    current: quota.dailyUsed,
+    limit: quota.dailyLimit,
+  };
 };
 
 export const checkCalculationsLimit = async (uid: string): Promise<{ allowed: boolean; current: number; limit: number }> => {
-  const profile = getLocalProfile();
-  if (isUserAdmin(profile) || profile.is_premium || (profile.scholarCredits || 0) > 0) {
-    return { allowed: true, current: profile.lifetime_calculations || 0, limit: Infinity };
-  }
-  
-  const today = new Date().toISOString().split('T')[0];
-  const isNewDay = profile.daily_last_reset !== today;
-  
-  const daily_requests = isNewDay ? 0 : (profile.daily_requests || 0);
-  const limit = DAILY_LIMIT;
-
-  if (daily_requests >= limit) {
-    return { allowed: false, current: daily_requests, limit };
-  }
-  
-  return { allowed: true, current: daily_requests, limit };
+  const status = checkAiAnalysisQuota(uid);
+  return {
+    allowed: status.allowed,
+    current: status.dailyUsed,
+    limit: status.dailyLimit,
+  };
 };
 
 export const incrementCalculations = async (uid: string): Promise<{ current: number; limit: number }> => {
+  await recordBasicCalculationUsage(uid);
   const profile = getLocalProfile();
-  const nextCalculations = (profile.lifetime_calculations || 0) + 1;
-  
-  if (isUserAdmin(profile) || profile.is_premium) {
-    const updated: UserProfile = {
-      ...profile,
-      lifetime_calculations: nextCalculations
-    };
-    persistLocalProfile(updated);
-    if (db && isRealUser(uid)) {
-      try {
-        await updateDoc(doc(db, "users", uid), {
-          lifetime_calculations: nextCalculations
-        });
-      } catch (e) {
-        handleFirestoreError(e, OperationType.UPDATE, `users/${uid}`);
-      }
-    }
-    window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
-    return { current: nextCalculations, limit: Infinity };
-  }
-  
-  const today = new Date().toISOString().split('T')[0];
-  const isNewDay = profile.daily_last_reset !== today;
-  
-  const daily_requests = isNewDay ? 0 : (profile.daily_requests || 0);
-  const limit = DAILY_LIMIT;
-
-  const updated: UserProfile = { 
-    ...profile, 
-    daily_requests: daily_requests + 1,
-    daily_last_reset: today,
-    lifetime_calculations: nextCalculations 
+  return {
+    current: profile.lifetime_calculations || 1,
+    limit: Infinity,
   };
-  
-  persistLocalProfile(updated);
-  
-  if (db && isRealUser(uid)) {
-    try {
-      await updateDoc(doc(db, "users", uid), { 
-        daily_requests: updated.daily_requests,
-        daily_last_reset: updated.daily_last_reset,
-        lifetime_calculations: updated.lifetime_calculations 
-      });
-    } catch (e) {
-      handleFirestoreError(e, OperationType.UPDATE, `users/${uid}`);
-    }
-  }
-  
-  window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
-  return { current: updated.daily_requests || 0, limit };
 };
 
 export const incrementCbtUsage = async (uid: string): Promise<number> => {

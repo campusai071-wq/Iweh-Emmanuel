@@ -7,6 +7,9 @@ import { getPublishedNews, publishNewsUpdate, deleteNewsUpdate, getTrafficStats 
 import { ArticleImagesUploader } from './ArticleImagesUploader';
 import { getTotalUserCount } from '../services/userService';
 import { formatNewsPostTime } from '../utils/dateUtils';
+import { signInWithPopup } from 'firebase/auth';
+import { auth, googleProvider } from '../services/firebaseConfig';
+import { useAdminRole } from '../contexts/AdminContext';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -35,7 +38,9 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [firebaseConfig, setFirebaseConfig] = useState('');
   const [validationStatus, setValidationStatus] = useState<'idle' | 'validating' | 'valid' | 'invalid'>('idle');
-  const [loginEmail, setLoginEmail] = useState('');
+  const { verifyAdminClaim } = useAdminRole();
+  const [isAuthenticatingAdmin, setIsAuthenticatingAdmin] = useState(false);
+  const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
   const [whatsappNumber, setWhatsappNumber] = useState('');
   const [googleAdsEnabled, setGoogleAdsEnabled] = useState(false);
   const [activeTab, setActiveTab] = useState<'general' | 'monetization' | 'admin'>('general');
@@ -211,11 +216,25 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleLogin = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (loginEmail === '5ej852963@gmail.com') {
-      onAdminLogin(loginEmail);
-      setLoginEmail('');
+  const handleAdminFirebaseSignIn = async () => {
+    setIsAuthenticatingAdmin(true);
+    setAdminAuthError(null);
+    try {
+      let currentUser = auth.currentUser;
+      if (!currentUser) {
+        const cred = await signInWithPopup(auth, googleProvider);
+        currentUser = cred.user;
+      }
+      const authorized = await verifyAdminClaim();
+      if (authorized && currentUser?.email) {
+        onAdminLogin(currentUser.email);
+      } else {
+        setAdminAuthError('This Firebase account does not have verified administrator clearance.');
+      }
+    } catch (err: any) {
+      setAdminAuthError(err?.message || 'Unable to verify Firebase administrator session.');
+    } finally {
+      setIsAuthenticatingAdmin(false);
     }
   };
 
@@ -397,16 +416,21 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     <h3 className="text-2xl font-black dark:text-white mb-2">Restricted Access</h3>
                     <p className="text-sm text-gray-500 dark:text-slate-300 font-medium leading-relaxed">System dashboard requires architect-level credentials to modify kernel parameters.</p>
                   </div>
-                  <form onSubmit={handleLogin} className="space-y-4">
-                    <input 
-                      type="password" 
-                      value={loginEmail} 
-                      onChange={(e) => setLoginEmail(e.target.value)} 
-                      placeholder="Security Token" 
-                      className="w-full bg-gray-50 dark:bg-gray-900 border-2 border-transparent focus:border-red-500 rounded-2xl p-4 text-center text-gray-900 dark:text-white font-mono"
-                    />
-                    <button type="submit" className="w-full py-5 bg-gray-900 dark:bg-blue-600 text-white rounded-2xl font-black text-xs uppercase tracking-[0.2em] shadow-2xl active:scale-95 transition-all">Authenticate</button>
-                  </form>
+                  <div className="space-y-4">
+                    {adminAuthError && (
+                      <p className="text-xs font-bold text-red-500 bg-red-500/10 border border-red-500/20 rounded-xl p-3">
+                        {adminAuthError}
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isAuthenticatingAdmin}
+                      onClick={handleAdminFirebaseSignIn}
+                      className="w-full py-5 bg-gray-900 dark:bg-blue-600 text-white rounded-2xl font-black text-xs uppercase tracking-[0.2em] shadow-2xl active:scale-95 transition-all disabled:opacity-50"
+                    >
+                      {isAuthenticatingAdmin ? 'Verifying Firebase Clearance...' : 'Sign In with Authorized Google Account'}
+                    </button>
+                  </div>
                 </motion.div>
               ) : (
                 <div className="space-y-12 pb-12">

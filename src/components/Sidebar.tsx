@@ -3,9 +3,8 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { 
   X, Home, Calendar, Landmark, Zap, Calculator, BookOpen, FileCheck, Activity,
   Newspaper, Award, Brain, Sun, Moon, LogIn, User, Gift, ChevronRight, 
-  CheckCircle2, AlertTriangle, ShieldCheck, Sparkles, Building, School, Building2, Crown, BarChart3, Target, MapPin, FolderDown, MessageSquare, Users
+  CheckCircle2, AlertTriangle, ShieldCheck, Sparkles, Building, School, Building2, Crown, BarChart3, Target, MessageSquare, Users
 } from 'lucide-react';
-import { getPostUtmeStats } from '../services/postUtmeTracker';
 import AdUnit from './AdUnit';
 
 interface SidebarProps {
@@ -33,21 +32,6 @@ const Sidebar: React.FC<SidebarProps> = ({
   theme,
   onThemeToggle
 }) => {
-  const [recordsVersion, setRecordsVersion] = React.useState(0);
-
-  React.useEffect(() => {
-    const handleUpdate = () => {
-      setRecordsVersion(prev => prev + 1);
-    };
-    window.addEventListener('storage', handleUpdate);
-    window.addEventListener('campusai_postutme_synced', handleUpdate);
-    return () => {
-      window.removeEventListener('storage', handleUpdate);
-      window.removeEventListener('campusai_postutme_synced', handleUpdate);
-    };
-  }, []);
-
-  const stats = React.useMemo(() => getPostUtmeStats(), [recordsVersion]);
 
   const handleNavClick = (pageId: string, params?: any) => {
     onNavigate(pageId, params);
@@ -105,13 +89,6 @@ const Sidebar: React.FC<SidebarProps> = ({
       badgeBg: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
     },
     {
-      id: 'cbt-locator',
-      name: 'CBT Center Locator',
-      icon: <MapPin size={18} />,
-      badge: 'Maps Grounding',
-      badgeBg: 'bg-teal-500/10 text-teal-600 dark:text-teal-400 border border-teal-500/20'
-    },
-    {
       id: 'study-hub',
       name: 'Study Hub',
       icon: <BookOpen size={18} />,
@@ -145,13 +122,6 @@ const Sidebar: React.FC<SidebarProps> = ({
       icon: <BookOpen size={18} />,
       badge: 'JAMB & WAEC',
       badgeBg: 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20'
-    },
-    {
-      id: 'pdf-store',
-      name: 'PDF Store & Vault',
-      icon: <FolderDown size={18} />,
-      badge: 'PDF Store',
-      badgeBg: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
     },
     {
       id: 'discussions',

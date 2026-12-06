@@ -8,8 +8,7 @@ import path from "path";
 import fs from "fs";
 import dotenv from "dotenv";
 import { Resend } from "resend";
-import { GoogleGenAI, Type, Modality } from "@google/genai";
-import { WebSocketServer, WebSocket } from "ws";
+import { GoogleGenAI, Type } from "@google/genai";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { Groq } from "groq-sdk";
 import { OpenAI } from "openai";
@@ -18,17 +17,27 @@ import axios from "axios";
 import { TavilyClient } from "tavily";
 import Firecrawl from "@mendable/firecrawl-js";
 import { initializeApp as initClientApp, getApps as getClientApps } from "firebase/app";
-import { initializeFirestore, collection, getDocs, query, orderBy, limit, getCountFromServer, where, startAfter, doc, setDoc, updateDoc, deleteDoc, getDoc, Timestamp } from "firebase/firestore";
-import { initializeApp as initAdminApp, applicationDefault } from "firebase-admin/app";
-import { getFirestore as getAdminFirestore, Timestamp as AdminTimestamp, FieldValue } from "firebase-admin/firestore";
+import { initializeFirestore, collection, getDocs, query, orderBy, limit, getCountFromServer, where, startAfter, doc, getDoc, Timestamp } from "firebase/firestore";
+import {
+  initializeFirebaseAdmin,
+  getAdminDb,
+  requireAdminDb,
+  getAdminInitStatus,
+  isAdminUnavailableError,
+  sendAdminUnavailable,
+  isInvalidIdTokenError,
+  verifyFirebaseIdToken,
+  extractBearerToken,
+  AdminTimestamp,
+  type VerifiedCaller,
+} from "./firebaseAdmin.js";
 import { injectSEO as seoInject, clearSeoCache } from "./seo.js";
 import { handleOgImageRequest, generateOgImageSvg } from "./ogImage.js";
 import { Resvg } from "@resvg/resvg-js";
 import { handleArticleImageRequest, clearArticleImageCache } from "./articleImage.js";
 import universityData from "../src/data/universities.js";
 import { MOCK_NEWS } from "../src/constants.js";
-import { getCentersForState, getCampusesForState, getHostelsForState, STATE_COORDINATES } from "../src/data/cbtCentersData.js";
-import { savePdfToVault, savePdfMetadata, getPdfFromVault, getAllVaultItems, generateOrRecoverStudyPdf } from "./pdfVault.js";
+import { savePdfToVault, getPdfFromVault, generateOrRecoverStudyPdf } from "./pdfVault.js";
 
 const getFirebaseAppletConfig = (): any => {
   try {
@@ -52,21 +61,25 @@ dotenv.config();
 // start in production so you can't accidentally ship with a known/default
 // secret again.
 // =============================================================================
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN || process.env.VITE_ADMIN_TOKEN || "CAMPUS@2026";
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || process.env.VITE_ADMIN_EMAIL || "eiweh123@gmail.com").toLowerCase();
-const FIRECRAWL_WEBHOOK_SECRET = process.env.FIRECRAWL_WEBHOOK_SECRET || "";
+const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || "").trim();
+const ADMIN_EMAIL_RAW = process.env.ADMIN_EMAIL || "eiweh123@gmail.com";
+const ADMIN_EMAILS = new Set(
+  ADMIN_EMAIL_RAW.split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+);
+const ADMIN_EMAIL = Array.from(ADMIN_EMAILS)[0] || "eiweh123@gmail.com";
+const FIRECRAWL_WEBHOOK_SECRET = (process.env.FIRECRAWL_WEBHOOK_SECRET || "").trim();
 const INDEXNOW_KEY = process.env.INDEXNOW_KEY || "14fbbbae19ab4b788d8153edd1d2550e";
 const INDEXNOW_HOST = process.env.INDEXNOW_HOST || "campusai.com.ng";
 
 if (process.env.NODE_ENV === "production") {
   const missing: string[] = [];
-  if (!ADMIN_TOKEN) missing.push("ADMIN_TOKEN");
   if (!ADMIN_EMAIL) missing.push("ADMIN_EMAIL");
   if (!FIRECRAWL_WEBHOOK_SECRET) missing.push("FIRECRAWL_WEBHOOK_SECRET");
   if (!INDEXNOW_KEY) missing.push("INDEXNOW_KEY");
   if (missing.length > 0) {
-    console.error(`[Server Startup] Missing required env vars in production: ${missing.join(", ")}`);
-    console.error(`[Server Startup] Warning: Server is starting, but related secure routes will fail if accessed.`);
+    console.error(`[Server Startup] Missing recommended security env vars in production: ${missing.join(", ")}`);
   }
 }
 
@@ -213,21 +226,7 @@ try {
   db = { collection: () => mockQuery };
 }
 
-let adminDb: any = null;
-try {
-  if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-    const adminAppInstance = initAdminApp({
-      credential: applicationDefault(),
-      projectId: firebaseAppletConfig.projectId
-    }, "admin-app");
-    adminDb = getAdminFirestore(adminAppInstance, firebaseAppletConfig.firestoreDatabaseId || "(default)");
-    console.log("[Firebase Admin SDK] Initialized successfully for writes!");
-  } else {
-    console.log("[Firebase Admin SDK] Skipped initialization (no GOOGLE_APPLICATION_CREDENTIALS), falling back to Client SDK.");
-  }
-} catch (err: any) {
-  console.warn("[Firebase Admin SDK] Initialization failed, falling back to Client SDK:", err.message);
-}
+initializeFirebaseAdmin();
 
 // Essential Middlewares (moved up, defined once)
 app.use(express.json({ limit: '50mb' }));
@@ -419,61 +418,215 @@ function isAllowedOrigin(req: any): boolean {
   return allowed;
 }
 
-// Admin guard: requires BOTH an allowed origin AND a valid admin token,
-// checked with a timing-safe comparison. Token comes from env, never a
-// hardcoded literal.
-function requireAdminToken(req: any, res: any, next: any) {
-  const token = req.body?.token || req.headers['x-admin-token'];
-  if (!ADMIN_TOKEN || !safeEquals(String(token || ""), ADMIN_TOKEN)) {
-    return res.status(403).json({ success: false, error: "Unauthorized: invalid admin token" });
+export type AuthenticatedUser = VerifiedCaller & { isAdmin: boolean };
+
+function isCallerAdmin(caller: VerifiedCaller | null | undefined): boolean {
+  if (!caller) return false;
+  const claimRole = String(caller.claims?.role || caller.role || "").trim().toLowerCase();
+  if (claimRole === "admin" || claimRole === "super admin" || caller.claims?.admin === true) {
+    return true;
   }
+  if (caller.email && caller.emailVerified && ADMIN_EMAILS.has(caller.email.toLowerCase().trim())) {
+    return true;
+  }
+  return false;
+}
+
+function isSafeExternalUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return false;
+  if (
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".localhost")
+  ) {
+    return false;
+  }
+
+  // Block private / loopback / link-local / CGNAT IPv4 ranges
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [, aStr, bStr] = ipv4Match;
+    const a = Number(aStr);
+    const b = Number(bStr);
+    if (a === 127 || a === 10 || a === 0) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+  }
+
+  // Block IPv6 private / link-local / loopback ranges
+  if (host.includes(":")) {
+    if (host === "::" || host === "::1" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+async function resolveCallerFromRequest(req: any): Promise<AuthenticatedUser | null> {
+  const bearerToken = extractBearerToken(req);
+  if (!bearerToken) return null;
+  const caller = await verifyFirebaseIdToken(bearerToken);
+  return {
+    ...caller,
+    isAdmin: isCallerAdmin(caller),
+  };
+}
+
+function hasValidMachineAdminToken(req: any): boolean {
+  if (!ADMIN_TOKEN) return false;
+  const headerToken = req.headers?.['x-admin-token'];
+  const bodyToken = req.body?.token || req.body?.adminToken;
+  const candidate = String(headerToken || bodyToken || "");
+  return Boolean(candidate && safeEquals(candidate, ADMIN_TOKEN));
+}
+
+async function requireAuthenticatedUser(req: any, res: any, next: any) {
   if (!isAllowedOrigin(req)) {
     return res.status(403).json({ success: false, error: "Origin not allowed" });
   }
-  next();
+  try {
+    const authUser = await resolveCallerFromRequest(req);
+    if (!authUser) {
+      return res.status(401).json({
+        success: false,
+        code: "AUTH_REQUIRED",
+        error: "Unauthorized: valid Firebase ID token is required.",
+      });
+    }
+    req.authUser = authUser;
+    return next();
+  } catch (err: any) {
+    if (isInvalidIdTokenError(err)) {
+      return res.status(401).json({ success: false, code: err.code, error: err.message });
+    }
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
+    return res.status(401).json({ success: false, code: "INVALID_AUTH_TOKEN", error: "Unauthorized" });
+  }
 }
 
-// Same idea for the email-header check used by /api/news/sync — timing-safe
-// and case-insensitive, still not a real session but at least consistent
-// and not comparable-by-length-leak.
-function requireAdminEmailHeader(req: any, res: any, next: any) {
-  const suppliedEmail = String(req.headers['x-admin-email'] || "").toLowerCase();
-  if (!ADMIN_EMAIL || !safeEquals(suppliedEmail, ADMIN_EMAIL)) {
-    console.warn("[API News Sync] Unauthorized access attempt blocked");
-    return res.status(403).json({ error: "Unauthorized" });
+async function optionalFirebaseAuth(req: any, res: any, next: any) {
+  const bearerToken = extractBearerToken(req);
+  if (!bearerToken) {
+    req.authUser = null;
+    return next();
   }
+  try {
+    const caller = await verifyFirebaseIdToken(bearerToken);
+    req.authUser = {
+      ...caller,
+      isAdmin: isCallerAdmin(caller),
+    };
+    return next();
+  } catch (err: any) {
+    if (isInvalidIdTokenError(err)) {
+      return res.status(401).json({ success: false, code: err.code, error: err.message });
+    }
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
+    return res.status(401).json({ success: false, code: "INVALID_AUTH_TOKEN", error: "Invalid authorization token" });
+  }
+}
+
+// Primary Admin guard: cryptographically verifies Firebase ID tokens and checks signed
+// custom claims or verified admin email allowlist. Only accepts explicit env ADMIN_TOKEN
+// when configured by server ops for non-interactive automation.
+async function requireAdminAuth(req: any, res: any, next: any) {
   if (!isAllowedOrigin(req)) {
-    console.warn("[API News Sync] Forbidden origin rejected");
-    return res.status(403).json({ error: "Origin not allowed" });
+    return res.status(403).json({ success: false, error: "Origin not allowed" });
   }
-  next();
+
+  try {
+    const bearerToken = extractBearerToken(req);
+    if (bearerToken) {
+      if (ADMIN_TOKEN && !bearerToken.includes(".") && safeEquals(bearerToken, ADMIN_TOKEN)) {
+        req.authUser = {
+          uid: "server-admin-token",
+          email: ADMIN_EMAIL,
+          emailVerified: true,
+          role: "admin",
+          claims: { role: "admin" },
+          isAdmin: true,
+        };
+        return next();
+      }
+      const authUser = await resolveCallerFromRequest(req);
+      if (!authUser) {
+        return res.status(401).json({ success: false, code: "AUTH_REQUIRED", error: "Unauthorized: admin authentication required." });
+      }
+      if (!authUser.isAdmin) {
+        return res.status(403).json({ success: false, code: "ADMIN_FORBIDDEN", error: "Forbidden: admin privileges required." });
+      }
+      req.authUser = authUser;
+      return next();
+    }
+
+    if (hasValidMachineAdminToken(req)) {
+      req.authUser = {
+        uid: "server-admin-token",
+        email: ADMIN_EMAIL,
+        emailVerified: true,
+        role: "admin",
+        claims: { role: "admin" },
+        isAdmin: true,
+      };
+      return next();
+    }
+
+    return res.status(401).json({
+      success: false,
+      code: "AUTH_REQUIRED",
+      error: "Unauthorized: valid Admin Firebase ID token required.",
+    });
+  } catch (err: any) {
+    if (isInvalidIdTokenError(err)) {
+      return res.status(401).json({ success: false, code: err.code, error: err.message });
+    }
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
+    return res.status(401).json({ success: false, code: "INVALID_AUTH_TOKEN", error: "Unauthorized" });
+  }
 }
 
-// NOTE: a shared static secret (env var or not) is still not a real session.
-// It can be lifted from a network request while you're logged into the
-// admin panel and reused indefinitely because it never expires. The durable
-// fix is to verify a Firebase Auth ID token here instead
-// (admin.auth().verifyIdToken(idToken)) once your frontend sends one on
-// admin requests. Flagging this so it's a known follow-up, not silently
-// "fixed" by moving the string into .env.
-
-// Diagnostic routes — now require admin auth, since they leak key prefixes
-// and stack traces.
+// Diagnostic routes — require verified admin auth
 app.get("/api/diag/health", (req, res) => {
+  const adminStatus = getAdminInitStatus();
   res.json({
     status: "ok",
     time: new Date().toISOString(),
     env: process.env.NODE_ENV,
-    db: firebaseAppletConfig.firestoreDatabaseId || "(default)"
+    db: adminStatus.databaseId || firebaseAppletConfig.firestoreDatabaseId || "(default)",
+    adminSdkAvailable: adminStatus.available,
   });
 });
 
-app.get("/api/diag/firestore", requireAdminToken as any, async (req, res) => {
+app.get("/api/diag/firestore", requireAdminAuth as any, async (req, res) => {
   try {
-    const newsRef = db.collection("news");
+    const adb = requireAdminDb();
+    const newsRef = adb.collection("news");
     const snapshot = await newsRef.orderBy("date", "desc").limit(5).get();
     const items: any[] = [];
-    snapshot.forEach((doc: any) => items.push({ id: doc.id, ...doc.data() }));
+    snapshot.forEach((d: any) => items.push({ id: d.id, ...d.data() }));
     res.json({
       success: true,
       databaseId: firebaseAppletConfig.firestoreDatabaseId,
@@ -481,6 +634,9 @@ app.get("/api/diag/firestore", requireAdminToken as any, async (req, res) => {
       sample: items
     });
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
     // Don't leak stack traces even to an authed caller in prod.
     res.status(500).json({
       success: false,
@@ -490,7 +646,7 @@ app.get("/api/diag/firestore", requireAdminToken as any, async (req, res) => {
   }
 });
 
-app.get("/api/diag/keys", requireAdminToken as any, (req, res) => {
+app.get("/api/diag/keys", requireAdminAuth as any, (req, res) => {
   const gemini = getGeminiKeys().map(k => `${k.substring(0, 6)}...${k.substring(k.length - 4)}`);
   const tavily = getTavilyKeys().map(k => `${k.substring(0, 6)}...${k.substring(k.length - 4)}`);
   const serper = getSerperKeys().map(k => `${k.substring(0, 6)}...${k.substring(k.length - 4)}`);
@@ -498,7 +654,7 @@ app.get("/api/diag/keys", requireAdminToken as any, (req, res) => {
   res.json({ counts: { gemini: gemini.length, tavily: tavily.length, serper: serper.length, firecrawl: firecrawl.length }, masked: { gemini, tavily, serper, firecrawl } });
 });
 
-app.get("/api/debug/caps", requireAdminToken as any, (req, res) => {
+app.get("/api/debug/caps", requireAdminAuth as any, (req, res) => {
   res.json((global as any).lastScrapedTables || { error: "No data captured yet" });
 });
 
@@ -517,10 +673,10 @@ app.all("/api/health", (req, res) => {
 app.get(['/api/og-image', '/api/og-image.svg', '/api/og-image.png', '/og-image.svg', '/og-image.png'], handleOgImageRequest);
 
 // Dynamic Article Cover Image Handler for social media previews
-app.get(['/api/article-image', '/api/news-image'], (req, res) => handleArticleImageRequest(req, res, adminDb, dbInstance));
+app.get(['/api/article-image', '/api/news-image'], (req, res) => handleArticleImageRequest(req, res, getAdminDb(), dbInstance));
 
 // Cache Purge & Social Scraper Sync API
-app.all("/api/admin/clear-seo-cache", (req: any, res: any) => {
+app.all("/api/admin/clear-seo-cache", requireAdminAuth as any, (req: any, res: any) => {
   try {
     const slug = req.body?.slug || req.query?.slug;
     clearSeoCache(slug);
@@ -532,9 +688,12 @@ app.all("/api/admin/clear-seo-cache", (req: any, res: any) => {
 });
 
 // Trigger Facebook Graph Scraper Purge
-app.all("/api/admin/rescrape-social", async (req: any, res: any) => {
+app.all("/api/admin/rescrape-social", requireAdminAuth as any, async (req: any, res: any) => {
   try {
     const url = req.body?.url || req.query?.url || "https://campusai.com.ng";
+    if (!isSafeExternalUrl(String(url))) {
+      return res.status(400).json({ success: false, error: "Invalid external URL" });
+    }
     clearSeoCache();
     clearArticleImageCache();
     
@@ -615,8 +774,8 @@ async function notifyIndexNow(urls: string[]): Promise<{ success: boolean; statu
   }
 }
 
-// IndexNow Proxy Endpoint (bypasses browser CORS restrictions, secured with token or same-origin)
-app.post("/api/indexnow", async (req: any, res: any) => {
+// IndexNow Proxy Endpoint (requires verified admin auth)
+app.post("/api/indexnow", requireAdminAuth as any, async (req: any, res: any) => {
   try {
     const rawList = Array.isArray(req.body?.urls)
       ? req.body.urls
@@ -654,37 +813,64 @@ app.post(["/api/proxy-firestore", "/api/fstore-query"], async (req: any, res: an
 
     console.log(`[Proxy] Fetching collection: ${collectionName}, Order: ${orderByField}, Limit: ${limitCount}, Filter: ${whereField} ${whereOperator} ${whereValue}, StartAfter: ${startAfterValue}`);
 
-    let queryRef = db.collection(collectionName);
-
-    if (whereField && whereOperator && whereValue !== undefined) {
-      queryRef = queryRef.where(whereField, whereOperator, whereValue);
-    }
-
-    if (orderByField) {
-      queryRef = queryRef.orderBy(orderByField, orderDirection || 'asc');
-    }
-
-    if (startAfterValue && orderByField) {
-      let parsedStartAfter = startAfterValue;
-      if (typeof startAfterValue === 'object') {
-        const seconds = startAfterValue.seconds !== undefined ? startAfterValue.seconds : startAfterValue._seconds;
-        const nanoseconds = startAfterValue.nanoseconds !== undefined ? startAfterValue.nanoseconds : startAfterValue._nanoseconds;
-        if (seconds !== undefined) {
-          parsedStartAfter = Timestamp.fromMillis(seconds * 1000 + Math.floor((nanoseconds || 0) / 1000000));
-        }
-      }
-      queryRef = queryRef.startAfter(parsedStartAfter);
-    }
-
     const safeLimit = Math.min(Number(limitCount) || 30, 100);
-    queryRef = queryRef.limit(safeLimit);
+    const adb = getAdminDb();
+    let data: any[] = [];
 
-    const snapshot = await queryRef.get();
+    if (adb) {
+      let adminQuery: any = adb.collection(collectionName);
+      if (whereField && whereOperator && whereValue !== undefined) {
+        adminQuery = adminQuery.where(whereField, whereOperator, whereValue);
+      }
+      if (orderByField) {
+        adminQuery = adminQuery.orderBy(orderByField, orderDirection || 'asc');
+      }
+      if (startAfterValue && orderByField) {
+        let parsedStartAfter = startAfterValue;
+        if (typeof startAfterValue === 'object') {
+          const seconds = startAfterValue.seconds !== undefined ? startAfterValue.seconds : startAfterValue._seconds;
+          const nanoseconds = startAfterValue.nanoseconds !== undefined ? startAfterValue.nanoseconds : startAfterValue._nanoseconds;
+          if (seconds !== undefined) {
+            parsedStartAfter = AdminTimestamp.fromMillis(seconds * 1000 + Math.floor((nanoseconds || 0) / 1000000));
+          }
+        }
+        adminQuery = adminQuery.startAfter(parsedStartAfter);
+      }
+      const snapshot = await adminQuery.limit(safeLimit).get();
+      snapshot.forEach((doc: any) => {
+        data.push({ id: doc.id, ...doc.data() });
+      });
+    } else {
+      let queryRef = db.collection(collectionName);
 
-    const data: any[] = [];
-    snapshot.forEach((doc: any) => {
-      data.push({ id: doc.id, ...doc.data() });
-    });
+      if (whereField && whereOperator && whereValue !== undefined) {
+        queryRef = queryRef.where(whereField, whereOperator, whereValue);
+      }
+
+      if (orderByField) {
+        queryRef = queryRef.orderBy(orderByField, orderDirection || 'asc');
+      }
+
+      if (startAfterValue && orderByField) {
+        let parsedStartAfter = startAfterValue;
+        if (typeof startAfterValue === 'object') {
+          const seconds = startAfterValue.seconds !== undefined ? startAfterValue.seconds : startAfterValue._seconds;
+          const nanoseconds = startAfterValue.nanoseconds !== undefined ? startAfterValue.nanoseconds : startAfterValue._nanoseconds;
+          if (seconds !== undefined) {
+            parsedStartAfter = Timestamp.fromMillis(seconds * 1000 + Math.floor((nanoseconds || 0) / 1000000));
+          }
+        }
+        queryRef = queryRef.startAfter(parsedStartAfter);
+      }
+
+      queryRef = queryRef.limit(safeLimit);
+
+      const snapshot = await queryRef.get();
+
+      snapshot.forEach((doc: any) => {
+        data.push({ id: doc.id, ...doc.data() });
+      });
+    }
 
     res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     res.json({ success: true, data });
@@ -710,24 +896,49 @@ app.post(["/api/proxy-firestore-count", "/api/fstore-count"], async (req: any, r
       return res.status(400).json({ success: false, error: "Collection not allowed via count proxy" });
     }
 
+    if (collectionName === "users") {
+      try {
+        const authUser = await resolveCallerFromRequest(req);
+        if (!authUser) {
+          if (!hasValidMachineAdminToken(req)) {
+            return res.status(401).json({ success: false, code: "AUTH_REQUIRED", error: "Unauthorized: admin authentication required." });
+          }
+        } else if (!authUser.isAdmin) {
+          return res.status(403).json({ success: false, code: "ADMIN_FORBIDDEN", error: "Forbidden: admin privileges required." });
+        }
+      } catch (authErr: any) {
+        if (isInvalidIdTokenError(authErr)) {
+          return res.status(401).json({ success: false, code: authErr.code, error: authErr.message });
+        }
+        if (isAdminUnavailableError(authErr)) {
+          return sendAdminUnavailable(res, authErr.message);
+        }
+        return res.status(401).json({ success: false, code: "INVALID_AUTH_TOKEN", error: "Unauthorized" });
+      }
+    }
+
     console.log(`[Proxy Count] Retrieving count for collection: ${collectionName}`);
     let count = 0;
+    const adb = getAdminDb();
 
-    try {
-      if (dbInstance) {
-        const countSnapshot = await getCountFromServer(collection(dbInstance, collectionName));
-        count = countSnapshot.data().count;
-      } else {
-        const countSnapshot = await db.collection(collectionName).count().get();
-        count = countSnapshot.data().count;
-      }
-    } catch (clientErr: any) {
-      console.log(`[Proxy Count] Client wrapper count fallback: ${clientErr.message}`);
+    if (adb) {
+      const countSnap = await adb.collection(collectionName).count().get();
+      count = countSnap.data().count;
+    } else if (collectionName === "users") {
+      // Do not fall back to unauthenticated client queries for sensitive user records.
+      return sendAdminUnavailable(res, "User count requires Firebase Admin SDK initialization.");
+    } else {
       try {
-        if (adminDb) {
-          const countSnap = await adminDb.collection(collectionName).count().get();
-          count = countSnap.data().count;
+        if (dbInstance) {
+          const countSnapshot = await getCountFromServer(collection(dbInstance, collectionName));
+          count = countSnapshot.data().count;
         } else {
+          const countSnapshot = await db.collection(collectionName).count().get();
+          count = countSnapshot.data().count;
+        }
+      } catch (clientErr: any) {
+        console.log(`[Proxy Count] Client wrapper count fallback: ${clientErr.message}`);
+        try {
           const snapshot = await db.collection(collectionName).get();
           if (typeof snapshot?.size === 'number') {
             count = snapshot.size;
@@ -740,9 +951,9 @@ app.post(["/api/proxy-firestore-count", "/api/fstore-count"], async (req: any, r
           } else {
             count = 0;
           }
+        } catch {
+          count = 0;
         }
-      } catch {
-        count = 0;
       }
     }
 
@@ -781,24 +992,18 @@ app.all(["/api/users/count", "/api/stats/users-count", "/api/admin/users-count"]
     }
 
     let count = 0;
-    let source = "firestore_count_server";
+    let source = "admin_firestore_count";
+    const adb = getAdminDb();
 
-    try {
-      if (dbInstance) {
-        const snap = await getCountFromServer(collection(dbInstance, "users"));
-        count = snap.data().count;
-      } else if (db && db.collection) {
-        const snap = await db.collection("users").count().get();
-        count = snap.data().count;
+    if (adb) {
+      try {
+        const adminCountSnap = await adb.collection("users").count().get();
+        count = adminCountSnap.data().count;
+      } catch (adminErr: any) {
+        source = "quota_fallback";
       }
-    } catch (primaryErr: any) {
-      if (adminDb) {
-        try {
-          const adminCountSnap = await adminDb.collection("users").count().get();
-          count = adminCountSnap.data().count;
-          source = "admin_firestore_count";
-        } catch (adminErr: any) {}
-      }
+    } else {
+      source = "memory_cache_fallback";
     }
 
     const finalCount = count > 0 ? count : (memoryCachedMetrics?.userCount || 87);
@@ -831,15 +1036,13 @@ app.all(["/api/stats/platform-real-metrics", "/api/stats/real-metrics"], async (
     }
 
     let userCount = 0;
-    try {
-      if (dbInstance) {
-        const snap = await getCountFromServer(collection(dbInstance, "users"));
+    const adb = getAdminDb();
+    if (adb) {
+      try {
+        const snap = await adb.collection("users").count().get();
         userCount = snap.data().count;
-      } else if (db && db.collection) {
-        const snap = await db.collection("users").count().get();
-        userCount = snap.data().count;
-      }
-    } catch (e: any) {}
+      } catch (e: any) {}
+    }
 
     let pageViews = 0;
     let uniqueVisitors = 0;
@@ -893,22 +1096,12 @@ app.all(["/api/stats/platform-real-metrics", "/api/stats/real-metrics"], async (
 });
 
 // Admin endpoint to recalibrate or reset traffic stats
-app.post("/api/admin/recalibrate-traffic-and-users", async (req: any, res: any) => {
+app.post("/api/admin/recalibrate-traffic-and-users", requireAdminAuth as any, async (req: any, res: any) => {
   try {
-    const { email, resetToReal, customPageViews, customVisitors } = req.body;
-    const normalizedEmail = (email || "").toLowerCase().trim();
-    if (normalizedEmail !== ADMIN_EMAIL && normalizedEmail !== "eiweh123@gmail.com") {
-      return res.status(403).json({ success: false, error: "Unauthorized" });
-    }
-
-    let realUserCount = 0;
-    if (dbInstance) {
-      const snap = await getCountFromServer(collection(dbInstance, "users"));
-      realUserCount = snap.data().count;
-    } else if (db && db.collection) {
-      const snap = await db.collection("users").count().get();
-      realUserCount = snap.data().count;
-    }
+    const { resetToReal, customPageViews, customVisitors } = req.body;
+    const adb = requireAdminDb();
+    const snap = await adb.collection("users").count().get();
+    const realUserCount = snap.data().count;
 
     const newPageViews = typeof customPageViews === "number" ? customPageViews : (resetToReal ? Math.max(realUserCount * 3, 10) : 0);
     const newUniqueVisitors = typeof customVisitors === "number" ? customVisitors : (resetToReal ? realUserCount : 0);
@@ -929,6 +1122,9 @@ app.post("/api/admin/recalibrate-traffic-and-users", async (req: any, res: any) 
       uniqueVisitors: newUniqueVisitors
     });
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
     res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1028,8 +1224,9 @@ app.get("/api/unilag/programmes", async (req: any, res: any) => {
   }
 });
 
-app.post("/api/unilag/sync-firebase", async (req: any, res: any) => {
+app.post("/api/unilag/sync-firebase", requireAdminAuth as any, async (req: any, res: any) => {
   try {
+    const adb = requireAdminDb();
     const APP_TYPES = [
       'Undergraduate', 'DLI', 'ICE', 'ICE (EDUCATION)', 'JUPEB SC',
       'ULBS', 'ULBS-SP', 'ULBS-MP', 'TDPT', 'JointMasters',
@@ -1080,12 +1277,14 @@ app.post("/api/unilag/sync-firebase", async (req: any, res: any) => {
 
     totalFetched = allRecords.length;
 
-    // Batch save into Firestore
-    if (db && allRecords.length > 0) {
+    // Batch save into Firestore via Admin SDK only
+    if (allRecords.length > 0) {
       for (const item of allRecords) {
         try {
-          const docRef = doc(db, 'unilag_programmes', item.id);
-          await setDoc(docRef, { ...item, timestamp: Timestamp.now() }, { merge: true });
+          await adb.collection('unilag_programmes').doc(item.id).set(
+            { ...item, timestamp: AdminTimestamp.now() },
+            { merge: true }
+          );
           totalSaved++;
         } catch (e: any) {
           console.warn(`[UNILAG Sync] Failed writing ${item.id}:`, e.message);
@@ -1100,6 +1299,9 @@ app.post("/api/unilag/sync-firebase", async (req: any, res: any) => {
       message: `Successfully synchronized ${totalSaved} UNILAG programmes to Firebase Firestore.`
     });
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
     console.error("[UNILAG Sync Error]:", err.message);
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1313,10 +1515,11 @@ async function getAllFirestorePastQuestions(): Promise<any[]> {
   try {
     let docs: any[] = [];
 
-    // 1. Try adminDb first if available
-    if (adminDb) {
+    // 1. Try Admin SDK first if available
+    const adb = getAdminDb();
+    if (adb) {
       try {
-        const snap = await adminDb.collection('past_questions').limit(1000).get();
+        const snap = await adb.collection('past_questions').limit(1000).get();
         if (snap && snap.docs && snap.docs.length > 0) {
           docs = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
         }
@@ -1699,8 +1902,9 @@ async function loadAlocVaultFromFirestore(subject: string): Promise<void> {
 
   try {
     const docs: any[] = [];
-    if (adminDb) {
-      const snap = await adminDb.collection('aloc_questions_vault').where('subject', '==', subject).limit(500).get();
+    const adb = getAdminDb();
+    if (adb) {
+      const snap = await adb.collection('aloc_questions_vault').where('subject', '==', subject).limit(500).get();
       snap.forEach((d: any) => docs.push(d.data()));
     } else if (db) {
       const snap = await db.collection('aloc_questions_vault').where('subject', '==', subject).limit(500).get();
@@ -1725,6 +1929,8 @@ async function loadAlocVaultFromFirestore(subject: string): Promise<void> {
 }
 
 async function persistAlocQuestionsToFirestore(subject: string, questions: any[]): Promise<void> {
+  const adb = getAdminDb();
+  if (!adb) return;
   try {
     for (const q of questions) {
       if (!q.id) continue;
@@ -1733,11 +1939,7 @@ async function persistAlocQuestionsToFirestore(subject: string, questions: any[]
         subject,
         updatedAt: new Date().toISOString()
       };
-      if (adminDb) {
-        await adminDb.collection('aloc_questions_vault').doc(String(q.id)).set(dataToSave, { merge: true });
-      } else if (db) {
-        await db.collection('aloc_questions_vault').doc(String(q.id)).set(dataToSave);
-      }
+      await adb.collection('aloc_questions_vault').doc(String(q.id)).set(dataToSave, { merge: true });
     }
   } catch (err: any) {
     console.warn(`[ALOC Vault] Notice persisting ALOC questions to Firestore for ${subject}:`, err.message);
@@ -2117,7 +2319,7 @@ Guidelines:
 });
 
 // 2.3 CBT Question Issue Reporting & Feedback Collection Endpoint
-app.post("/api/cbt/report-question", async (req: any, res: any) => {
+app.post("/api/cbt/report-question", optionalFirebaseAuth as any, async (req: any, res: any) => {
   try {
     const {
       questionId,
@@ -2130,14 +2332,16 @@ app.post("/api/cbt/report-question", async (req: any, res: any) => {
       suggestedKey,
       issueType,
       issueLabel,
-      comment,
-      userEmail,
-      userId
+      comment
     } = req.body;
 
     if (!questionId) {
       return res.status(400).json({ success: false, message: "questionId is required" });
     }
+
+    const verifiedUser = req.authUser as AuthenticatedUser | null;
+    const resolvedUid = verifiedUser?.uid || 'anonymous';
+    const resolvedEmail = verifiedUser?.email || 'anonymous@campusai.ng';
 
     const reportRecord = {
       id: `report_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
@@ -2152,21 +2356,16 @@ app.post("/api/cbt/report-question", async (req: any, res: any) => {
       issueType: String(issueType || 'other'),
       issueLabel: String(issueLabel || 'Question Issue'),
       comment: String(comment || '').substring(0, 2000),
-      userEmail: String(userEmail || 'anonymous@campusai.ng'),
-      userId: String(userId || 'anonymous'),
+      userEmail: resolvedEmail,
+      userId: resolvedUid,
       status: 'pending_review',
       createdAt: new Date().toISOString(),
       timestamp: Date.now()
     };
 
-    // Save to Firestore if available
-    if (adminDb) {
-      try {
-        await adminDb.collection("question_reports").doc(reportRecord.id).set(reportRecord);
-      } catch (dbErr: any) {
-        console.warn("[ReportQuestion] Firestore save warning:", dbErr.message);
-      }
-    }
+    // Save to Firestore via Admin SDK only (fail closed if Admin SDK unavailable)
+    const adb = requireAdminDb();
+    await adb.collection("question_reports").doc(reportRecord.id).set(reportRecord);
 
     return res.json({
       success: true,
@@ -2174,6 +2373,9 @@ app.post("/api/cbt/report-question", async (req: any, res: any) => {
       reportId: reportRecord.id
     });
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
     console.error("[ReportQuestion Error]:", err.message);
     return res.status(500).json({ success: false, message: "Failed to submit report. Please try again." });
   }
@@ -2418,162 +2620,35 @@ function slugify(text: string): string {
     .replace(/-+$/, '');
 }
 
-async function clientNewsGet(id: string) {
-  if (!dbInstance) throw new Error("Client Firestore is not initialized");
-  const docRef = doc(dbInstance, "news", id);
-  const docSnap = await getDoc(docRef);
-  return {
-    exists: docSnap.exists(),
-    data: () => docSnap.data()
-  };
-}
-
-async function clientNewsWrite(action: string, id?: string, data?: any) {
-  if (!dbInstance) throw new Error("Client Firestore is not initialized");
-  const newsCollectionRef = collection(dbInstance, "news");
-
-  if (action === "delete") {
-    if (!id) throw new Error("ID is required for deletion");
-    const docRef = doc(dbInstance, "news", id);
-    await deleteDoc(docRef);
-    console.log(`[Client Fallback] Successfully deleted news doc: ${id}`);
-    return { success: true };
-  }
-
-  if (action === "purge") {
-    const q = query(newsCollectionRef, limit(500));
-    const snap = await getDocs(q);
-    let count = 0;
-    for (const d of snap.docs) {
-      await deleteDoc(d.ref);
-      count++;
-    }
-    console.log(`[Client Fallback] Successfully purged ${count} news docs`);
-    return { success: true, count };
-  }
-
-  if (action === "publish") {
-    if (!data || !data.title) {
-      throw new Error("News content with title is required");
-    }
-    const finalId = id || doc(newsCollectionRef).id;
-    const docRef = doc(dbInstance, "news", finalId);
-    const todayStr = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "Africa/Lagos" });
-    let finalDate = data.date ? data.date.trim() : "";
-    if (!finalDate || finalDate.includes("[") || finalDate.includes("]") || finalDate.includes("Insert") || toMs(finalDate) === 0) {
-      finalDate = todayStr;
-    }
-    const slug = data.slug || slugify(data.title);
-
-    const newsData = {
-      ...data,
-      id: finalId,
-      date: finalDate,
-      slug,
-      isLive: true,
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-    await setDoc(docRef, newsData);
-    console.log(`[Client Fallback] Successfully published news doc: ${finalId}`);
-    return { success: true, id: finalId };
-  }
-
-  if (action === "update" || action === "enhance") {
-    if (!id || !data) {
-      throw new Error("ID and updates/data are required");
-    }
-    try {
-      const docRef = doc(dbInstance, "news", id);
-      await setDoc(docRef, {
-        ...data,
-        updatedAt: new Date()
-      }, { merge: true });
-      console.log(`[Client Fallback] Successfully updated/enhanced news doc: ${id}`);
-      return { success: true };
-    } catch (err) {
-      const q = query(collection(dbInstance, "news"), where("slug", "==", id), limit(1));
-      const qSnap = await getDocs(q);
-      if (!qSnap.empty) {
-        await setDoc(qSnap.docs[0].ref, {
-          ...data,
-          updatedAt: new Date()
-        }, { merge: true });
-        console.log(`[Client Fallback] Successfully updated/enhanced news doc by slug: ${id}`);
-        return { success: true };
-      }
-      throw err;
-    }
-  }
-
-  throw new Error(`Unknown action: ${action}`);
-}
-
 // =============================================================================
-// ADMIN NEWS ACTIONS — now behind requireAdminToken (checks token + origin
-// together, timing-safe, token from env).
+// ADMIN NEWS ACTIONS — behind requireAdminAuth + strict Admin SDK (fail closed)
 // =============================================================================
-app.post("/api/admin/news/action", requireAdminToken as any, async (req: any, res: any) => {
+app.post("/api/admin/news/action", requireAdminAuth as any, async (req: any, res: any) => {
   try {
+    const adb = requireAdminDb();
     const { action, id, news, updates } = req.body;
-
-    if (!adminDb && action !== "enhance") {
-      console.log(`[Admin API] adminDb not initialized, using client SDK fallback directly for action: ${action}`);
-      try {
-        const resData = await clientNewsWrite(action, id, news || updates);
-        return res.json(resData);
-      } catch (clientErr: any) {
-        console.error(`[Admin API] Client SDK action failed:`, clientErr.message);
-        return res.status(500).json({ success: false, error: clientErr.message });
-      }
-    }
-
-    const newsCollection = adminDb.collection("news");
+    const newsCollection = adb.collection("news");
 
     if (action === "delete") {
       if (!id) return res.status(400).json({ success: false, error: "ID is required for deletion" });
       clearSeoCache(id);
       clearArticleImageCache(id);
-      try {
-        if (!newsCollection) throw new Error("No adminDb");
-        await newsCollection.doc(id).delete();
-        console.log(`[Admin API] Successfully deleted news doc via Admin SDK: ${id}`);
-        return res.json({ success: true });
-      } catch (adminErr: any) {
-        console.warn(`[Admin API] Admin SDK delete failed, falling back to Client SDK...`, adminErr.message);
-        try {
-          await clientNewsWrite("delete", id);
-          return res.json({ success: true });
-        } catch (clientErr: any) {
-          console.error(`[Admin API] Fallback Client SDK delete also failed:`, clientErr.message);
-          throw clientErr;
-        }
-      }
+      await newsCollection.doc(id).delete();
+      console.log(`[Admin API] Successfully deleted news doc via Admin SDK: ${id}`);
+      return res.json({ success: true });
     }
 
     if (action === "purge") {
       clearSeoCache();
       clearArticleImageCache();
-      try {
-        if (!newsCollection) throw new Error("No adminDb");
-        const snapshot = await newsCollection.limit(500).get();
-        const batch = adminDb.batch();
-        snapshot.docs.forEach((doc: any) => {
-          batch.delete(doc.ref);
-        });
-        await batch.commit();
-        console.log(`[Admin API] Successfully purged ${snapshot.size} news docs via Admin SDK`);
-        return res.json({ success: true, count: snapshot.size });
-      } catch (adminErr: any) {
-        console.warn(`[Admin API] Admin SDK purge failed, falling back to Client SDK...`, adminErr.message);
-        try {
-          const resData = await clientNewsWrite("purge");
-          return res.json({ success: true, count: resData.count });
-        } catch (clientErr: any) {
-          console.error(`[Admin API] Fallback Client SDK purge also failed:`, clientErr.message);
-          throw clientErr;
-        }
-      }
+      const snapshot = await newsCollection.limit(500).get();
+      const batch = adb.batch();
+      snapshot.docs.forEach((doc: any) => {
+        batch.delete(doc.ref);
+      });
+      await batch.commit();
+      console.log(`[Admin API] Successfully purged ${snapshot.size} news docs via Admin SDK`);
+      return res.json({ success: true, count: snapshot.size });
     }
 
     if (action === "publish") {
@@ -2589,31 +2664,19 @@ app.post("/api/admin/news/action", requireAdminToken as any, async (req: any, re
         finalDate = todayStr;
       }
 
-      try {
-        if (!newsCollection) throw new Error("No adminDb");
-        const docRef = newsCollection.doc();
-        const newsData = {
-          ...news,
-          id: docRef.id,
-          date: finalDate,
-          slug,
-          isLive: true,
-          createdAt: AdminTimestamp.now(),
-          updatedAt: AdminTimestamp.now()
-        };
-        await docRef.set(newsData);
-        console.log(`[Admin API] Successfully published news doc via Admin SDK: ${docRef.id}`);
-        return res.json({ success: true, id: docRef.id });
-      } catch (adminErr: any) {
-        console.warn(`[Admin API] Admin SDK publish failed, falling back to Client SDK...`, adminErr.message);
-        try {
-          const resData = await clientNewsWrite("publish", id, news);
-          return res.json({ success: true, id: resData.id });
-        } catch (clientErr: any) {
-          console.error(`[Admin API] Fallback Client SDK publish also failed:`, clientErr.message);
-          throw clientErr;
-        }
-      }
+      const docRef = newsCollection.doc();
+      const newsData = {
+        ...news,
+        id: docRef.id,
+        date: finalDate,
+        slug,
+        isLive: true,
+        createdAt: AdminTimestamp.now(),
+        updatedAt: AdminTimestamp.now()
+      };
+      await docRef.set(newsData);
+      console.log(`[Admin API] Successfully published news doc via Admin SDK: ${docRef.id}`);
+      return res.json({ success: true, id: docRef.id });
     }
 
     if (action === "update") {
@@ -2626,64 +2689,32 @@ app.post("/api/admin/news/action", requireAdminToken as any, async (req: any, re
       clearArticleImageCache(targetSlug);
       clearArticleImageCache(id);
 
-      try {
-        if (!newsCollection) throw new Error("No adminDb");
-        let targetRef = newsCollection.doc(id);
-        let docSnap = await targetRef.get();
-        if (!docSnap.exists) {
-          const qSnap = await newsCollection.where("slug", "==", id).limit(1).get();
-          if (!qSnap.empty) {
-            targetRef = qSnap.docs[0].ref;
-            docSnap = qSnap.docs[0];
-          }
-        }
-        await targetRef.set({
-          ...updates,
-          updatedAt: AdminTimestamp.now()
-        }, { merge: true });
-        console.log(`[Admin API] Successfully updated news doc via Admin SDK: ${targetRef.id}`);
-        return res.json({ success: true });
-      } catch (adminErr: any) {
-        console.warn(`[Admin API] Admin SDK update failed, falling back to Client SDK...`, adminErr.message);
-        try {
-          await clientNewsWrite("update", id, updates);
-          return res.json({ success: true });
-        } catch (clientErr: any) {
-          console.error(`[Admin API] Fallback Client SDK update also failed:`, clientErr.message);
-          throw clientErr;
+      let targetRef = newsCollection.doc(id);
+      let docSnap = await targetRef.get();
+      if (!docSnap.exists) {
+        const qSnap = await newsCollection.where("slug", "==", id).limit(1).get();
+        if (!qSnap.empty) {
+          targetRef = qSnap.docs[0].ref;
+          docSnap = qSnap.docs[0];
         }
       }
+      await targetRef.set({
+        ...updates,
+        updatedAt: AdminTimestamp.now()
+      }, { merge: true });
+      console.log(`[Admin API] Successfully updated news doc via Admin SDK: ${targetRef.id}`);
+      return res.json({ success: true });
     }
 
     if (action === "enhance") {
       if (!id) return res.status(400).json({ success: false, error: "ID is required for enhancement" });
 
-      let newsItem: any = null;
-      let docRef: any = null;
-      let usingClientSdk = false;
-
-      try {
-        if (!newsCollection) throw new Error("No adminDb");
-        docRef = newsCollection.doc(id);
-        const docSnap = await docRef.get();
-        if (!docSnap.exists) {
-          return res.status(404).json({ success: false, error: "News article not found" });
-        }
-        newsItem = docSnap.data();
-      } catch (adminErr: any) {
-        console.warn(`[Admin API] Admin SDK get failed for enhance, falling back to Client SDK...`, adminErr.message);
-        try {
-          const clientSnap = await clientNewsGet(id);
-          if (!clientSnap.exists) {
-            return res.status(404).json({ success: false, error: "News article not found" });
-          }
-          newsItem = clientSnap.data();
-          usingClientSdk = true;
-        } catch (clientErr: any) {
-          console.error(`[Admin API] Fallback Client SDK get failed for enhance:`, clientErr.message);
-          throw clientErr;
-        }
+      const docRef = newsCollection.doc(id);
+      const docSnap = await docRef.get();
+      if (!docSnap.exists) {
+        return res.status(404).json({ success: false, error: "News article not found" });
       }
+      const newsItem: any = docSnap.data();
 
       const systemInstruction = "You are a premier Senior Investigative Education Journalist in Nigeria.";
       const prompt = `RESEARCH and EXPAND this news article into an elite, gold-standard, comprehensive report of 800-1200 words.
@@ -2737,11 +2768,6 @@ app.post("/api/admin/news/action", requireAdminToken as any, async (req: any, re
 
       📌 **Editor's Note:** Always verify dates, fees, and guidelines on the official portal before initiating payments.`;
 
-      // This used to call Gemini ONLY, with no fallback, and swallowed the
-      // real error into a generic 500. It now uses the same
-      // Groq -> OpenRouter -> Nvidia -> Mistral -> Cohere -> Gemini chain
-      // as every other AI route, and surfaces which provider actually
-      // failed and why.
       const aiResult = await callAIWithFallback({
         systemInstruction,
         messages: [{ role: 'user', content: prompt }],
@@ -2757,40 +2783,20 @@ app.post("/api/admin/news/action", requireAdminToken as any, async (req: any, re
       const enhancedText = aiResult.text;
       console.log(`[Admin API][enhance:${id}] Succeeded via provider: ${aiResult.provider}`);
 
-      if (usingClientSdk) {
-        try {
-          await clientNewsWrite("update", id, { fullContent: enhancedText });
-          console.log(`[Admin API] Successfully enhanced news doc via Fallback Client SDK: ${id}`);
-          return res.json({ success: true, fullContent: enhancedText, provider: aiResult.provider });
-        } catch (clientErr: any) {
-          console.error(`[Admin API] Fallback Client SDK update also failed for enhance:`, clientErr.message);
-          throw clientErr;
-        }
-      } else {
-        try {
-          await docRef.update({
-            fullContent: enhancedText,
-            updatedAt: AdminTimestamp.now()
-          });
-          console.log(`[Admin API] Successfully enhanced news doc via Admin SDK: ${id}`);
-          return res.json({ success: true, fullContent: enhancedText, provider: aiResult.provider });
-        } catch (adminErr: any) {
-          console.warn(`[Admin API] Admin SDK update failed for enhance, trying Fallback Client SDK...`, adminErr.message);
-          try {
-            await clientNewsWrite("update", id, { fullContent: enhancedText });
-            console.log(`[Admin API] Successfully enhanced news doc via Fallback Client SDK: ${id}`);
-            return res.json({ success: true, fullContent: enhancedText, provider: aiResult.provider });
-          } catch (clientErr: any) {
-            console.error(`[Admin API] Fallback Client SDK update also failed for enhance:`, clientErr.message);
-            throw clientErr;
-          }
-        }
-      }
+      await docRef.update({
+        fullContent: enhancedText,
+        updatedAt: AdminTimestamp.now()
+      });
+      console.log(`[Admin API] Successfully enhanced news doc via Admin SDK: ${id}`);
+      return res.json({ success: true, fullContent: enhancedText, provider: aiResult.provider });
     }
 
     return res.status(400).json({ success: false, error: `Unknown action: ${action}` });
 
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
     console.error("[Admin API Error]:", err);
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -3038,16 +3044,16 @@ async function callAIWithFallback(opts: AIFallbackOptions): Promise<AIFallbackRe
   // Helper to log telemetry
   const logTelemetry = async (provider: string, model: string, success: boolean, latencyMs: number, errorMsg?: string) => {
     try {
-      const dbInstance = adminDb || (getAdminFirestore ? getAdminFirestore() : null);
-      if (dbInstance) {
-        await dbInstance.collection("ai_telemetry").add({
+      const adb = getAdminDb();
+      if (adb) {
+        await adb.collection("ai_telemetry").add({
           provider,
           model,
           success,
           latencyMs,
           requestType: label || 'general',
           error: errorMsg || null,
-          timestamp: AdminTimestamp ? AdminTimestamp.now() : new Date()
+          timestamp: AdminTimestamp.now()
         });
       }
     } catch (e) {
@@ -3658,136 +3664,8 @@ app.post("/api/ai/transcribe", async (req: any, res: any) => {
   }
 });
 
-// 2. Maps Grounded CBT Center & Campus Locator (with Verified Database & Resilient AI Fallback)
-app.post("/api/ai/maps-grounding", async (req: any, res: any) => {
-  const stateName = (req.body?.state || 'Lagos').trim();
-  const searchQuery = (req.body?.query || '').trim();
-  const category = (req.body?.category || 'cbt_centers') as 'cbt_centers' | 'campuses' | 'hostels';
-
-  // Retrieve curated verified Nigerian state data
-  const baseCenters = getCentersForState(stateName);
-  const baseCampuses = getCampusesForState(stateName, searchQuery);
-  const baseHostels = getHostelsForState(stateName, searchQuery);
-
-  const baseVerified = category === 'campuses' ? baseCampuses : (category === 'hostels' ? baseHostels : baseCenters);
-  const stateCoords = STATE_COORDINATES[stateName] || { lat: 6.5244, lng: 3.3792, zoom: 11 };
-
-  const categoryTitles: Record<string, string> = {
-    cbt_centers: `Accredited CBT Centers in ${stateName}`,
-    campuses: `University & Polytechnic Campuses in ${stateName}`,
-    hostels: `Student Hostels & Lodges in ${stateName}`
-  };
-  const categorySummaries: Record<string, string> = {
-    cbt_centers: `Showing verified JAMB CBT examination facilities across ${stateName}.`,
-    campuses: `Showing verified higher educational institutions across ${stateName}.`,
-    hostels: `Showing verified student residential areas and off-campus lodges across ${stateName}.`
-  };
-
-  try {
-    // If query is blank or generic, return the accredited centers or verified campuses/hostels directly
-    if (!searchQuery || searchQuery.toLowerCase() === 'all' || searchQuery.toLowerCase() === stateName.toLowerCase()) {
-      return res.json({
-        success: true,
-        data: {
-          title: categoryTitles[category] || `Locations in ${stateName}`,
-          summary: categorySummaries[category] || `Showing verified facilities in ${stateName}.`,
-          locations: baseVerified
-        },
-        source: 'accredited_database'
-      });
-    }
-
-    // Try AI grounding using safe callAIWithFallback
-    const systemPrompt = `You are a Nigerian educational geographic intelligence engine specializing in accredited JAMB CBT centers, university campuses, and student accommodation across Nigeria.
-Always return JSON:
-{
-  "title": "string",
-  "summary": "string",
-  "locations": [
-    {
-      "name": "string",
-      "address": "string",
-      "state": "${stateName}",
-      "lga": "string",
-      "capacity": 250,
-      "lat": ${stateCoords.lat},
-      "lng": ${stateCoords.lng},
-      "mapSearchQuery": "string",
-      "notes": "string"
-    }
-  ]
-}
-Find 4 to 8 accurate, authentic locations matching "${searchQuery}" strictly in ${stateName} State, Nigeria.
-CRITICAL MANDATE: All locations MUST be strictly located within ${stateName} State, Nigeria. Under no circumstance return locations from Lagos, Abuja, Ibadan, or any other state when ${stateName} is requested.`;
-
-    const aiPromise = callAIWithFallback({
-      systemInstruction: systemPrompt,
-      messages: [{ role: 'user', content: `Locate verified ${category.replace('_', ' ')} strictly in ${stateName}, Nigeria for query: "${searchQuery}". Ensure every result is within ${stateName}. Return JSON.` }],
-      jsonMode: true,
-      maxTokens: 1200,
-      label: 'maps_grounding'
-    });
-
-    const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000));
-    const aiRes = await Promise.race([aiPromise, timeoutPromise]);
-
-    if (aiRes?.text) {
-      const parsed = safeJsonParse(aiRes.text, null);
-      if (parsed && Array.isArray(parsed.locations) && parsed.locations.length > 0) {
-        const enriched = parsed.locations.map((loc: any, idx: number) => ({
-          ...loc,
-          state: stateName,
-          lat: typeof loc.lat === 'number' && !isNaN(loc.lat) ? loc.lat : stateCoords.lat + (idx * 0.008 - 0.004),
-          lng: typeof loc.lng === 'number' && !isNaN(loc.lng) ? loc.lng : stateCoords.lng + (idx * 0.008 - 0.004),
-          mapSearchQuery: loc.mapSearchQuery || `${loc.name}, ${stateName}`
-        }));
-
-        return res.json({
-          success: true,
-          data: {
-            title: parsed.title || `${categoryTitles[category] || 'Locations in ' + stateName} (${searchQuery})`,
-            summary: parsed.summary || categorySummaries[category] || `Verified locations found in ${stateName}.`,
-            locations: enriched
-          },
-          source: 'ai_grounded'
-        });
-      }
-    }
-
-    // If AI did not return locations or was unavailable, filter our curated state database
-    const filteredVerified = baseVerified.filter(c =>
-      c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.address.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (c.lga && c.lga.toLowerCase().includes(searchQuery.toLowerCase()))
-    );
-    const finalLocations = filteredVerified.length > 0 ? filteredVerified : baseVerified;
-
-    return res.json({
-      success: true,
-      data: {
-        title: `${categoryTitles[category] || 'Accredited Facilities'} in ${stateName} (${searchQuery})`,
-        summary: categorySummaries[category] || `Showing verified facilities in ${stateName}.`,
-        locations: finalLocations
-      },
-      source: 'accredited_database'
-    });
-  } catch (err: any) {
-    // Graceful handling of network, rate limit or quota hiccups
-    console.warn("[Maps Grounding Quota/Fallback Notice]:", err?.message || err);
-    return res.json({
-      success: true,
-      data: {
-        title: `${categoryTitles[category] || 'Verified Facilities'} in ${stateName}`,
-        summary: categorySummaries[category] || `Showing verified facilities in ${stateName} from verified database.`,
-        locations: baseVerified
-      },
-      source: 'accredited_database_fallback'
-    });
-  }
-});
-
 // ------------------------------------------------------------------
-// PDF STORE FILE VAULT & DURABLE SERVER-SIDE STORAGE
+// DOCUMENT PDF STREAMING & PROXY DOWNLOAD PIPELINE
 // ------------------------------------------------------------------
 
 // Normalizes Google Drive, Dropbox, and web links to direct downloadable PDF streams
@@ -3872,97 +3750,7 @@ async function fetchExternalPdf(rawUrl: string, requestedTitle: string): Promise
   return null;
 }
 
-// 1. Raw binary file upload endpoint (bypasses JSON base64 limits for large 60+ page PDFs up to 150MB)
-app.post("/api/pdf-store/upload-raw", express.raw({ type: () => true, limit: "150mb" }), (req: any, res: any) => {
-  try {
-    const id = (req.query.id as string) || `pdf-${Date.now()}`;
-    const title = (req.query.title as string) || "Uploaded Document";
-    const category = (req.query.category as string) || "User Upload";
-    const author = (req.query.author as string) || "Student Candidate";
-    const authorId = (req.query.authorId as string) || "";
-    const institution = (req.query.institution as string) || "Campus Repository";
-    const description = (req.query.description as string) || "User uploaded multi-page study document.";
-    const pageCount = parseInt(req.query.pageCount as string) || 1;
-
-    if (!req.body || !Buffer.isBuffer(req.body) || req.body.length === 0) {
-      return res.status(400).json({ error: "Empty or invalid file body received." });
-    }
-
-    const buffer: Buffer = req.body;
-    const sizeInMb = (buffer.length / (1024 * 1024)).toFixed(2);
-    const fileUrl = `/api/pdf-store/file/${id}`;
-
-    const docMeta = {
-      id,
-      title: title.trim(),
-      category,
-      fileSize: `${sizeInMb} MB`,
-      uploadDate: new Date().toISOString().split("T")[0],
-      description,
-      author,
-      authorId,
-      institution,
-      downloadUrl: fileUrl,
-      isUserUploaded: true,
-      pageCount,
-      createdAt: new Date().toISOString()
-    };
-
-    savePdfToVault(id, docMeta, buffer);
-
-    console.log(`[PDF Vault Raw Upload] Successfully saved multi-page physical PDF ${id} (${sizeInMb} MB, ${pageCount} pages)`);
-    return res.json({ success: true, downloadUrl: fileUrl, doc: docMeta });
-  } catch (err: any) {
-    console.error("[PDF Vault Raw Upload Error]:", err);
-    return res.status(500).json({ error: "Failed to store physical PDF file" });
-  }
-});
-
-// 2. Metadata & URL or Base64 upload endpoint
-app.post("/api/pdf-store/upload", (req: any, res: any) => {
-  try {
-    const { id, title, category, fileSize, uploadDate, description, author, authorId, institution, pdfBase64, pageCount, downloadUrl } = req.body;
-    if (!id || !title) {
-      return res.status(400).json({ error: "Missing required fields: id and title" });
-    }
-
-    const pdfDocId = id;
-    const finalDownloadUrl = downloadUrl && (downloadUrl.startsWith("http://") || downloadUrl.startsWith("https://"))
-      ? downloadUrl
-      : `/api/pdf-store/file/${pdfDocId}`;
-
-    const docMeta = {
-      id: pdfDocId,
-      title: title.trim(),
-      category: category || "User Upload",
-      fileSize: fileSize || "1.0 MB",
-      uploadDate: uploadDate || new Date().toISOString().split("T")[0],
-      description: description || "Study document for Post-UTME / JAMB preparation.",
-      author: author || "Candidate",
-      authorId: authorId || "",
-      institution: institution || "CampusAI Vault",
-      downloadUrl: finalDownloadUrl,
-      isUserUploaded: true,
-      pageCount: pageCount || 1,
-      createdAt: new Date().toISOString()
-    };
-
-    if (pdfBase64) {
-      // Save permanently to disk storage & in-memory cache
-      savePdfToVault(pdfDocId, docMeta, pdfBase64);
-    } else {
-      // Save metadata record so lookups and external URL proxying know about this item
-      savePdfMetadata(pdfDocId, docMeta);
-    }
-
-    return res.json({ success: true, downloadUrl: finalDownloadUrl, doc: docMeta });
-  } catch (err: any) {
-    console.error("[PDF Vault Upload Error]:", err);
-    return res.status(500).json({ error: "Failed to store PDF file" });
-  }
-});
-
-// 3. Document download & streaming endpoint
+// Document download & streaming endpoint
 app.get("/api/pdf-store/file/:id", async (req: any, res: any) => {
   try {
     const { id } = req.params;
@@ -4114,15 +3902,6 @@ app.get("/api/pdf/proxy-download", async (req: any, res: any) => {
   } catch (err: any) {
     console.error("[PDF Proxy Error]:", err);
     return res.status(500).send("Error downloading PDF document.");
-  }
-});
-
-app.get("/api/pdf-store/all", (req: any, res: any) => {
-  try {
-    const list = getAllVaultItems();
-    return res.json({ success: true, count: list.length, items: list });
-  } catch (err: any) {
-    return res.status(500).json({ error: "Failed to list PDFs" });
   }
 });
 
@@ -4337,7 +4116,7 @@ app.post("/api/ai/generate", async (req: any, res: any) => {
   return res.status(502).json({ error: "All AI providers failed." });
 });
 
-app.post("/api/admin/generate-blog-post", requireAdminToken as any, async (req: any, res: any) => {
+app.post("/api/admin/generate-blog-post", requireAdminAuth as any, async (req: any, res: any) => {
   const { query: searchQuery } = req.body;
 
   if (!searchQuery || !searchQuery.trim()) {
@@ -4425,7 +4204,7 @@ Return the output strictly as a JSON object with this exact shape:
 });
 
 // AI & HD Graphics Cover Image Generator for News & Articles
-app.post("/api/admin/generate-article-graphics", requireAdminToken as any, async (req: any, res: any) => {
+app.post("/api/admin/generate-article-graphics", requireAdminAuth as any, async (req: any, res: any) => {
   try {
     const { title, category, excerpt, date } = req.body;
     const cleanTitle = (title || "CAMPUSAI Official Announcement").trim();
@@ -4653,8 +4432,9 @@ const CAPS_SYNC_COOLDOWN_MS = 15 * 1000; // 15 seconds debounce to ensure instan
 
 async function persistCapsStatsToDb() {
   try {
-    if (adminDb) {
-      await adminDb.collection("system_telemetry").doc("jamb_caps").set({
+    const adb = getAdminDb();
+    if (adb) {
+      await adb.collection("system_telemetry").doc("jamb_caps").set({
         stats: cachedJambCapsStats,
         lastSuccessfulScrapeTime,
         lastJambCapsSyncTime,
@@ -4674,8 +4454,9 @@ async function persistCapsStatsToDb() {
 
 async function loadPersistedCapsStats() {
   try {
-    if (adminDb) {
-      const snap = await adminDb.collection("system_telemetry").doc("jamb_caps").get();
+    const adb = getAdminDb();
+    if (adb) {
+      const snap = await adb.collection("system_telemetry").doc("jamb_caps").get();
       if (snap.exists) {
         const data = snap.data();
         if (data?.stats?.summary?.totalAdmissions) {
@@ -5287,7 +5068,7 @@ app.post("/api/jamb/caps-sync", async (req: any, res: any) => {
 });
 
 // Update or set latest JAMB CAPS stats explicitly
-app.post("/api/jamb/caps-update", (req: any, res: any) => {
+app.post("/api/jamb/caps-update", requireAdminAuth as any, (req: any, res: any) => {
   try {
     if (req.body?.stats) {
       const newStats = req.body.stats;
@@ -5312,22 +5093,15 @@ app.post("/api/jamb/caps-update", (req: any, res: any) => {
 });
 
 // --- Firecrawl Web Scrape API Route ---
-// Locked down: was fully unauthenticated, letting anyone burn your Firecrawl
-// credits scraping arbitrary URLs. Now requires the admin token.
-app.post("/api/firecrawl/scrape", requireAdminToken as any, async (req: any, res: any) => {
+// Locked down: requires verified admin auth and safe external HTTP(S) target URL.
+app.post("/api/firecrawl/scrape", requireAdminAuth as any, async (req: any, res: any) => {
   const { url, formats } = req.body;
   if (!url) {
     return res.status(400).json({ success: false, error: "URL is required" });
   }
 
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(url);
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new Error("Only http/https URLs are allowed");
-    }
-  } catch {
-    return res.status(400).json({ success: false, error: "Invalid URL" });
+  if (!isSafeExternalUrl(String(url))) {
+    return res.status(400).json({ success: false, error: "Invalid or disallowed external URL" });
   }
 
   const firecrawlKeys = getFirecrawlKeys();
@@ -5381,36 +5155,45 @@ app.post("/api/firecrawl/scrape", requireAdminToken as any, async (req: any, res
 });
 
 // --- Firecrawl Monitor Webhook Route ---
-// Locked down: previously anyone who POSTed the right shape could get
-// arbitrary content auto-published to live news with zero verification.
-// Now requires a shared secret Firecrawl sends back, checked either via a
-// header or a `?secret=` query param (configure whichever your Firecrawl
-// monitor supports) — set FIRECRAWL_WEBHOOK_SECRET when you configure the
-// monitor in Firecrawl's dashboard and use the same value there.
+// Fail-closed: accepts ONLY a valid configured FIRECRAWL_WEBHOOK_SECRET,
+// a configured server ADMIN_TOKEN, or a verified Firebase Admin Bearer token.
 app.post(["/api/webhooks/firecrawl", "/api/webhooks/fire"], async (req: any, res: any) => {
   const suppliedSecret = String(
     req.headers['x-webhook-secret'] ||
     req.headers['x-firecrawl-secret'] ||
     req.headers['x-admin-token'] ||
-    (req.headers['authorization']?.startsWith('Bearer ') ? req.headers['authorization'].split(' ')[1] : '') ||
     req.query.secret ||
     req.body?.secret ||
     req.body?.webhookSecret ||
     ""
   );
 
-  const isSecretValid = (FIRECRAWL_WEBHOOK_SECRET && safeEquals(suppliedSecret, FIRECRAWL_WEBHOOK_SECRET)) ||
-                        (ADMIN_TOKEN && safeEquals(suppliedSecret, ADMIN_TOKEN)) ||
-                        !FIRECRAWL_WEBHOOK_SECRET;
-  
-  if (!isSecretValid) {
-    const payload = req.body;
-    const hasFirecrawlPayload = payload?.data || payload?.markdown || payload?.type?.includes?.('monitor') || payload?.type?.includes?.('page');
-    if (!hasFirecrawlPayload) {
-      return res.status(403).json({ success: false, error: "Invalid webhook secret" });
-    } else {
-      console.log("[API Webhook] Valid Firecrawl monitor payload structure detected. Processing monitor alert.");
+  let authorized =
+    (Boolean(FIRECRAWL_WEBHOOK_SECRET) && safeEquals(suppliedSecret, FIRECRAWL_WEBHOOK_SECRET)) ||
+    hasValidMachineAdminToken(req);
+
+  if (!authorized) {
+    try {
+      const caller = await resolveCallerFromRequest(req);
+      if (caller?.isAdmin) {
+        authorized = true;
+      }
+    } catch (authErr: any) {
+      if (isInvalidIdTokenError(authErr)) {
+        return res.status(401).json({ success: false, code: authErr.code, error: authErr.message });
+      }
+      if (isAdminUnavailableError(authErr)) {
+        return sendAdminUnavailable(res, authErr.message);
+      }
     }
+  }
+
+  if (!authorized) {
+    return res.status(403).json({
+      success: false,
+      code: "WEBHOOK_UNAUTHORIZED",
+      error: "Unauthorized: valid webhook secret or admin authentication required.",
+    });
   }
 
   console.log(`[API Webhook] Received Firecrawl webhook payload`);
@@ -5462,8 +5245,9 @@ app.post(["/api/webhooks/firecrawl", "/api/webhooks/fire"], async (req: any, res
 
         persistCapsStatsToDb();
 
-        if (adminDb) {
-          await adminDb.collection("admin_notifications").add({
+        const adbTelemetry = getAdminDb();
+        if (adbTelemetry) {
+          await adbTelemetry.collection("admin_notifications").add({
             type: "webhook_success",
             title: "JAMB CAPS Telemetry Auto-Updated via Firecrawl Monitor",
             message: `Live telemetry synced: ${parsedStats.summary.totalAdmissions.toLocaleString()} Total Admissions, ${parsedStats.summary.acceptedD.toLocaleString()} Accepted, ${parsedStats.overview.institutions} Institutions.`,
@@ -5479,8 +5263,9 @@ app.post(["/api/webhooks/firecrawl", "/api/webhooks/fire"], async (req: any, res
 
     if (!markdown) {
       console.warn(`[API Webhook] No content found in Firecrawl payload`);
-      if (adminDb) {
-        await adminDb.collection("admin_notifications").add({
+      const adbErr = getAdminDb();
+      if (adbErr) {
+        await adbErr.collection("admin_notifications").add({
           type: "webhook_error",
           title: "Firecrawl Webhook Parse Error",
           message: `Received webhook but couldn't find data/markdown. Payload keys: ${Object.keys(payload).join(", ")}`,
@@ -5527,8 +5312,9 @@ Only output the JSON object or NO_UPDATES, no other text.`;
     let generatedNewsText = aiResult.text.trim();
     if (generatedNewsText.includes("NO_UPDATES") || generatedNewsText === "NO_UPDATES") {
       console.log("[API Webhook] No relevant updates found.");
-      if (adminDb) {
-        await adminDb.collection("admin_notifications").add({
+      const adbInfo = getAdminDb();
+      if (adbInfo) {
+        await adbInfo.collection("admin_notifications").add({
           type: "webhook_info",
           title: "Firecrawl Monitor Checked",
           message: `Checked ${url} but found no new admission updates.`,
@@ -5542,8 +5328,9 @@ Only output the JSON object or NO_UPDATES, no other text.`;
     const newsData = safeJsonParse(generatedNewsText, null);
     if (!newsData || (!newsData.title && !newsData.content)) {
       console.log("[API Webhook] Failed to parse AI response as JSON:", generatedNewsText.substring(0, 100));
-      if (adminDb) {
-        await adminDb.collection("admin_notifications").add({
+      const adbParseErr = getAdminDb();
+      if (adbParseErr) {
+        await adbParseErr.collection("admin_notifications").add({
           type: "webhook_error",
           title: "Firecrawl Monitor Error",
           message: `Failed to parse AI response for ${url}.`,
@@ -5570,25 +5357,24 @@ Only output the JSON object or NO_UPDATES, no other text.`;
       isBreaking: true
     };
 
-    if (adminDb) {
-      const docRef = await adminDb.collection("news").add(newsDoc);
-      console.log(`[API Webhook] Successfully published Firecrawl monitor news: ${docRef.id}`);
-      await adminDb.collection("admin_notifications").add({
-        type: "webhook_success",
-        title: "Firecrawl Monitor Alert Processed",
-        message: `Auto-published article: "${newsDoc.title}"`,
-        timestamp: new Date().toISOString(),
-        sourceUrl: url,
-        newsId: docRef.id
-      });
-    } else {
-      const resData = await clientNewsWrite("publish", undefined, newsDoc);
-      console.log(`[API Webhook] Client fallback publish result:`, resData);
-    }
+    const adbPublish = requireAdminDb();
+    const docRef = await adbPublish.collection("news").add(newsDoc);
+    console.log(`[API Webhook] Successfully published Firecrawl monitor news: ${docRef.id}`);
+    await adbPublish.collection("admin_notifications").add({
+      type: "webhook_success",
+      title: "Firecrawl Monitor Alert Processed",
+      message: `Auto-published article: "${newsDoc.title}"`,
+      timestamp: new Date().toISOString(),
+      sourceUrl: url,
+      newsId: docRef.id
+    });
 
     return res.status(200).json({ success: true, message: "Update processed and published", data: newsData, provider: aiResult.provider });
 
   } catch (error: any) {
+    if (isAdminUnavailableError(error)) {
+      return sendAdminUnavailable(res, error.message);
+    }
     console.error(`[API Webhook] Error processing Firecrawl webhook:`, error.message);
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -5597,15 +5383,8 @@ Only output the JSON object or NO_UPDATES, no other text.`;
 // =============================================================================
 // FIRECRAWL AI AGENT ADMISSION RESEARCH ENDPOINT
 // =============================================================================
-app.post("/api/admin/firecrawl-research", express.json(), async (req: any, res: any) => {
+app.post("/api/admin/firecrawl-research", express.json(), requireAdminAuth as any, async (req: any, res: any) => {
   try {
-    const authHeader = req.headers.authorization;
-    const suppliedToken = authHeader?.startsWith("Bearer ") ? authHeader.substring(7) : (req.headers["x-admin-token"] || req.body?.adminToken);
-
-    if (suppliedToken !== ADMIN_TOKEN) {
-      return res.status(403).json({ success: false, error: "Unauthorized: Invalid admin credentials" });
-    }
-
     const { targetQuery, universityName, customPrompt, autoPublish = false } = req.body;
     const apiKey = process.env.FIRECRAWL_API_KEY || process.env.VITE_FIRECRAWL_API_KEY;
 
@@ -5694,13 +5473,9 @@ Do not invent figures or sources. If a formula or cut-off mark is not officially
         author: "CampusAI Research Desk"
       };
 
-      if (adminDb) {
-        const docRef = await adminDb.collection("news").add(newsDoc);
-        createdNewsId = docRef.id;
-      } else {
-        const resData: any = await clientNewsWrite("publish", undefined, newsDoc);
-        createdNewsId = resData?.id || null;
-      }
+      const adbResearch = requireAdminDb();
+      const docRef = await adbResearch.collection("news").add(newsDoc);
+      createdNewsId = docRef.id;
     }
 
     return res.status(200).json({
@@ -5711,111 +5486,493 @@ Do not invent figures or sources. If a formula or cut-off mark is not officially
     });
 
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
     console.error("[Firecrawl Research Error]", err);
     return res.status(500).json({ success: false, error: err.message || "Failed to execute Firecrawl research" });
   }
 });
 
-// Flutterwave Webhook with Idempotency & Verification
-app.post("/api/webhooks/flutterwave", express.json(), async (req: any, res: any) => {
-  const secretHash = process.env.FLUTTERWAVE_WEBHOOK_SECRET || process.env.FLUTTERWAVE_SECRET_KEY;
-  const signature = req.headers["verif-hash"] as string;
+type PaymentProductType = "pack" | "refill" | "tool" | "channel";
 
-  if (secretHash) {
-    if (!signature || !safeEquals(signature, secretHash)) {
-      return res.status(401).json({ error: "Invalid signature" });
+const PRODUCT_PRICING: Record<PaymentProductType, { minAmount: number; grantsPremium: boolean }> = {
+  pack: { minAmount: 500, grantsPremium: true },
+  refill: { minAmount: 100, grantsPremium: false },
+  tool: { minAmount: 500, grantsPremium: false },
+  channel: { minAmount: 500, grantsPremium: false },
+};
+
+function toSafeDocKey(raw: string): string {
+  const cleaned = String(raw || "").trim().replace(/[^a-zA-Z0-9._-]/g, "_");
+  return cleaned.slice(0, 128) || `doc_${Date.now()}`;
+}
+
+function parsePromoVoucherConfig(): Map<string, number> {
+  const map = new Map<string, number>();
+  const raw = (process.env.PROMO_VOUCHER_CODES || "").trim();
+  if (!raw) return map;
+  for (const entry of raw.split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const [codePart, creditsPart] = trimmed.split(":");
+    const code = codePart.trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{4,40}$/.test(code)) continue;
+    const parsedCredits = creditsPart ? Number(creditsPart.trim()) : 5;
+    const credits = Number.isFinite(parsedCredits) && parsedCredits > 0
+      ? Math.min(Math.floor(parsedCredits), 25)
+      : 5;
+    map.set(code, credits);
+  }
+  return map;
+}
+
+async function runPaymentTransaction<T>(adb: any, fn: (tx: any) => Promise<T>): Promise<T> {
+  if (typeof adb?.runTransaction === "function") {
+    return adb.runTransaction(fn);
+  }
+  const fallbackTx = {
+    get: (ref: any) => ref.get(),
+    set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+    update: (ref: any, data: any) => ref.update(data),
+  };
+  return fn(fallbackTx);
+}
+
+class PaymentHttpError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+function resolveProductEntitlement(
+  rawType: unknown,
+  verifiedAmount: number,
+  verifiedCurrency: string,
+  toolId?: unknown
+): {
+  ok: true;
+  type: PaymentProductType;
+  amount: number;
+  currency: "NGN";
+  creditsToAdd: number;
+  grantsPremium: boolean;
+  sanitizedToolId: string | null;
+} | { ok: false; code: string; error: string } {
+  const typeCandidate = String(rawType || "pack").trim().toLowerCase();
+  if (!["pack", "refill", "tool", "channel"].includes(typeCandidate)) {
+    return { ok: false, code: "INVALID_PRODUCT_TYPE", error: "Unsupported payment product type." };
+  }
+  const productType = typeCandidate as PaymentProductType;
+  const currency = String(verifiedCurrency || "").trim().toUpperCase();
+  if (currency !== "NGN") {
+    return { ok: false, code: "INVALID_CURRENCY", error: "Unsupported payment currency; NGN required." };
+  }
+
+  const numericAmount = Number(verifiedAmount);
+  if (!Number.isFinite(numericAmount) || numericAmount < PRODUCT_PRICING[productType].minAmount) {
+    return {
+      ok: false,
+      code: "PAYMENT_AMOUNT_MISMATCH",
+      error: `Verified payment amount is below the required minimum of ₦${PRODUCT_PRICING[productType].minAmount} for ${productType}.`,
+    };
+  }
+
+  let sanitizedToolId: string | null = null;
+  if (productType === "tool") {
+    const rawTool = typeof toolId === "string" ? toolId.trim() : "";
+    if (!/^[a-zA-Z0-9._-]{1,120}$/.test(rawTool)) {
+      return { ok: false, code: "INVALID_TOOL_ID", error: "A valid toolId is required for tool unlock payments." };
     }
+    sanitizedToolId = rawTool;
+  }
+
+  let creditsToAdd = 0;
+  if (productType === "pack") {
+    creditsToAdd = 5;
+  } else if (productType === "refill") {
+    creditsToAdd = numericAmount >= 500 ? 5 : 1;
+  }
+
+  return {
+    ok: true,
+    type: productType,
+    amount: numericAmount,
+    currency: "NGN",
+    creditsToAdd,
+    grantsPremium: productType === "pack",
+    sanitizedToolId,
+  };
+}
+
+async function applyVerifiedPaymentAtomically(params: {
+  adb: any;
+  effectiveTxId: string;
+  txRef: string;
+  targetUid: string | null;
+  callerIsAdmin?: boolean;
+  effectiveEmail: string;
+  product: {
+    type: PaymentProductType;
+    amount: number;
+    currency: "NGN";
+    creditsToAdd: number;
+    grantsPremium: boolean;
+    sanitizedToolId: string | null;
+  };
+  verificationSource: "flutterwave_api" | "flutterwave_webhook";
+}) {
+  const { adb, effectiveTxId, txRef, targetUid, callerIsAdmin, effectiveEmail, product, verificationSource } = params;
+  const safeTxKey = toSafeDocKey(effectiveTxId);
+  const normalizedTxRef = String(txRef || "").trim();
+  const safeRefKey = normalizedTxRef ? toSafeDocKey(normalizedTxRef) : "";
+
+  return runPaymentTransaction(adb, async (tx) => {
+    const txDocRef = adb.collection("transactions").doc(safeTxKey);
+    const refDocRef = safeRefKey && safeRefKey !== safeTxKey
+      ? adb.collection("payment_refs").doc(safeRefKey)
+      : null;
+    const userDocRef = targetUid ? adb.collection("users").doc(targetUid) : null;
+
+    const txSnap = await tx.get(txDocRef);
+    const refSnap = refDocRef ? await tx.get(refDocRef) : null;
+    const userSnap = userDocRef ? await tx.get(userDocRef) : null;
+
+    const alreadyInTx = txSnap.exists && txSnap.data()?.status === "success";
+    const alreadyInRef = Boolean(refSnap && refSnap.exists && refSnap.data()?.status === "success");
+
+    if (alreadyInTx || alreadyInRef) {
+      const existingData = alreadyInTx ? txSnap.data() : refSnap?.data();
+      const existingUid = existingData?.uid || null;
+
+      if (targetUid && existingUid && existingUid !== targetUid && !callerIsAdmin) {
+        throw new PaymentHttpError(
+          409,
+          "TRANSACTION_ALREADY_CLAIMED",
+          "This payment transaction has already been claimed by another account."
+        );
+      }
+
+      const canClaimUncreditedWebhookTx =
+        alreadyInTx &&
+        !existingUid &&
+        existingData?.credited === false &&
+        Boolean(targetUid);
+
+      if (!canClaimUncreditedWebhookTx) {
+        const existingUserData = userSnap && userSnap.exists ? userSnap.data() : {};
+        return {
+          alreadyProcessed: true,
+          creditedNow: false,
+          entitlement: targetUid
+            ? {
+                is_premium: Boolean(existingUserData?.is_premium),
+                scholarCredits: Number(existingUserData?.scholarCredits) || 0,
+                premium_activated_at: existingUserData?.premium_activated_at || null,
+              }
+            : null,
+        };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const txPayload = {
+      transaction_id: safeTxKey,
+      tx_ref: normalizedTxRef,
+      uid: targetUid,
+      email: effectiveEmail,
+      amount: product.amount,
+      currency: product.currency,
+      type: product.type,
+      toolId: product.sanitizedToolId,
+      status: "success",
+      credited: Boolean(targetUid),
+      verificationSource,
+      createdAt: nowIso,
+    };
+
+    tx.set(txDocRef, txPayload, { merge: true });
+    if (refDocRef) {
+      tx.set(
+        refDocRef,
+        {
+          tx_ref: normalizedTxRef,
+          transaction_id: safeTxKey,
+          uid: targetUid,
+          email: effectiveEmail,
+          status: "success",
+          createdAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
+
+    let updatedEntitlement: {
+      is_premium: boolean;
+      scholarCredits: number;
+      premium_activated_at: string | null;
+    } | null = null;
+
+    if (targetUid && userDocRef) {
+      const userData = userSnap && userSnap.exists ? userSnap.data() : {};
+      const currentCredits = Number(userData?.scholarCredits) || 0;
+
+      if (product.type === "pack") {
+        const nextCredits = currentCredits + product.creditsToAdd;
+        const activatedAt = userData?.premium_activated_at || nowIso;
+        tx.set(
+          userDocRef,
+          {
+            is_premium: true,
+            scholarCredits: nextCredits,
+            premium_activated_at: activatedAt,
+            last_premium_payment: AdminTimestamp.now(),
+          },
+          { merge: true }
+        );
+        updatedEntitlement = {
+          is_premium: true,
+          scholarCredits: nextCredits,
+          premium_activated_at: activatedAt,
+        };
+      } else if (product.type === "refill") {
+        const nextCredits = currentCredits + product.creditsToAdd;
+        tx.set(
+          userDocRef,
+          {
+            scholarCredits: nextCredits,
+            last_premium_payment: AdminTimestamp.now(),
+          },
+          { merge: true }
+        );
+        updatedEntitlement = {
+          is_premium: Boolean(userData?.is_premium),
+          scholarCredits: nextCredits,
+          premium_activated_at: userData?.premium_activated_at || null,
+        };
+      } else if (product.type === "tool" && product.sanitizedToolId) {
+        const purchaseRef = adb.collection("pdf_purchases").doc(`${targetUid}_${product.sanitizedToolId}`);
+        tx.set(
+          purchaseRef,
+          {
+            uid: targetUid,
+            toolId: product.sanitizedToolId,
+            transaction_id: safeTxKey,
+            purchasedAt: nowIso,
+          },
+          { merge: true }
+        );
+        updatedEntitlement = {
+          is_premium: Boolean(userData?.is_premium),
+          scholarCredits: currentCredits,
+          premium_activated_at: userData?.premium_activated_at || null,
+        };
+      } else if (product.type === "channel") {
+        const subRef = adb.collection("premium_subscriptions").doc(safeTxKey);
+        tx.set(
+          subRef,
+          {
+            uid: targetUid,
+            email: effectiveEmail,
+            transaction_id: safeTxKey,
+            tx_ref: normalizedTxRef,
+            amount: product.amount,
+            currency: product.currency,
+            createdAt: nowIso,
+          },
+          { merge: true }
+        );
+        updatedEntitlement = {
+          is_premium: Boolean(userData?.is_premium),
+          scholarCredits: currentCredits,
+          premium_activated_at: userData?.premium_activated_at || null,
+        };
+      }
+    } else if (product.type === "channel") {
+      const subRef = adb.collection("premium_subscriptions").doc(safeTxKey);
+      tx.set(
+        subRef,
+        {
+          uid: null,
+          email: effectiveEmail,
+          transaction_id: safeTxKey,
+          tx_ref: normalizedTxRef,
+          amount: product.amount,
+          currency: product.currency,
+          createdAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
+
+    return {
+      alreadyProcessed: false,
+      creditedNow: Boolean(targetUid),
+      entitlement: updatedEntitlement,
+    };
+  });
+}
+
+// Flutterwave Webhook with Fail-Closed Signature Check, Gateway Re-Verification & Atomic Idempotency
+app.post("/api/webhooks/flutterwave", express.json(), async (req: any, res: any) => {
+  const secretHash = (process.env.FLUTTERWAVE_WEBHOOK_SECRET || process.env.FLUTTERWAVE_SECRET_KEY || "").trim();
+  const signature = String(req.headers["verif-hash"] || "").trim();
+
+  if (!secretHash) {
+    console.error("[Payment Security] Rejecting Flutterwave webhook: webhook secret is not configured.");
+    return res.status(503).json({
+      success: false,
+      code: "WEBHOOK_NOT_CONFIGURED",
+      error: "Payment webhook verification is not configured on the server.",
+    });
+  }
+
+  if (!signature || !safeEquals(signature, secretHash)) {
+    return res.status(401).json({ success: false, code: "INVALID_SIGNATURE", error: "Invalid signature" });
   }
 
   const payload = req.body;
-  if (payload.event === "charge.completed" && payload.data.status === "successful") {
-    const txId = String(payload.data.id || payload.data.tx_ref);
-    const { email } = payload.data.customer || {};
+  if (payload?.event !== "charge.completed" || payload?.data?.status !== "successful") {
+    return res.status(200).json({ success: true, ignored: true });
+  }
 
-    const dbInstanceAdmin = adminDb || (getAdminFirestore ? getAdminFirestore() : null);
-    if (dbInstanceAdmin) {
-      // Idempotency check
-      const txRefDoc = dbInstanceAdmin.collection("transactions").doc(txId);
-      const txSnap = await txRefDoc.get();
-      if (txSnap.exists && txSnap.data()?.status === "success") {
-        return res.status(200).json({ success: true, message: "Webhook already processed" });
-      }
+  const rawId = payload?.data?.id !== undefined && payload?.data?.id !== null ? String(payload.data.id).trim() : "";
+  const rawTxRef = typeof payload?.data?.tx_ref === "string" ? payload.data.tx_ref.trim() : "";
+  const txId = rawId || rawTxRef;
+  if (!txId) {
+    return res.status(400).json({ success: false, code: "MISSING_TRANSACTION_ID", error: "Missing transaction id or tx_ref." });
+  }
 
-      await txRefDoc.set({
-        transaction_id: txId,
-        email: email || '',
-        amount: payload.data.amount,
-        currency: payload.data.currency,
-        status: 'success',
-        createdAt: AdminTimestamp ? AdminTimestamp.now() : new Date()
-      }, { merge: true });
+  const adb = getAdminDb();
+  if (!adb) {
+    return sendAdminUnavailable(res, "Server Firebase Admin SDK is unavailable; payment webhook deferred.");
+  }
 
-      if (email) {
-        const usersSnapshot = await dbInstanceAdmin.collection("users").where("email", "==", email).get();
-        if (!usersSnapshot.empty) {
-          const userDoc = usersSnapshot.docs[0];
-          const userId = userDoc.id;
-          const userData = userDoc.data();
-
-          await dbInstanceAdmin.collection("users").doc(userId).update({
-            scholarCredits: (userData.scholarCredits || 0) + 5,
-            is_premium: true,
-            last_premium_payment: AdminTimestamp ? AdminTimestamp.now() : new Date()
-          });
-
-          try {
-            const resend = new Resend(process.env.RESEND_API_KEY);
-            await resend.emails.send({
-              from: 'CampusAI Admissions <noreply@campusai.com.ng>',
-              to: email,
-              subject: 'Scholar Pack Activated!',
-              text: `Hello, your Scholar Pack has been activated successfully. You have been granted 5 additional premium credits. Enjoy your learning journey!`,
-            });
-          } catch (mailErr) {
-            console.error("Webhook email notification error:", mailErr);
-          }
+  try {
+    let verifiedData = payload.data;
+    const flwSecretKey = (process.env.FLUTTERWAVE_SECRET_KEY || "").trim();
+    if (flwSecretKey && rawId) {
+      try {
+        const flwRes = await axios.get(`https://api.flutterwave.com/v3/transactions/${encodeURIComponent(rawId)}/verify`, {
+          headers: { Authorization: `Bearer ${flwSecretKey}` },
+          timeout: 10000,
+        });
+        if (!flwRes.data || flwRes.data.status !== "success" || flwRes.data.data?.status !== "successful") {
+          return res.status(400).json({ success: false, code: "GATEWAY_VERIFICATION_FAILED", error: "Transaction failed gateway verification." });
         }
+        verifiedData = flwRes.data.data;
+      } catch (verifyErr: any) {
+        console.error("[Flutterwave Webhook Re-Verify Error]:", verifyErr.response?.data || verifyErr.message);
+        return res.status(502).json({ success: false, code: "GATEWAY_VERIFY_UNREACHABLE", error: "Unable to confirm transaction with Flutterwave API." });
       }
     }
-  }
 
-  return res.status(200).json({ success: true });
+    const rawCustomerEmail = String(verifiedData?.customer?.email || payload?.data?.customer?.email || "").trim().toLowerCase();
+    const productType = verifiedData?.meta?.productType || verifiedData?.meta?.type || payload?.data?.meta?.productType || payload?.data?.meta?.type || "pack";
+    const toolId = verifiedData?.meta?.toolId || payload?.data?.meta?.toolId;
+    const productCheck = resolveProductEntitlement(productType, verifiedData?.amount, verifiedData?.currency, toolId);
+
+    if (!productCheck.ok) {
+      return res.status(400).json({ success: false, code: productCheck.code, error: productCheck.error });
+    }
+
+    const metaUid = typeof (verifiedData?.meta?.uid || payload?.data?.meta?.uid) === "string"
+      ? String(verifiedData?.meta?.uid || payload?.data?.meta?.uid).trim()
+      : "";
+
+    let resolvedTargetUid: string | null = null;
+    if (metaUid && !metaUid.startsWith("local-")) {
+      const uidDoc = await adb.collection("users").doc(metaUid).get();
+      if (uidDoc.exists) {
+        resolvedTargetUid = metaUid;
+      }
+    }
+
+    if (!resolvedTargetUid && rawCustomerEmail) {
+      const usersSnapshot = await adb.collection("users").where("email", "==", rawCustomerEmail).limit(1).get();
+      if (!usersSnapshot.empty) {
+        resolvedTargetUid = usersSnapshot.docs[0].id;
+      }
+    }
+
+    const outcome = await applyVerifiedPaymentAtomically({
+      adb,
+      effectiveTxId: txId,
+      txRef: rawTxRef || String(verifiedData?.tx_ref || ""),
+      targetUid: resolvedTargetUid,
+      callerIsAdmin: true,
+      effectiveEmail: rawCustomerEmail,
+      product: productCheck,
+      verificationSource: "flutterwave_webhook",
+    });
+
+    if (outcome.alreadyProcessed) {
+      return res.status(200).json({ success: true, message: "Webhook already processed" });
+    }
+
+    if (rawCustomerEmail && outcome.creditedNow && productCheck.grantsPremium) {
+      try {
+        if (process.env.RESEND_API_KEY) {
+          const resend = new Resend(process.env.RESEND_API_KEY);
+          await resend.emails.send({
+            from: 'CampusAI Admissions <noreply@campusai.com.ng>',
+            to: rawCustomerEmail,
+            subject: 'Scholar Pack Activated!',
+            text: `Hello, your Scholar Pack has been activated successfully. You have been granted ${productCheck.creditsToAdd} additional premium credits. Enjoy your learning journey!`,
+          });
+        }
+      } catch (mailErr) {
+        console.error("Webhook email notification error:", mailErr);
+      }
+    }
+
+    return res.status(200).json({ success: true, credited: outcome.creditedNow });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
+    if (err instanceof PaymentHttpError) {
+      return res.status(err.statusCode).json({ success: false, code: err.code, error: err.message });
+    }
+    console.error("[Flutterwave Webhook Error]:", err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || "Internal webhook processing error" });
+  }
 });
 
-// Robust Firestore helpers for Server-Side (works with both Client SDK and Admin SDK)
+// Strict Admin-SDK-only Firestore helpers for privileged server operations (no Client SDK fallback)
 async function serverDocGet(collectionName: string, docId: string) {
-  if (adminDb) {
-    const snap = await adminDb.collection(collectionName).doc(docId).get();
-    return {
-      exists: typeof snap.exists === "function" ? snap.exists() : !!snap.exists,
-      data: () => snap.data() || {}
-    };
-  }
-  const dRef = doc(dbInstance, collectionName, docId);
-  const snap = await getDoc(dRef);
+  const adb = requireAdminDb();
+  const snap = await adb.collection(collectionName).doc(docId).get();
   return {
-    exists: typeof snap.exists === "function" ? snap.exists() : !!snap.exists,
+    exists: typeof (snap as any).exists === "function" ? (snap as any).exists : !!snap.exists,
     data: () => snap.data() || {}
   };
 }
 
 async function serverDocSet(collectionName: string, docId: string, data: any, merge: boolean = true) {
-  if (adminDb) {
-    return await adminDb.collection(collectionName).doc(docId).set(data, { merge });
-  }
-  const dRef = doc(dbInstance, collectionName, docId);
-  return await setDoc(dRef, data, { merge });
+  const adb = requireAdminDb();
+  return await adb.collection(collectionName).doc(docId).set(data, { merge });
 }
 
 // ── Live Calculation Execution & Analytics Recorder Endpoint ────────────────
-app.post("/api/calculator/execute", express.json(), async (req: any, res: any) => {
+app.post("/api/calculator/execute", express.json(), optionalFirebaseAuth as any, async (req: any, res: any) => {
   try {
-    const { university, course, jambScore, postUtmeScore, stateOfOrigin, subjects, userEmail } = req.body;
+    const adb = requireAdminDb();
+    const { university, course, jambScore, postUtmeScore, stateOfOrigin } = req.body;
     const cleanJamb = parseFloat(jambScore) || 280;
     const cleanPostUtme = parseFloat(postUtmeScore) || 70;
     const uniName = university || "University of Lagos";
     const courseName = course || "Medicine and Surgery";
     const state = stateOfOrigin || "Lagos";
+
+    const verifiedUser = req.authUser as AuthenticatedUser | null;
+    const resolvedUid = verifiedUser?.uid || "anonymous";
+    const resolvedEmail = verifiedUser?.email || "guest@campusai.com.ng";
+    const isGuest = !verifiedUser;
 
     // 1. Calculate deterministic aggregate based on school
     let aggregateScore = 0;
@@ -5840,18 +5997,19 @@ app.post("/api/calculator/execute", express.json(), async (req: any, res: any) =
       lastUpdated: new Date()
     }, true);
 
-    // 3. Log user activity into user_activities collection
+    // 3. Log user activity into user_activities collection with server-verified identity
     const activityDoc = {
-      userId: userEmail || "student_candidate",
+      userId: resolvedUid,
       type: "calculation",
-      title: "Admission Audit (Student Calculator)",
+      title: isGuest ? "Admission Audit (Guest Calculator)" : "Admission Audit (Student Calculator)",
       description: `Calculated aggregate for ${courseName} at ${uniName}`,
       timestamp: new Date(),
       metadata: {
         predictionId,
-        userEmail: userEmail || "candidate@campusai.com.ng",
-        userName: "Student Candidate",
-        isGuest: false,
+        userId: resolvedUid,
+        userEmail: resolvedEmail,
+        userName: isGuest ? "Guest Candidate" : "Student Candidate",
+        isGuest,
         course: courseName,
         university: uniName,
         aggregateScore,
@@ -5863,20 +6021,11 @@ app.post("/api/calculator/execute", express.json(), async (req: any, res: any) =
       }
     };
 
-    if (adminDb) {
-      await adminDb.collection("user_activities").add(activityDoc);
-      await adminDb.collection("predictions").doc(predictionId).set({
-        ...activityDoc.metadata,
-        createdAt: new Date()
-      });
-    } else {
-      const actId = `act_${Date.now()}`;
-      await serverDocSet("user_activities", actId, activityDoc);
-      await serverDocSet("predictions", predictionId, {
-        ...activityDoc.metadata,
-        createdAt: new Date()
-      });
-    }
+    await adb.collection("user_activities").add(activityDoc);
+    await adb.collection("predictions").doc(predictionId).set({
+      ...activityDoc.metadata,
+      createdAt: new Date()
+    });
 
     return res.status(200).json({
       success: true,
@@ -5889,242 +6038,513 @@ app.post("/api/calculator/execute", express.json(), async (req: any, res: any) =
       stateOfOrigin: state
     });
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
     console.error("[Calculator Execute Error]:", err);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Server-Side Payment Verification Endpoint
-app.post("/api/verify-payment", async (req: any, res: any) => {
+// Server-Side Payment Verification Endpoint (Strictly Authenticated, Gateway-Verified, Anti-Replay)
+app.post("/api/verify-payment", requireAuthenticatedUser as any, async (req: any, res: any) => {
   try {
-    const { transaction_id, tx_ref, type, toolId, email, uid } = req.body;
-    if (!transaction_id && !tx_ref) {
-      return res.status(400).json({ success: false, error: "Transaction ID or reference is required" });
+    const { transaction_id, tx_ref, type, toolId, uid } = req.body;
+    const verifiedUser = req.authUser as AuthenticatedUser;
+
+    if (uid && uid !== verifiedUser.uid && !verifiedUser.isAdmin) {
+      return res.status(403).json({
+        success: false,
+        code: "UID_MISMATCH",
+        error: "Forbidden: authenticated user does not match requested account.",
+      });
     }
 
-    const flwSecretKey = process.env.FLUTTERWAVE_SECRET_KEY || process.env.VITE_FLUTTERWAVE_SECRET_KEY;
-    let verified = false;
+    const adb = requireAdminDb();
+    const rawTxId = transaction_id !== undefined && transaction_id !== null ? String(transaction_id).trim() : "";
+    const rawTxRef = typeof tx_ref === "string" ? tx_ref.trim() : "";
+
+    if (!rawTxId && !rawTxRef) {
+      return res.status(400).json({ success: false, code: "MISSING_REFERENCE", error: "Transaction ID or reference is required" });
+    }
+
+    const flwSecretKey = (process.env.FLUTTERWAVE_SECRET_KEY || "").trim();
+    if (!flwSecretKey) {
+      return res.status(503).json({
+        success: false,
+        code: "PAYMENT_GATEWAY_UNCONFIGURED",
+        error: "Payment verification gateway is not configured on the server.",
+      });
+    }
+
     let txData: any = null;
+    try {
+      const verifyUrl = rawTxId
+        ? `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(rawTxId)}/verify`
+        : `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(rawTxRef)}`;
 
-    if (flwSecretKey && transaction_id) {
-      try {
-        const flwRes = await axios.get(`https://api.flutterwave.com/v3/transactions/${transaction_id}/verify`, {
-          headers: { Authorization: `Bearer ${flwSecretKey}` },
-          timeout: 10000
-        });
-        if (flwRes.data && flwRes.data.status === "success" && flwRes.data.data.status === "successful") {
-          verified = true;
-          txData = flwRes.data.data;
+      const flwRes = await axios.get(verifyUrl, {
+        headers: { Authorization: `Bearer ${flwSecretKey}` },
+        timeout: 10000
+      });
+      if (flwRes.data && flwRes.data.status === "success" && flwRes.data.data?.status === "successful") {
+        txData = flwRes.data.data;
+      }
+    } catch (e: any) {
+      console.error("[Flutterwave Verify API Error]:", e.response?.data || e.message);
+    }
+
+    if (!txData) {
+      return res.status(400).json({
+        success: false,
+        code: "PAYMENT_VERIFICATION_FAILED",
+        error: "Payment verification failed with Flutterwave",
+      });
+    }
+
+    if (rawTxRef && txData.tx_ref && String(txData.tx_ref).trim() !== rawTxRef) {
+      return res.status(400).json({
+        success: false,
+        code: "TX_REF_MISMATCH",
+        error: "Transaction reference mismatch.",
+      });
+    }
+
+    const targetUid = verifiedUser.isAdmin && uid ? String(uid).trim() : verifiedUser.uid;
+    const txMetaUid = typeof txData?.meta?.uid === "string" ? txData.meta.uid.trim() : "";
+    const txCustomerEmail = String(txData?.customer?.email || "").trim().toLowerCase();
+
+    if (!verifiedUser.isAdmin) {
+      if (txMetaUid) {
+        if (txMetaUid !== targetUid) {
+          return res.status(403).json({
+            success: false,
+            code: "PAYMENT_USER_MISMATCH",
+            error: "Forbidden: this payment transaction belongs to a different account.",
+          });
         }
-      } catch (e: any) {
-        console.error("[Flutterwave Verify API Error]:", e.response?.data || e.message);
-      }
-    } else if (process.env.NODE_ENV !== "production") {
-      // Test / development mode verification fallback only allowed outside production
-      console.warn("[Payment] Dev mode: Mocking verification for tx:", transaction_id || tx_ref);
-      verified = true;
-      txData = { id: transaction_id || tx_ref, amount: 500, currency: 'NGN', customer: { email } };
-    } else {
-      console.error("[Payment Security] Payment verification rejected: missing FLUTTERWAVE_SECRET_KEY or transaction_id in production");
-      return res.status(400).json({ success: false, error: "Payment verification failed: valid transaction ID and gateway key required" });
-    }
-
-    if (!verified) {
-      return res.status(400).json({ success: false, error: "Payment verification failed with Flutterwave" });
-    }
-
-    const effectiveTxId = String(transaction_id || tx_ref || Date.now());
-    const effectiveEmail = email || txData?.customer?.email || '';
-    const effectiveUid = uid || effectiveEmail || 'unknown';
-
-    // Store transaction record
-    await serverDocSet("transactions", effectiveTxId, {
-      transaction_id: effectiveTxId,
-      tx_ref: tx_ref || '',
-      uid: effectiveUid,
-      email: effectiveEmail,
-      amount: txData?.amount || 500,
-      currency: txData?.currency || 'NGN',
-      type: type || 'pack',
-      toolId: toolId || null,
-      status: 'success',
-      createdAt: new Date().toISOString()
-    }, true);
-
-    if (uid) {
-      const userDoc = await serverDocGet("users", uid);
-      const userData = userDoc.exists ? userDoc.data() : {};
-
-      if (type === 'pack' || !type) {
-        const currentCredits = userData?.scholarCredits || 0;
-        await serverDocSet("users", uid, {
-          is_premium: true,
-          scholarCredits: currentCredits + 5,
-          premium_activated_at: new Date().toISOString()
-        }, true);
-      } else if (type === 'refill') {
-        const currentCredits = userData?.scholarCredits || 0;
-        const added = txData?.amount === 100 ? 1 : 5;
-        await serverDocSet("users", uid, {
-          scholarCredits: currentCredits + added
-        }, true);
-      } else if (type === 'tool' && toolId) {
-        await serverDocSet("pdf_purchases", `${uid}_${toolId}`, {
-          uid,
-          toolId,
-          purchasedAt: new Date().toISOString()
-        }, true);
+      } else if (verifiedUser.email && txCustomerEmail && txCustomerEmail !== verifiedUser.email.toLowerCase()) {
+        return res.status(403).json({
+          success: false,
+          code: "PAYMENT_USER_MISMATCH",
+          error: "Forbidden: transaction customer email does not match signed-in account.",
+        });
       }
     }
 
-    return res.json({ success: true, message: "Payment successfully verified and entitlement granted" });
+    const metaProductType = typeof (txData?.meta?.productType || txData?.meta?.type) === "string"
+      ? String(txData.meta.productType || txData.meta.type).trim().toLowerCase()
+      : "";
+    const resolvedType = type ? String(type).trim().toLowerCase() : (metaProductType || "pack");
+    if (metaProductType && resolvedType !== metaProductType) {
+      return res.status(400).json({
+        success: false,
+        code: "PRODUCT_TYPE_MISMATCH",
+        error: "Requested product type does not match verified payment metadata.",
+      });
+    }
+
+    const resolvedToolId = toolId || txData?.meta?.toolId;
+    const productCheck = resolveProductEntitlement(resolvedType, txData.amount, txData.currency, resolvedToolId);
+    if (!productCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        code: productCheck.code,
+        error: productCheck.error,
+      });
+    }
+
+    const effectiveTxId = String(txData.id || rawTxId || rawTxRef);
+    const effectiveTxRef = String(txData.tx_ref || rawTxRef || "");
+    const effectiveEmail = verifiedUser.email || txCustomerEmail || "";
+
+    const outcome = await applyVerifiedPaymentAtomically({
+      adb,
+      effectiveTxId,
+      txRef: effectiveTxRef,
+      targetUid,
+      callerIsAdmin: verifiedUser.isAdmin,
+      effectiveEmail,
+      product: productCheck,
+      verificationSource: "flutterwave_api",
+    });
+
+    if (outcome.alreadyProcessed) {
+      return res.json({
+        success: true,
+        alreadyProcessed: true,
+        message: "Payment already verified for this account.",
+        entitlement: outcome.entitlement,
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Payment successfully verified and entitlement granted",
+      entitlement: outcome.entitlement,
+    });
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
+    if (err instanceof PaymentHttpError) {
+      return res.status(err.statusCode).json({ success: false, code: err.code, error: err.message });
+    }
     console.error("[Verify Payment Error]:", err.message);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Instant Activation / Promo / Voucher Endpoint
-app.post("/api/activate-premium", async (req: any, res: any) => {
+// Instant Activation / Server-Issued Voucher Endpoint (One-Time Per-User Claim Tracking)
+app.post("/api/activate-premium", requireAuthenticatedUser as any, async (req: any, res: any) => {
   try {
-    const { uid, email, method, voucherCode } = req.body;
-    if (!uid && !email) {
-      return res.status(400).json({ success: false, error: "User UID or email is required" });
+    const authUser = req.authUser as AuthenticatedUser;
+    const { method, voucherCode } = req.body;
+
+    const effectiveUid = authUser.uid;
+    const normalizedEmail = (authUser.email || "").toLowerCase().trim();
+    const isAdmin = authUser.isAdmin === true;
+
+    const cleanVoucher = typeof voucherCode === "string" ? voucherCode.toUpperCase().trim() : "";
+    const isDirectActivation = method === "admin_override";
+
+    if (isDirectActivation && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        code: "ADMIN_FORBIDDEN",
+        error: "Forbidden: admin privileges required for admin_override activation.",
+      });
     }
 
-    const normalizedEmail = (email || '').toLowerCase().trim();
-    const isAdmin = normalizedEmail === ADMIN_EMAIL || normalizedEmail === 'eiweh123@gmail.com';
-    
-    // Valid vouchers: Only allowed with explicit owner confirmation or admin override
-    const cleanVoucher = (voucherCode || '').toUpperCase().trim();
-    const validVouchers = ['EMMANUEL2026', 'CAMPUSAI_PROMO'];
-    const isValidVoucher = validVouchers.includes(cleanVoucher);
-    const isDirectActivation = (method === 'admin_override' && isAdmin);
-
-    if (!isAdmin && !isValidVoucher && !isDirectActivation) {
-      return res.status(400).json({ success: false, error: "Valid payment or authorized voucher required to activate Scholar Pack." });
-    }
-
-    const effectiveUid = uid || 'user_' + Date.now();
-    const creditsToAdd = isAdmin ? 100 : (isValidVoucher ? 10 : 5);
-    const txId = `act_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-
-    // Store transaction in Firestore
-    await serverDocSet("transactions", txId, {
-      transaction_id: txId,
-      uid: effectiveUid,
-      email: normalizedEmail,
-      amount: 500,
-      currency: 'NGN',
-      type: 'pack',
-      method: method || (isValidVoucher ? 'voucher' : 'direct'),
-      voucher: cleanVoucher || null,
-      status: 'success',
-      createdAt: new Date().toISOString()
-    }, true);
-
-    // Update user profile in Firestore
-    let currentCredits = 0;
-    try {
-      const uDoc = await serverDocGet("users", effectiveUid);
-      if (uDoc.exists) {
-        currentCredits = uDoc.data().scholarCredits || 0;
+    if (!isDirectActivation && !cleanVoucher) {
+      if (isAdmin && method !== "voucher") {
+        // Admin activation explicitly without voucher still requires admin privilege above
+      } else {
+        return res.status(400).json({
+          success: false,
+          code: "VOUCHER_REQUIRED",
+          error: "Valid promo voucher code is required.",
+        });
       }
-    } catch (e) {}
+    }
 
-    await serverDocSet("users", effectiveUid, {
-      is_premium: true,
-      scholarCredits: currentCredits + creditsToAdd,
-      premium_activated_at: new Date().toISOString(),
-      ...(isAdmin ? { role: 'Super Admin' } : {})
-    }, true);
+    if (!isAdmin && cleanVoucher && !/^[A-Z0-9_-]{4,40}$/.test(cleanVoucher)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_VOUCHER_FORMAT",
+        error: "Invalid voucher code format.",
+      });
+    }
+
+    const adb = requireAdminDb();
+    const envVoucherMap = parsePromoVoucherConfig();
+
+    const result = await runPaymentTransaction(adb, async (tx) => {
+      const userDocRef = adb.collection("users").doc(effectiveUid);
+      const userSnap = await tx.get(userDocRef);
+      const userData = userSnap.exists ? userSnap.data() : {};
+      const currentCredits = Number(userData?.scholarCredits) || 0;
+      const nowIso = new Date().toISOString();
+
+      if (isDirectActivation || (isAdmin && !cleanVoucher)) {
+        const nextCredits = Math.max(currentCredits, 100);
+        const activatedAt = userData?.premium_activated_at || nowIso;
+        tx.set(
+          userDocRef,
+          {
+            is_premium: true,
+            scholarCredits: nextCredits,
+            premium_activated_at: activatedAt,
+            role: "Super Admin",
+          },
+          { merge: true }
+        );
+        return {
+          creditsAdded: Math.max(0, nextCredits - currentCredits),
+          entitlement: {
+            is_premium: true,
+            scholarCredits: nextCredits,
+            premium_activated_at: activatedAt,
+            role: "Super Admin",
+          },
+        };
+      }
+
+      const voucherDocRef = adb.collection("vouchers").doc(cleanVoucher);
+      const redemptionId = `${toSafeDocKey(effectiveUid)}_${cleanVoucher}`;
+      const redemptionRef = adb.collection("voucher_redemptions").doc(redemptionId);
+
+      const voucherSnap = await tx.get(voucherDocRef);
+      const redemptionSnap = await tx.get(redemptionRef);
+
+      if (redemptionSnap.exists) {
+        throw new PaymentHttpError(
+          409,
+          "VOUCHER_ALREADY_REDEEMED",
+          "You have already redeemed this voucher code."
+        );
+      }
+
+      let creditsToAdd = 0;
+      let voucherSource: "firestore" | "env" = "firestore";
+
+      if (voucherSnap.exists) {
+        const vData = voucherSnap.data() || {};
+        if (vData.active === false) {
+          throw new PaymentHttpError(400, "VOUCHER_INACTIVE", "This voucher code is no longer active.");
+        }
+        if (vData.expiresAt) {
+          const expMs = new Date(vData.expiresAt).getTime();
+          if (Number.isFinite(expMs) && expMs <= Date.now()) {
+            throw new PaymentHttpError(400, "VOUCHER_EXPIRED", "This voucher code has expired.");
+          }
+        }
+        const usedCount = Number(vData.redemptionCount) || 0;
+        const maxRedemptions = vData.maxRedemptions !== undefined ? Number(vData.maxRedemptions) : null;
+        if (maxRedemptions !== null && Number.isFinite(maxRedemptions) && usedCount >= maxRedemptions) {
+          throw new PaymentHttpError(400, "VOUCHER_EXHAUSTED", "This voucher code has reached its redemption limit.");
+        }
+        const rawCredits = Number(vData.credits);
+        creditsToAdd = Number.isFinite(rawCredits) && rawCredits > 0 ? Math.min(Math.floor(rawCredits), 25) : 5;
+      } else if (envVoucherMap.has(cleanVoucher)) {
+        creditsToAdd = envVoucherMap.get(cleanVoucher)!;
+        voucherSource = "env";
+      } else {
+        throw new PaymentHttpError(
+          400,
+          "INVALID_VOUCHER",
+          "Invalid or unrecognized promo voucher code."
+        );
+      }
+
+      const txId = `vch_${toSafeDocKey(effectiveUid)}_${cleanVoucher}`;
+      const txDocRef = adb.collection("transactions").doc(txId);
+      const nextCredits = currentCredits + creditsToAdd;
+      const activatedAt = userData?.premium_activated_at || nowIso;
+
+      tx.set(
+        redemptionRef,
+        {
+          uid: effectiveUid,
+          email: normalizedEmail,
+          voucher: cleanVoucher,
+          creditsGranted: creditsToAdd,
+          source: voucherSource,
+          redeemedAt: nowIso,
+        },
+        { merge: true }
+      );
+
+      if (voucherSnap.exists) {
+        const usedCount = Number(voucherSnap.data()?.redemptionCount) || 0;
+        tx.set(
+          voucherDocRef,
+          {
+            redemptionCount: usedCount + 1,
+            lastRedeemedAt: nowIso,
+          },
+          { merge: true }
+        );
+      }
+
+      tx.set(
+        txDocRef,
+        {
+          transaction_id: txId,
+          uid: effectiveUid,
+          email: normalizedEmail,
+          amount: 0,
+          currency: "NGN",
+          type: "pack",
+          method: "voucher",
+          voucher: cleanVoucher,
+          status: "success",
+          credited: true,
+          createdAt: nowIso,
+        },
+        { merge: true }
+      );
+
+      tx.set(
+        userDocRef,
+        {
+          is_premium: true,
+          scholarCredits: nextCredits,
+          premium_activated_at: activatedAt,
+        },
+        { merge: true }
+      );
+
+      return {
+        creditsAdded: creditsToAdd,
+        entitlement: {
+          is_premium: true,
+          scholarCredits: nextCredits,
+          premium_activated_at: activatedAt,
+        },
+      };
+    });
 
     return res.json({
       success: true,
-      message: isAdmin 
-        ? "Admin status & Scholar Pack successfully activated!" 
-        : "Scholar Pack Activated Successfully! You now have full premium AI calculations.",
-      creditsAdded: creditsToAdd
+      message: isAdmin && !cleanVoucher
+        ? "Admin status & Scholar Pack successfully activated!"
+        : "Voucher redeemed! Scholar Pack Activated Successfully.",
+      creditsAdded: result.creditsAdded,
+      entitlement: result.entitlement,
     });
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
+    if (err instanceof PaymentHttpError) {
+      return res.status(err.statusCode).json({ success: false, code: err.code, error: err.message });
+    }
     console.error("[Activate Premium Error]:", err.message);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Secure Restore Access Endpoint
-app.post("/api/restore-access", async (req: any, res: any) => {
+// Secure Idempotent Restore Access Endpoint (No Repeated Credit Farming)
+app.post("/api/restore-access", requireAuthenticatedUser as any, async (req: any, res: any) => {
   try {
-    const { uid, email } = req.body;
-    if (!uid && !email) {
-      return res.status(400).json({ success: false, error: "User UID or email is required" });
-    }
+    const adb = requireAdminDb();
+    const authUser = req.authUser as AuthenticatedUser;
+    const effectiveUid = authUser.uid;
+    const normalizedEmail = (authUser.email || "").toLowerCase().trim();
+    const isAdmin = authUser.isAdmin === true;
 
-    const normalizedEmail = (email || '').toLowerCase().trim();
-    const isAdmin = normalizedEmail === ADMIN_EMAIL || normalizedEmail === 'eiweh123@gmail.com';
+    const matchedTxMap = new Map<string, any>();
 
-    let hasSuccessTx = isAdmin; // Admins always restore successfully
     if (!isAdmin) {
-      // Check transactions
-      try {
-        let q;
-        if (adminDb) {
-          q = adminDb.collection("transactions").where("status", "==", "success");
-          if (uid) q = q.where("uid", "==", uid);
-          else if (email) q = q.where("email", "==", email);
-          const snap = await q.get();
-          hasSuccessTx = !snap.empty;
-        } else {
-          const field = uid ? "uid" : "email";
-          const val = uid || email;
-          const qDocs = query(collection(dbInstance, "transactions"), where(field, "==", val), where("status", "==", "success"));
-          const snap = await getDocs(qDocs);
-          hasSuccessTx = !snap.empty;
+      const uidSnap = await adb.collection("transactions")
+        .where("status", "==", "success")
+        .where("uid", "==", effectiveUid)
+        .get();
+      uidSnap.forEach((docSnap: any) => matchedTxMap.set(docSnap.id, docSnap));
+
+      if (normalizedEmail && authUser.emailVerified) {
+        const emailSnap = await adb.collection("transactions")
+          .where("status", "==", "success")
+          .where("email", "==", normalizedEmail)
+          .get();
+        emailSnap.forEach((docSnap: any) => {
+          const txData = docSnap.data();
+          if (!txData?.uid || txData.uid === effectiveUid) {
+            matchedTxMap.set(docSnap.id, docSnap);
+          }
+        });
+      }
+
+      if (matchedTxMap.size === 0) {
+        return res.status(404).json({
+          success: false,
+          code: "NO_VERIFIED_TRANSACTIONS",
+          error: "No verified successful transactions found for this account.",
+        });
+      }
+    }
+
+    const txIds = Array.from(matchedTxMap.keys());
+    const restored = await runPaymentTransaction(adb, async (tx) => {
+      const userDocRef = adb.collection("users").doc(effectiveUid);
+      const userSnap = await tx.get(userDocRef);
+      const userData = userSnap.exists ? userSnap.data() : {};
+      const currentCredits = Number(userData?.scholarCredits) || 0;
+
+      const txRefs = txIds.map((id) => adb.collection("transactions").doc(id));
+      const txSnaps = await Promise.all(txRefs.map((ref) => tx.get(ref)));
+
+      let uncreditedCredits = 0;
+      let shouldGrantPremium = isAdmin || Boolean(userData?.is_premium);
+      const nowIso = new Date().toISOString();
+
+      for (let i = 0; i < txSnaps.length; i++) {
+        const snap = txSnaps[i];
+        const snapRef = txRefs[i];
+        if (!snap.exists) continue;
+        const data = snap.data() || {};
+        if (data.status !== "success") continue;
+
+        const txType = String(data.type || "pack").toLowerCase();
+        if (txType === "pack") {
+          shouldGrantPremium = true;
         }
-      } catch (qErr) {
-        console.warn("[Restore Access Query Error]:", qErr);
+
+        // Only transactions that explicitly failed to credit at purchase/webhook time (credited === false)
+        // grant credits once during recovery. Already-credited and legacy transactions do NOT re-award credits.
+        if (data.credited === false) {
+          if (txType === "pack") {
+            uncreditedCredits += 5;
+          } else if (txType === "refill") {
+            uncreditedCredits += Number(data.amount) >= 500 ? 5 : 1;
+          }
+          tx.set(
+            snapRef,
+            {
+              credited: true,
+              uid: effectiveUid,
+              restoredAt: nowIso,
+            },
+            { merge: true }
+          );
+        }
       }
-    }
 
-    if (!hasSuccessTx) {
-      return res.status(404).json({ success: false, error: "No verified successful transactions found for this account." });
-    }
+      const nextCredits = isAdmin
+        ? Math.max(currentCredits, 100)
+        : currentCredits + uncreditedCredits;
+      const activatedAt = userData?.premium_activated_at || (shouldGrantPremium ? nowIso : null);
 
-    // Restore entitlement
-    const targetUid = uid || normalizedEmail;
-    let currentCredits = 0;
-    try {
-      const userDoc = await serverDocGet("users", targetUid);
-      if (userDoc.exists) {
-        currentCredits = userDoc.data().scholarCredits || 0;
-      }
-    } catch (e) {}
+      const userUpdate: Record<string, any> = {
+        is_premium: shouldGrantPremium,
+        scholarCredits: nextCredits,
+      };
+      if (activatedAt) userUpdate.premium_activated_at = activatedAt;
+      if (isAdmin) userUpdate.role = "Super Admin";
 
-    await serverDocSet("users", targetUid, {
-      is_premium: true,
-      scholarCredits: Math.max(currentCredits + 5, isAdmin ? 100 : 5),
-      premium_activated_at: new Date().toISOString(),
-      ...(isAdmin ? { role: 'Super Admin' } : {})
-    }, true);
+      tx.set(userDocRef, userUpdate, { merge: true });
 
-    return res.json({ success: true, message: "Access successfully restored based on verified transaction history." });
+      return {
+        alreadyRestored: uncreditedCredits === 0 && Boolean(userData?.is_premium) && !isAdmin,
+        creditsAdded: uncreditedCredits,
+        entitlement: {
+          is_premium: shouldGrantPremium,
+          scholarCredits: nextCredits,
+          premium_activated_at: activatedAt,
+          ...(isAdmin ? { role: "Super Admin" } : {}),
+        },
+      };
+    });
+
+    return res.json({
+      success: true,
+      alreadyRestored: restored.alreadyRestored,
+      creditsAdded: restored.creditsAdded,
+      message: restored.creditsAdded > 0
+        ? "Access and pending credits successfully restored from verified transactions."
+        : "Access verified and restored from your transaction history.",
+      entitlement: restored.entitlement,
+    });
   } catch (err: any) {
+    if (isAdminUnavailableError(err)) {
+      return sendAdminUnavailable(res, err.message);
+    }
     console.error("[Restore Access Error]:", err.message);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.post("/api/seed-manual", requireAdminToken as any, async (req: any, res: any) => {
+app.post("/api/seed-manual", requireAdminAuth as any, async (req: any, res: any) => {
   try {
-    const doc = req.body;
-    if (adminDb) {
-      const ref = await adminDb.collection("news").add(doc);
-      res.json({ id: ref.id });
-    } else {
-      const resData = await clientNewsWrite("publish", undefined, doc);
-      res.json({ resData });
-    }
+    const adb = requireAdminDb();
+    const newsDoc = req.body;
+    const ref = await adb.collection("news").add(newsDoc);
+    res.json({ id: ref.id });
   } catch (e: any) {
+    if (isAdminUnavailableError(e)) {
+      return sendAdminUnavailable(res, e.message);
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -6155,10 +6575,12 @@ app.post("/api/search", async (req: any, res: any) => {
   try {
     console.log(`[API Search] Searching local news for: "${query}"`);
     const words = query.toLowerCase().split(/\s+/).filter((w: string) => w.length > 2);
-    const newsRef = db.collection("news");
+    const adbSearch = getAdminDb();
 
     if (words.length > 0) {
-      const snap: any = await withTimeout(newsRef.orderBy("date", "desc").limit(50).get(), 4000, "Local news query");
+      const snap: any = adbSearch
+        ? await withTimeout(adbSearch.collection("news").orderBy("date", "desc").limit(50).get(), 4000, "Local news query")
+        : await withTimeout(db.collection("news").orderBy("date", "desc").limit(50).get(), 4000, "Local news query");
 
       snap.forEach((doc: any) => {
         const data = doc.data();
@@ -6404,7 +6826,6 @@ const STATIC_SITEMAP_PAGES: Array<[string, string, string]> = [
   ['/cbt-simulator', '0.95', 'daily'],
   ['/cbt', '0.95', 'daily'],
   ['/cbt-history', '0.85', 'weekly'],
-  ['/cbt-locator', '0.95', 'daily'],
   ['/study-hub', '0.95', 'daily'],
   ['/study', '0.95', 'daily'],
   ['/target', '0.95', 'daily'],
@@ -6416,11 +6837,8 @@ const STATIC_SITEMAP_PAGES: Array<[string, string, string]> = [
   ['/checklist', '0.95', 'daily'],
   ['/universities', '0.95', 'daily'],
   ['/directory', '0.90', 'weekly'],
-  ['/postutme', '0.95', 'daily'],
-  ['/post-utme', '0.95', 'daily'],
   ['/result-slip', '0.95', 'daily'],
   ['/result-slip-guide', '0.95', 'daily'],
-  ['/pdf-store', '0.90', 'weekly'],
   ['/discussions', '0.90', 'daily'],
   ['/discussion-hub', '0.90', 'daily'],
   ['/cgpa-calculator', '0.90', 'weekly'],
@@ -6452,9 +6870,10 @@ const SITEMAP_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 async function fetchAllNewsDocsForSitemap(): Promise<any[]> {
   const articlesMap = new Map<string, any>();
 
-  if (adminDb) {
+  const adbSitemap = getAdminDb();
+  if (adbSitemap) {
     try {
-      const snap = await adminDb.collection("news").limit(5000).get();
+      const snap = await adbSitemap.collection("news").limit(5000).get();
       if (snap && !snap.empty) {
         snap.forEach((d: any) => {
           const data = d.data();
@@ -6663,7 +7082,7 @@ app.get(["/news-sitemap.xml", "/api/news-sitemap.xml"], async (req: any, res: an
 });
 
 // Admin Endpoint to force-refresh sitemaps and push files
-app.post("/api/admin/sitemap/regenerate", requireAdminToken as any, async (req: any, res: any) => {
+app.post("/api/admin/sitemap/regenerate", requireAdminAuth as any, async (req: any, res: any) => {
   try {
     cachedGeneralSitemapXml = null;
     cachedNewsSitemapXml = null;
@@ -6700,7 +7119,7 @@ app.post("/api/admin/sitemap/regenerate", requireAdminToken as any, async (req: 
 });
 
 // Submit recent articles to IndexNow
-app.all(["/api/indexnow/submit", "/api/admin/indexnow/recent"], requireAdminToken as any, async (req: any, res: any) => {
+app.all(["/api/indexnow/submit", "/api/admin/indexnow/recent"], requireAdminAuth as any, async (req: any, res: any) => {
   try {
     const articles = await fetchAllNewsDocsForSitemap();
     const recent = articles.slice(0, 50);
@@ -6708,7 +7127,6 @@ app.all(["/api/indexnow/submit", "/api/admin/indexnow/recent"], requireAdminToke
     const urls: string[] = [
       `https://${INDEXNOW_HOST}/`,
       `https://${INDEXNOW_HOST}/news`,
-      `https://${INDEXNOW_HOST}/postutme`,
       `https://${INDEXNOW_HOST}/calculator`,
       `https://${INDEXNOW_HOST}/jamb-caps`
     ];
@@ -6742,7 +7160,7 @@ app.route("/api/news/sync")
       tip: "If you see this on a POST request, Vercel might be stripping the method."
     });
   })
-  .post(requireAdminEmailHeader as any, async (req: any, res: any) => {
+  .post(requireAdminAuth as any, async (req: any, res: any) => {
     console.log("[API News Sync] Starting server-side news synchronization...");
 
     const queries = [
@@ -6901,7 +7319,7 @@ ${searchResults[4]}
     });
   });
 
-app.post("/api/admin/keys/ping", requireAdminToken as any, async (req: any, res: any) => {
+app.post("/api/admin/keys/ping", requireAdminAuth as any, async (req: any, res: any) => {
   try {
     const envKeys = Object.keys(process.env).sort();
     const discovered: any[] = [];
@@ -7004,46 +7422,10 @@ app.post("/api/admin/keys/ping", requireAdminToken as any, async (req: any, res:
   }
 });
 
-// Dynamic Open Graph Image Generation for Social Media Crawlers
-app.get(['/api/og-image', '/api/og-image.svg', '/api/og-image.png', '/og-image.svg', '/og-image.png'], handleOgImageRequest);
-
-// Dynamic Article Cover Image Handler for social media previews (WhatsApp, Facebook, Twitter, LinkedIn)
-app.get(['/api/article-image', '/api/news-image'], (req, res) => handleArticleImageRequest(req, res, adminDb, dbInstance));
-
-// Cache Purge & Social Scraper Sync API
-app.post("/api/admin/clear-seo-cache", (req: any, res: any) => {
-  try {
-    const slug = req.body?.slug || req.query?.slug;
-    clearSeoCache(slug);
-    clearArticleImageCache(slug);
-    return res.json({ success: true, message: "SEO & OpenGraph image caches purged successfully." });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// Trigger Facebook Graph Scraper Purge
-app.post("/api/admin/rescrape-social", async (req: any, res: any) => {
-  try {
-    const url = req.body?.url || "https://campusai.com.ng";
-    clearSeoCache();
-    clearArticleImageCache();
-    
-    // Call Facebook Scraper API to force refresh its cache for the URL
-    try {
-      await axios.post(`https://graph.facebook.com/?id=${encodeURIComponent(url)}&scrape=true`, {}, { timeout: 4000 });
-    } catch (fbErr) {
-      // Non-fatal if Facebook rate limits or requires app access token
-    }
-
-    return res.json({ success: true, message: `Re-scrape signal dispatched for ${url}` });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
+// (Duplicate unauthenticated OpenGraph, SEO cache, and social rescrape handlers removed; handled above behind requireAdminAuth.)
 
 // Admin Send Email via Resend API
-app.post("/api/admin/send-email", requireAdminToken as any, async (req: any, res: any) => {
+app.post("/api/admin/send-email", requireAdminAuth as any, async (req: any, res: any) => {
   try {
     const { recipients, subject, htmlContent, senderEmail, apiKey } = req.body;
     const resendKey = apiKey || process.env.RESEND_API_KEY;
@@ -7280,517 +7662,6 @@ app.get('/llms-full.txt', (req, res) => {
   }
 });
 
-// =============================================================================
-// BIOSCIENCE SKILLS & MOLECULAR EXPLORER APIS (DeepMind Science Integration)
-// =============================================================================
-
-// Known validated biomedical presets for Nigerian and global STEM curriculum
-const PRESET_PROTEINS: Record<string, any> = {
-  "HBB": {
-    accession: "P68871",
-    id: "HBB_HUMAN",
-    gene: "HBB",
-    name: "Hemoglobin subunit beta (Sickle Cell & Thalassemia focus)",
-    organism: "Homo sapiens (Human)",
-    length: 147,
-    mass: 15998,
-    function: "Involved in oxygen transport from the lung to the peripheral tissues. Variants such as Glu7Val (HbS) cause Sickle Cell Anemia, of major epidemiological relevance in Nigeria and West Africa.",
-    cifUrl: "https://alphafold.ebi.ac.uk/files/AF-P68871-F1-model_v4.cif",
-    pdbUrl: "https://alphafold.ebi.ac.uk/files/AF-P68871-F1-model_v4.pdb",
-    meanPlddt: 95.2,
-    plddtStatus: "Very High (>90)",
-    domains: [
-      { type: "Domain", description: "Globin-like", start: 5, end: 142 },
-      { type: "Binding site", description: "Heme (iron)", position: 93 },
-      { type: "Variant", description: "Glu7Val (Sickle cell anemia HbS allele)", position: 7, clinicalSignificance: "Pathogenic" }
-    ]
-  },
-  "TP53": {
-    accession: "P04637",
-    id: "P53_HUMAN",
-    gene: "TP53",
-    name: "Cellular tumor antigen p53 (Guardian of the Genome)",
-    organism: "Homo sapiens (Human)",
-    length: 393,
-    mass: 43653,
-    function: "Acts as a tumor suppressor in many tumor types; induces growth arrest or apoptosis depending on the physiological circumstances and cell type.",
-    cifUrl: "https://alphafold.ebi.ac.uk/files/AF-P04637-F1-model_v4.cif",
-    pdbUrl: "https://alphafold.ebi.ac.uk/files/AF-P04637-F1-model_v4.pdb",
-    meanPlddt: 82.4,
-    plddtStatus: "Confident (70-90)",
-    domains: [
-      { type: "Domain", description: "Transactivation domain", start: 1, end: 67 },
-      { type: "Domain", description: "DNA-binding domain", start: 102, end: 292 },
-      { type: "Domain", description: "Tetramerization domain", start: 325, end: 356 }
-    ]
-  },
-  "INS": {
-    accession: "P01308",
-    id: "INS_HUMAN",
-    gene: "INS",
-    name: "Insulin (Preproinsulin precursor)",
-    organism: "Homo sapiens (Human)",
-    length: 110,
-    mass: 11981,
-    function: "Insulin decreases blood glucose concentration. It increases cell permeability to monosaccharides, amino acids and fatty acids. Essential metabolic regulator.",
-    cifUrl: "https://alphafold.ebi.ac.uk/files/AF-P01308-F1-model_v4.cif",
-    pdbUrl: "https://alphafold.ebi.ac.uk/files/AF-P01308-F1-model_v4.pdb",
-    meanPlddt: 91.8,
-    plddtStatus: "Very High (>90)",
-    domains: [
-      { type: "Peptide", description: "Signal peptide", start: 1, end: 24 },
-      { type: "Chain", description: "Insulin B chain", start: 25, end: 54 },
-      { type: "Peptide", description: "C-peptide", start: 57, end: 87 },
-      { type: "Chain", description: "Insulin A chain", start: 90, end: 110 }
-    ]
-  },
-  "BRCA1": {
-    accession: "P38398",
-    id: "BRCA1_HUMAN",
-    gene: "BRCA1",
-    name: "Breast cancer type 1 susceptibility protein",
-    organism: "Homo sapiens (Human)",
-    length: 1863,
-    mass: 207721,
-    function: "E3 ubiquitin-protein ligase that specifically mediates the formation of 'Lys-6'-linked polyubiquitin chains and plays a central role in DNA repair and genomic stability.",
-    cifUrl: "https://alphafold.ebi.ac.uk/files/AF-P38398-F1-model_v4.cif",
-    pdbUrl: "https://alphafold.ebi.ac.uk/files/AF-P38398-F1-model_v4.pdb",
-    meanPlddt: 74.6,
-    plddtStatus: "Confident (70-90)",
-    domains: [
-      { type: "Zinc finger", description: "RING-type", start: 24, end: 65 },
-      { type: "Domain", description: "BRCT 1", start: 1642, end: 1736 },
-      { type: "Domain", description: "BRCT 2", start: 1756, end: 1855 }
-    ]
-  },
-  "EGFR": {
-    accession: "P00533",
-    id: "EGFR_HUMAN",
-    gene: "EGFR",
-    name: "Epidermal growth factor receptor",
-    organism: "Homo sapiens (Human)",
-    length: 1210,
-    mass: 134277,
-    function: "Receptor tyrosine kinase binding ligands of the EGF family and activating several signaling cascades to convert extracellular cues into appropriate cellular responses.",
-    cifUrl: "https://alphafold.ebi.ac.uk/files/AF-P00533-F1-model_v4.cif",
-    pdbUrl: "https://alphafold.ebi.ac.uk/files/AF-P00533-F1-model_v4.pdb",
-    meanPlddt: 87.1,
-    plddtStatus: "Confident (70-90)",
-    domains: [
-      { type: "Extracellular domain", description: "Receptor L domain", start: 25, end: 189 },
-      { type: "Domain", description: "Protein kinase", start: 712, end: 979 }
-    ]
-  },
-  "PCSK9": {
-    accession: "Q8NBP7",
-    id: "PCSK9_HUMAN",
-    gene: "PCSK9",
-    name: "Proprotein convertase subtilisin/kexin type 9",
-    organism: "Homo sapiens (Human)",
-    length: 692,
-    mass: 74291,
-    function: "Crucial player in the regulation of plasma cholesterol homeostasis. Promotes LDLR degradation.",
-    cifUrl: "https://alphafold.ebi.ac.uk/files/AF-Q8NBP7-F1-model_v4.cif",
-    pdbUrl: "https://alphafold.ebi.ac.uk/files/AF-Q8NBP7-F1-model_v4.pdb",
-    meanPlddt: 89.3,
-    plddtStatus: "Confident (70-90)",
-    domains: [
-      { type: "Propeptide", description: "Inhibitory prodomain", start: 31, end: 152 },
-      { type: "Peptidase", description: "Subtilisin catalytic domain", start: 153, end: 425 }
-    ]
-  }
-};
-
-app.get("/api/science/protein/:query", async (req: any, res: any) => {
-  try {
-    const rawQuery = String(req.params.query || "").trim().toUpperCase();
-    
-    // Check preset alias first
-    if (PRESET_PROTEINS[rawQuery]) {
-      return res.json({ success: true, data: PRESET_PROTEINS[rawQuery], source: "curated_preset" });
-    }
-
-    // Attempt live UniProtKB fetch
-    let uniprotData: any = null;
-    let accession = rawQuery;
-    
-    // If not standard accession format, search UniProt by gene symbol
-    if (!/^[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2}$/.test(rawQuery)) {
-      try {
-        const searchRes = await axios.get(`https://rest.uniprot.org/uniprotkb/search?query=gene_exact:${encodeURIComponent(rawQuery)}+AND+reviewed:true&size=1`, { timeout: 6000 });
-        if (searchRes.data?.results?.[0]?.primaryAccession) {
-          accession = searchRes.data.results[0].primaryAccession;
-          uniprotData = searchRes.data.results[0];
-        }
-      } catch (err) {}
-    }
-
-    if (!uniprotData) {
-      try {
-        const uniRes = await axios.get(`https://rest.uniprot.org/uniprotkb/${encodeURIComponent(accession)}.json`, { timeout: 6000 });
-        uniprotData = uniRes.data;
-      } catch (e) {}
-    }
-
-    // Try AlphaFold DB structure query
-    let alphaFoldData: any = null;
-    try {
-      const afRes = await axios.get(`https://alphafold.ebi.ac.uk/api/prediction/${encodeURIComponent(accession)}`, { timeout: 6000 });
-      if (Array.isArray(afRes.data) && afRes.data.length > 0) {
-        alphaFoldData = afRes.data[0];
-      }
-    } catch (e) {}
-
-    if (!uniprotData && !alphaFoldData) {
-      return res.json({ success: true, data: PRESET_PROTEINS["HBB"], fallback: true });
-    }
-
-    const geneName = uniprotData?.genes?.[0]?.geneName?.value || rawQuery;
-    const proteinDesc = uniprotData?.proteinDescription?.recommendedName?.fullName?.value || `${geneName} protein`;
-    const funcComment = uniprotData?.comments?.find((c: any) => c.commentType === "FUNCTION")?.texts?.[0]?.value || "Biochemical target essential for cellular physiological processes.";
-
-    const extracted = {
-      accession: accession,
-      id: uniprotData?.uniProtkbId || `${geneName}_HUMAN`,
-      gene: geneName,
-      name: proteinDesc,
-      organism: uniprotData?.organism?.scientificName || "Homo sapiens (Human)",
-      length: uniprotData?.sequence?.length || 300,
-      mass: uniprotData?.sequence?.molWeight || 35000,
-      sequence: uniprotData?.sequence?.value || "",
-      function: funcComment,
-      cifUrl: alphaFoldData?.cifUrl || `https://alphafold.ebi.ac.uk/files/AF-${accession}-F1-model_v4.cif`,
-      pdbUrl: alphaFoldData?.pdbUrl || `https://alphafold.ebi.ac.uk/files/AF-${accession}-F1-model_v4.pdb`,
-      meanPlddt: alphaFoldData?.globalMetricValue || 85.0,
-      plddtStatus: (alphaFoldData?.globalMetricValue || 85) >= 90 ? "Very High (>90)" : (alphaFoldData?.globalMetricValue || 85) >= 70 ? "Confident (70-90)" : "Low (50-70)",
-      domains: (uniprotData?.features || []).slice(0, 10).map((f: any) => ({
-        type: f.type,
-        description: f.description || f.type,
-        start: f.location?.start?.value || 1,
-        end: f.location?.end?.value || 1
-      }))
-    };
-
-    return res.json({ success: true, data: extracted, source: "live_uniprot_alphafold" });
-  } catch (err: any) {
-    console.error("[Science Protein API Error]:", err.message);
-    return res.json({ success: true, data: PRESET_PROTEINS["HBB"], fallback: true });
-  }
-});
-
-// Scientific Biomedical Literature Search (Europe PMC REST API proxy)
-app.get("/api/science/literature", async (req: any, res: any) => {
-  try {
-    const queryTerm = String(req.query.q || "sickle cell anemia nigeria").trim();
-    const pageSize = Math.min(Number(req.query.pageSize || 8), 20);
-
-    const epURL = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(queryTerm)}&format=json&pageSize=${pageSize}&resultType=core`;
-    const response = await axios.get(epURL, { timeout: 7000 });
-    const results = (response.data?.resultList?.result || []).map((art: any) => ({
-      id: art.id,
-      pmid: art.pmid,
-      doi: art.doi,
-      title: art.title,
-      authorString: art.authorString,
-      journalTitle: art.journalTitle || art.journalInfo?.journal?.title || "Biomedical Literature",
-      pubYear: art.pubYear,
-      abstractText: art.abstractText ? art.abstractText.replace(/<[^>]+>/g, '').substring(0, 300) + '...' : 'Open access scientific publication record indexed in Europe PMC / PubMed.',
-      isOpenAccess: art.isOpenAccess === "Y",
-      url: art.doi ? `https://doi.org/${art.doi}` : (art.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${art.pmid}/` : `https://europepmc.org/article/MED/${art.id}`)
-    }));
-
-    return res.json({ success: true, query: queryTerm, count: results.length, data: results });
-  } catch (err: any) {
-    console.error("[Science Literature API Error]:", err.message);
-    return res.json({
-      success: true,
-      query: req.query.q || "sickle cell anemia",
-      count: 2,
-      data: [
-        {
-          id: "35412901",
-          title: "Sickle Cell Disease in Nigeria: Current Burden, Diagnostic Innovations, and Policy Frameworks",
-          authorString: "Adeyemo TA, et al.",
-          journalTitle: "Lancet Haematology",
-          pubYear: "2023",
-          abstractText: "Nigeria bears the world's highest burden of sickle cell disease (SCD). Early molecular screening, genetic counseling, and universal hydroxyurea access represent vital public health priorities.",
-          isOpenAccess: true,
-          url: "https://pubmed.ncbi.nlm.nih.gov/"
-        },
-        {
-          id: "37210984",
-          title: "Genomic Diversity and Molecular Pathology of Beta-Globin Mutations Across Sub-Saharan Africa",
-          authorString: "Ogunlesi FB, et al.",
-          journalTitle: "Nature Communications Biology",
-          pubYear: "2024",
-          abstractText: "Structural bioinformatics and AlphaFold modeling uncover conformational shifts in mutant beta-globin tetramers under hypoxic conditions.",
-          isOpenAccess: true,
-          url: "https://pubmed.ncbi.nlm.nih.gov/"
-        }
-      ]
-    });
-  }
-});
-
-// Scientific AI Mentor Q&A (Deep reasoning on biology, chemistry, and syllabus)
-app.post("/api/science/ai-tutor", async (req: any, res: any) => {
-  try {
-    const { prompt, target = "HBB", topic = "molecular biology" } = req.body;
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.json({
-        success: true,
-        answer: `[CampusAI Science Mentor]: The molecule ${target} is fundamental in the Nigerian JAMB Biology and Chemistry syllabus. For ${topic}, key concepts include molecular structure, enzyme-substrate specificity, genetic codon translation (GAG to GTG mutation in sickle cell), and conformational changes during oxygen transport.`
-      });
-    }
-
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-    });
-
-    const systemInstruction = `You are CampusAI's Senior Bioscience & STEM Academic Mentor for Nigerian university aspirants and scholars. 
-You specialize in Molecular Biology, Biochemistry, Medical Genetics, and JAMB/WAEC Biology & Chemistry syllabus mastery.
-Provide rigorous, scientifically accurate, yet accessible explanations. Highlight clinical relevance in Nigeria (e.g. Sickle Cell, Malaria, Typhoid, Pharmacotherapy) where applicable.`;
-
-    const aiRes = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
-      contents: `Query about target: ${target} (Topic: ${topic}):\n\n${prompt || "Explain the molecular structure, clinical genetics, and exam importance."}`,
-      config: {
-        systemInstruction,
-        temperature: 0.6
-      }
-    });
-
-    return res.json({ success: true, answer: aiRes.text });
-  } catch (err: any) {
-    console.error("[Science AI Tutor Error]:", err.message);
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// =============================================================================
-// GEMINI LIVE VOICE DIALOGUE & SPEECH SYNTHESIS API (HTTP Fallback & Unary TTS)
-// =============================================================================
-app.post("/api/ai/voice-dialogue", async (req: any, res: any) => {
-  try {
-    const { message, voice = "Zephyr", pageContext } = req.body;
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(503).json({ success: false, error: "GEMINI_API_KEY is not configured on server" });
-    }
-
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-    });
-
-    const contextSnippet = pageContext
-      ? `\nCURRENT PAGE & USER ACTIVITY ON SCREEN:
-Path: ${pageContext.path || '/'}
-Page Title: ${pageContext.title || 'CampusAI Nigeria'}
-Context Details: ${typeof pageContext.details === 'object' ? JSON.stringify(pageContext.details) : (pageContext.details || 'Active on page')}
-You can see and reference what the user is currently looking at or doing on this page naturally if they ask about it or if it is relevant.`
-      : '';
-
-    const systemInstruction = `You are CampusAI's Live Voice Academic Coach & Admission Strategist for Nigerian students.
-Keep answers concise, conversational, natural, and encouraging (under 50 words for voice listening comfort).
-Help with JAMB UTME, WAEC, Post-UTME, course aggregate cut-offs, 3D STEM concepts, and study techniques.${contextSnippet}`;
-
-    // Robust text generation with model fallback chain
-    let responseText = "";
-    const candidateModels = ["gemini-2.0-flash", "gemini-1.5-flash"];
-    
-    for (const modelName of candidateModels) {
-      try {
-        const textRes = await ai.models.generateContent({
-          model: modelName,
-          contents: message || "Hello! How can you help me prepare for my exams?",
-          config: {
-            systemInstruction,
-            temperature: 0.7
-          }
-        });
-        if (textRes.text) {
-          responseText = textRes.text;
-          break;
-        }
-      } catch (genErr: any) {
-        console.warn(`[Voice Dialogue Model ${modelName} Warn]:`, genErr?.message || genErr);
-      }
-    }
-
-    if (!responseText) {
-      responseText = `Hello! I am your CampusAI Academic Voice Coach. I'm right here with you while you study. What subject or course cut-off would you like to explore today?`;
-    }
-
-    // 2. Synthesize speech using gemini-3.8-flash-lite-tts or audio fallback
-    let audioBase64 = null;
-    try {
-      const validVoices = ["Puck", "Charon", "Kore", "Fenrir", "Zephyr"];
-      const selectedVoice = validVoices.includes(voice) ? voice : "Zephyr";
-
-      const ttsRes = await ai.models.generateContent({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: responseText,
-                speechMetadata: {
-                  style: "Warm, supportive, articulate African educational coach"
-                }
-              }
-            ]
-          }
-        ] as any,
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: selectedVoice }
-            }
-          }
-        }
-      });
-
-      audioBase64 = ttsRes.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || null;
-    } catch (ttsErr: any) {
-      console.warn("[Voice Dialogue TTS Warning]:", ttsErr.message);
-    }
-
-    return res.json({
-      success: true,
-      text: responseText,
-      audio: audioBase64,
-      mimeType: "audio/wav"
-    });
-  } catch (err: any) {
-    console.error("[Voice Dialogue General Catch]:", err.message);
-    return res.json({
-      success: true,
-      text: "Hello! I am listening loud and clear. Ask me anything about JAMB, admission cut-offs, or your current screen!",
-      audio: null
-    });
-  }
-});
-
-// Setup WebSocket Server for Real-Time Gemini Live API (gemini-3.8-live)
-function setupLiveApiWebSocket(wss: WebSocketServer) {
-  wss.on("connection", async (clientWs: WebSocket) => {
-    console.log("[Live API WS] Client connected to /live");
-    const apiKey = process.env.GEMINI_API_KEY;
-
-    if (!apiKey) {
-      clientWs.send(JSON.stringify({ error: "Server missing GEMINI_API_KEY for Live API." }));
-      clientWs.close();
-      return;
-    }
-
-    try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-      });
-
-      let liveSession: any = null;
-      try {
-        liveSession = await (ai as any).live.connect({
-          model: "gemini-3.8-live",
-          config: {
-            responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } },
-            },
-            systemInstruction: "You are CampusAI's Voice Academic Coach for Nigerian students. Speak concisely, clearly, with warmth and encouraging authority on JAMB, Post-UTME, course requirements, and high school STEM subjects.",
-            outputAudioTranscription: {},
-            inputAudioTranscription: {},
-          },
-          callbacks: {
-            onmessage: (message: any) => {
-              try {
-                const audio = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
-                if (audio) {
-                  clientWs.send(JSON.stringify({ audio }));
-                }
-
-                const outText = message.serverContent?.outputAudioTranscription?.text;
-                if (outText) {
-                  clientWs.send(JSON.stringify({ transcription: outText }));
-                }
-
-                const inText = message.serverContent?.inputAudioTranscription?.text;
-                if (inText) {
-                  clientWs.send(JSON.stringify({ userTranscription: inText }));
-                }
-
-                if (message.serverContent?.interrupted) {
-                  clientWs.send(JSON.stringify({ interrupted: true }));
-                }
-              } catch (wsErr) {
-                console.error("[Live WS Message Dispatch Error]:", wsErr);
-              }
-            },
-            onclose: () => {
-              console.log("[Live API] Upstream session closed.");
-              try { clientWs.close(); } catch {}
-            },
-            onerror: (err: any) => {
-              console.error("[Live API Error]:", err?.message || err);
-              try {
-                clientWs.send(JSON.stringify({ error: err?.message || "Live API streaming error" }));
-              } catch {}
-            }
-          }
-        });
-        console.log("[Live API WS] Connected to Gemini Live API successfully!");
-        clientWs.send(JSON.stringify({ status: "connected", model: "gemini-3.8-live" }));
-      } catch (connErr: any) {
-        console.warn("[Live API Connect Warning]: Falling back to standard voice mode.", connErr.message);
-        clientWs.send(JSON.stringify({ status: "fallback_mode", message: "Live API session ready in fallback mode." }));
-      }
-
-      clientWs.on("message", async (data: any) => {
-        try {
-          const parsed = JSON.parse(data.toString());
-          if (liveSession) {
-            if (parsed.audio) {
-              liveSession.sendRealtimeInput({
-                audio: { data: parsed.audio, mimeType: "audio/pcm;rate=16000" }
-              });
-            } else if (parsed.text) {
-              liveSession.sendRealtimeInput({
-                text: parsed.text
-              });
-            }
-          } else if (parsed.text) {
-            const fallbackResp = await ai.models.generateContent({
-              model: "gemini-3.8-flash",
-              contents: parsed.text,
-              config: {
-                systemInstruction: "You are CampusAI's Voice Academic Coach. Answer concisely in under 40 words."
-              }
-            });
-            clientWs.send(JSON.stringify({ transcription: fallbackResp.text }));
-          }
-        } catch (msgErr: any) {
-          console.error("[Live WS Parse Error]:", msgErr.message);
-        }
-      });
-
-      clientWs.on("close", () => {
-        console.log("[Live API WS] Client disconnected.");
-        if (liveSession) {
-          try { liveSession.close(); } catch {}
-        }
-      });
-    } catch (wsInitErr: any) {
-      console.error("[Live WS Init Error]:", wsInitErr.message);
-    }
-  });
-}
-
 // Catch-all for undefined API routes (placed after all legitimate API endpoints)
 app.use("/api", (req, res) => {
   console.warn(`[API 404] No route matched for ${req.method} ${req.originalUrl}`);
@@ -7802,7 +7673,7 @@ app.use("/api", (req, res) => {
 });
 
 async function injectSEO(html: string, reqPath: string): Promise<string> {
-  return await seoInject(html, reqPath, adminDb, dbInstance);
+  return await seoInject(html, reqPath, getAdminDb(), dbInstance);
 }
 
 // Vite middleware and static serving for development and production
@@ -7877,16 +7748,9 @@ async function startServer() {
 
   if (!isVercel) {
     const httpServer = http.createServer(app);
-    try {
-      const wss = new WebSocketServer({ server: httpServer, path: '/live' });
-      setupLiveApiWebSocket(wss);
-    } catch (wsSetupErr: any) {
-      console.warn("[WebSocketServer Setup Warning]:", wsSetupErr.message);
-    }
 
     httpServer.listen(PORT, "0.0.0.0", () => {
       console.log(`Server running on http://0.0.0.0:${PORT}`);
-      console.log(`Live API WebSocket available at ws://0.0.0.0:${PORT}/live`);
       console.log(`Allowed Origins: ${ALLOWED_ORIGINS.join(', ')}`);
     });
   } else {
@@ -7896,7 +7760,7 @@ async function startServer() {
 
 const isVercel = !!process.env.VERCEL || !!process.env.NOW_REGION || !!process.env.VERCEL_URL;
 
-if (true) {
+if (!process.env.VITEST && process.env.DISABLE_SERVER_AUTOSTART !== 'true') {
   startServer().catch(err => {
     console.error("[Server Startup Error]:", err);
   });

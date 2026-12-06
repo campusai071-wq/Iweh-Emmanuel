@@ -5,6 +5,15 @@ export type UniversityCategory = 'All' | 'Federal' | 'State' | 'Private' | 'JAMB
 
 export type OLevelGrade = 'A1' | 'B2' | 'B3' | 'C4' | 'C5' | 'C6' | 'D7' | 'E8' | 'F9';
 
+export interface ScoringSystem {
+  hasJamb: boolean;
+  hasPostUtme: boolean;
+  hasOLevel: boolean;
+  explanation: string;
+  formula?: string;
+  postUtmeMax?: number;
+}
+
 export interface NewsItem {
   id: string;
   slug?: string;

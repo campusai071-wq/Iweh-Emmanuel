@@ -119,10 +119,12 @@ const Dashboard: React.FC<DashboardProps> = ({
             </div>
             <div>
               <p className="text-xs font-black text-slate-900 dark:text-white uppercase tracking-wider">
-                {user?.is_premium ? 'Scholar Pack Active' : 'Pre-Admission Toolkit Active'}
+                {user?.is_premium || (user?.scholarCredits || 0) > 0 ? 'Scholar Pack Active' : 'Pre-Admission Toolkit Active'}
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                {user?.is_premium ? 'Unlimited AI Strategist calculations and past questions.' : 'Free tier enabled. Calculate aggregates and practice CBT questions.'}
+                {user?.is_premium || (user?.scholarCredits || 0) > 0
+                  ? `${user?.scholarCredits || 0} Premium AI report credit${(user?.scholarCredits || 0) === 1 ? '' : 's'} active + unlimited rule-based calculations & CBT.`
+                  : 'Unlimited aggregate & rule-based checks + 1 free AI admission analysis daily.'}
               </p>
             </div>
           </div>

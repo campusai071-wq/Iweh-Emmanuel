@@ -1,5 +1,5 @@
 import { getApiUrl } from './utils';
-import { ADMIN_TOKEN } from '../lib/adminAuth';
+import { getAuthHeaders } from '../lib/authHeaders';
 
 export const INDEXNOW_HOST = 'campusai.com.ng';
 // Keep key references for backward compatibility with components
@@ -32,13 +32,9 @@ export async function submitToIndexNow(urls: string[]): Promise<{ success: boole
 
   try {
     const apiUrl = getApiUrl('/api/indexnow');
-    const headers: Record<string, string> = {
+    const headers = await getAuthHeaders({
       'Content-Type': 'application/json'
-    };
-
-    if (ADMIN_TOKEN) {
-      headers['x-admin-token'] = ADMIN_TOKEN;
-    }
+    });
 
     const response = await fetch(apiUrl, {
       method: 'POST',

@@ -15,8 +15,9 @@ import { jsPDF } from 'jspdf';
 import { collection, doc, getDoc, setDoc, updateDoc, deleteDoc, getDocs, query, where, limit as fsLimit } from 'firebase/firestore';
 import { db } from '../services/firebaseConfig';
 import { FormulaSheet } from './FormulaSheet';
-import { PdfStore } from './PdfStore';
+import { DiscussionHub } from './DiscussionHub';
 import { trackResultSaved, trackCbtSessionStarted } from '../services/analytics';
+import { getAuthHeaders } from '../lib/authHeaders';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -81,9 +82,7 @@ import {
   Play,
   ShieldCheck,
   History,
-  X,
-  Radio,
-  Dna
+  X
 } from 'lucide-react';
 
 import institutionsTree from '../data/institutionsTree.json';
@@ -1787,9 +1786,10 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
         other: 'Other Issue'
       };
 
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/cbt/report-question', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           questionId: q.id,
           subject: subjectKey,
@@ -3469,7 +3469,7 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                     <span className="text-xs text-indigo-300">Targeting 2026/2027 Admissions</span>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 pt-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
                     {/* 1. Aggregate Calculator */}
                     <div 
                       onClick={() => navigate('/calculator')}
@@ -3487,24 +3487,7 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                       </span>
                     </div>
 
-                    {/* 2. 3D STEM Lab */}
-                    <div 
-                      onClick={() => navigate('/3d-lab')}
-                      className="p-4 rounded-2xl bg-white/5 hover:bg-white/10 border border-white/10 hover:border-cyan-400/50 transition cursor-pointer group"
-                    >
-                      <div className="flex items-center space-x-2 text-cyan-400 mb-1.5">
-                        <Sparkles size={18} />
-                        <h4 className="font-bold text-xs text-white group-hover:text-cyan-300 transition">3D Visual Science Lab</h4>
-                      </div>
-                      <p className="text-[11px] text-slate-300 leading-relaxed">
-                        Dissect interactive 3D apparatus, heart anatomy, plant cells, and AC generators to master theoretical weak points.
-                      </p>
-                      <span className="text-[10px] text-cyan-400 font-bold mt-2.5 inline-block group-hover:translate-x-1 transition">
-                        Explore 3D Models &rarr;
-                      </span>
-                    </div>
-
-                    {/* 3. Syllabus Explorer */}
+                    {/* 2. Syllabus Explorer */}
                     <div 
                       onClick={() => navigate('/syllabus-explorer')}
                       className="p-4 rounded-2xl bg-white/5 hover:bg-white/10 border border-white/10 hover:border-amber-400/50 transition cursor-pointer group"
@@ -4551,28 +4534,6 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                   <MessageSquare size={14} />
                   Discussion Hub
                 </button>
-                <a
-                  href="/3d-lab"
-                  className="px-3.5 py-2 rounded-xl transition-all whitespace-nowrap flex items-center gap-1.5 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 font-bold text-xs"
-                >
-                  <Sparkles size={13} className="text-indigo-600" />
-                  3D STEM Lab
-                </a>
-                <a
-                  href="/bioscience-hub"
-                  className="px-3.5 py-2 rounded-xl transition-all whitespace-nowrap flex items-center gap-1.5 text-cyan-700 bg-cyan-50 hover:bg-cyan-100 border border-cyan-200 font-bold text-xs"
-                >
-                  <Dna size={13} className="text-cyan-600" />
-                  Bioscience Hub
-                </a>
-                <button
-                  type="button"
-                  onClick={() => window.dispatchEvent(new Event('campusai_open_voice_coach'))}
-                  className="px-3.5 py-2 rounded-xl transition-all whitespace-nowrap flex items-center gap-1.5 text-emerald-800 bg-emerald-100/80 hover:bg-emerald-200 border border-emerald-300 font-black text-xs shadow-xs"
-                >
-                  <Radio size={13} className="text-emerald-700 animate-pulse" />
-                  Live Voice Coach
-                </button>
               </div>
             </div>
 
@@ -4790,11 +4751,10 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
 
             {studyTab === 'discussions' && (
               <div className="bg-white dark:bg-gray-900 rounded-3xl border border-slate-200 dark:border-gray-800 shadow-sm overflow-hidden min-h-[600px]">
-                <PdfStore 
+                <DiscussionHub 
                   user={user} 
                   onLoginRequest={onLoginRequest || (() => {})} 
                   embedded={true} 
-                  initialTab="discussions" 
                 />
               </div>
             )}
@@ -4874,11 +4834,10 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
         {activeTab === 'discussions' && (
           <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full space-y-6">
             <div className="bg-white dark:bg-gray-900 rounded-3xl border border-slate-200 dark:border-gray-800 shadow-sm overflow-hidden min-h-[600px]">
-              <PdfStore 
+              <DiscussionHub 
                 user={user} 
                 onLoginRequest={onLoginRequest || (() => {})} 
                 embedded={true} 
-                initialTab="discussions" 
               />
             </div>
           </div>

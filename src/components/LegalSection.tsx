@@ -34,7 +34,7 @@ const LegalSection: React.FC<LegalSectionProps> = ({ type }) => {
           title: '2. Data Accuracy & Interactive Simulators',
           icon: Globe,
           color: 'text-cyan-500',
-          text: 'While our Strategist Nodes, Target Systems, and CBT test engines utilize verified institutional blueprints, values and randomized question sets returned are high-probability simulation models. CampusAI accepts no liability for actual admissions decisions. Candidates can utilize the PDF Store to upload and store verified admission guides and result slips.'
+          text: 'While our Strategist Nodes, Target Systems, and CBT test engines utilize verified institutional blueprints, values and randomized question sets returned are high-probability simulation models. CampusAI accepts no liability for actual admissions decisions.'
         },
         {
           title: '3. Service Access & Quota Limits',
@@ -64,25 +64,19 @@ const LegalSection: React.FC<LegalSectionProps> = ({ type }) => {
           text: 'We collect and process grade scores, JAMB target goals, monthly progression metrics, and calculated aggregate results. Your credentials are fully protected. No individual target scores or experimental grade sequences are shared publicly.'
         },
         {
-          title: '2. Map Coordinates & Center Finding',
-          icon: Globe,
-          color: 'text-emerald-500',
-          text: 'CBT center routing coordinates are handled client-side using temporary browser memory or encrypted SSL tunnels. They are never kept on our persistent server databases.'
-        },
-        {
-          title: '3. Institutional Subscription Alerts',
+          title: '2. Institutional Subscription Alerts',
           icon: FileText,
           color: 'text-blue-400',
           text: 'By opting in to "Subscribe to Post-UTME/Update Alerts," you authorize CampusAI to map your registered email to your selected target universities. We only broadcast verified admissions, registration, and Post-UTME updates; you may cancel alerts at any time.'
         },
         {
-          title: '4. Record Expungement',
+          title: '3. Record Expungement',
           icon: Scale,
           color: 'text-orange-500',
           text: 'All calculations, user profiles, target configurations, and active checklist histories can be completely and instantly expunged upon custom request by contacting support@campusai.com.ng.'
         },
         {
-          title: '5. Advertising and Third-Party Cookies',
+          title: '4. Advertising and Third-Party Cookies',
           icon: Globe,
           color: 'text-blue-500',
           text: 'We may work with third-party advertising partners, such as Google AdSense, to serve ads on our platform. These partners may use cookies or web beacons to collect information about your visits to our site and other sites to provide advertisements about goods and services that may be of interest to you. You can manage or disable cookie preferences directly through your browser settings.'

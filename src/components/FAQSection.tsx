@@ -26,11 +26,6 @@ const faqs: FAQItem[] = [
     answer: "Our CBT Simulator features an advanced randomization and shuffling engine coupled with high-temperature AI fallback generation. This ensures that every time you start a practice test, questions and options are thoroughly shuffled so you never encounter identical question sequences across attempts."
   },
   {
-    category: 'General',
-    question: "How does the PDF Store & Document Vault work?",
-    answer: "The CampusAI PDF Store allows candidates to browse official JAMB syllabuses, Post-UTME past question booklets, and upload custom PDF study notes and result slips. Uploaded files are securely cached and ready for instant preview and download across your devices."
-  },
-  {
     category: 'Admission',
     question: "How do I verify and upload my O'Level results?",
     answer: (

@@ -628,19 +628,6 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       "applicationCategory": "EducationalApplication",
       "operatingSystem": "All"
     };
-  } else if (cleanPath === '/cbt-locator' || cleanPath === '/locator') {
-    title = "JAMB CBT Centres & University Campus Locator | CampusAI";
-    description = "Find accredited JAMB CBT examination centres, university campuses, and student accommodation across Nigeria with Google Maps grounded navigation search.";
-    imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("CBT Centre Locator")}&category=${encodeURIComponent("Navigation")}`;
-    jsonLd = {
-      "@context": "https://schema.org",
-      "@type": "WebApplication",
-      "name": "JAMB CBT Center & Campus Locator",
-      "url": canonical,
-      "description": description,
-      "applicationCategory": "EducationalApplication",
-      "operatingSystem": "All"
-    };
   } else if (cleanPath === '/admissions') {
     title = "2026 Admissions Knowledge Base & Requirements | CampusAI";
     description = "Explore official JAMB 2026 course requirements, UTME subject combinations, O'Level credits, and institution-specific special admission considerations.";
@@ -649,19 +636,6 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       "@context": "https://schema.org",
       "@type": "WebApplication",
       "name": "2026 Admissions Knowledge Base",
-      "url": canonical,
-      "description": description,
-      "applicationCategory": "EducationalApplication",
-      "operatingSystem": "All"
-    };
-  } else if (cleanPath === '/pdf-store' || cleanPath === '/pdf') {
-    title = "Academic Past Questions & Post-UTME PDF Store | CampusAI";
-    description = "Download verified JAMB CBT past questions, Post-UTME screening past papers, syllabuses, and academic preparation PDF resources on CampusAI Nigeria.";
-    imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("PDF Store")}&category=${encodeURIComponent("Study Resources")}`;
-    jsonLd = {
-      "@context": "https://schema.org",
-      "@type": "WebApplication",
-      "name": "Academic PDF Store & Study Vault",
       "url": canonical,
       "description": description,
       "applicationCategory": "EducationalApplication",
@@ -713,14 +687,14 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       "applicationCategory": "EducationalApplication",
       "operatingSystem": "All"
     };
-  } else if (cleanPath === '/postutme' || cleanPath === '/post-utme' || cleanPath === '/result-slip' || cleanPath === '/result') {
-    title = "2026/2027 Post-UTME Screening Hub & Release Dates | CampusAI";
-    description = "Official tracking for 2026 Post-UTME registration dates, screening schedules, and merit cut-off marks for Nigerian federal and state universities.";
-    imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("Check Admissions")}&category=${encodeURIComponent("CampusAI Tools")}`;
+  } else if (cleanPath === '/result-slip' || cleanPath === '/result') {
+    title = "JAMB Original Result Slip Printing Guide & Portal | CampusAI";
+    description = "Step-by-step guidelines on how to print your original JAMB result slip from the e-Facility portal for university screening and clearance.";
+    imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("Result Slip Guide")}&category=${encodeURIComponent("CampusAI Tools")}`;
     jsonLd = {
       "@context": "https://schema.org",
-      "@type": "CollectionPage",
-      "name": "Post-UTME Release Hub 2026",
+      "@type": "WebPage",
+      "name": "JAMB Original Result Slip Guide",
       "url": canonical,
       "description": description
     };

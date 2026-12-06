@@ -13,12 +13,6 @@ test.describe('CampusAI Navigation & Routes', () => {
     await expect(page.getByText(/Admission News|Campus Updates/i).first()).toBeVisible();
   });
 
-  test('should navigate to Post-UTME Release Hub page', async ({ page }) => {
-    await page.goto('/postutme');
-    await expect(page).toHaveURL(/\/postutme/);
-    await expect(page.getByText(/Post-UTME/i).first()).toBeVisible();
-  });
-
   test('should navigate to CGPA Calculator page', async ({ page }) => {
     await page.goto('/cgpa-calculator');
     await expect(page).toHaveURL(/\/cgpa-calculator/);

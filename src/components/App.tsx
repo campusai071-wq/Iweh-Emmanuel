@@ -10,26 +10,18 @@ import SEO from './SEO';
 import { truncateCleanPlainText } from '../utils/seoSanitizer';
 import Sidebar from './Sidebar';
 import ToolsGrid from './ToolsGrid';
-import HowItWorks from './HowItWorks';
-import AdUnit from './AdUnit';
 
 // Code-split heavy secondary views & modals for faster initial load
 const NewsGrid = lazyWithRetry(() => import('./NewsGrid'));
 const NewsDetailView = lazyWithRetry(() => import('./NewsDetailView'));
 const NewsRouteResolver = lazyWithRetry(() => import('./NewsRouteResolver'));
 const Dashboard = lazyWithRetry(() => import('./Dashboard'));
-const PostUtmeReleaseHub = lazyWithRetry(() => import('./PostUtmeReleaseHub'));
 const UniversityDirectory = lazyWithRetry(() => import('./UniversityDirectory'));
 const TopRankings = lazyWithRetry(() => import('./TopRankings'));
 const SimpleCalculator = lazyWithRetry(() => import('./SimpleCalculator'));
 const CalculationStats = lazyWithRetry(() => import('./CalculationStats'));
 const CutoffCalculator = lazyWithRetry(() => import('./CutoffCalculator'));
 const CbtSimulator = lazyWithRetry(() => import('./CbtSimulator'));
-const PolicySection = lazyWithRetry(() => import('./PolicySection'));
-const FAQSection = lazyWithRetry(() => import('./FAQSection'));
-const Testimonials = lazyWithRetry(() => import('./Testimonials'));
-const InviteEarn = lazyWithRetry(() => import('./InviteEarn'));
-const RecentActivity = lazyWithRetry(() => import('./RecentActivity'));
 const AboutSection = lazyWithRetry(() => import('./AboutSection'));
 const AdminPanel = lazyWithRetry(() => import('./AdminPanel'));
 const UserSettingsModal = lazyWithRetry(() => import('./UserSettingsModal'));
@@ -67,20 +59,15 @@ const CGPACalculator = lazy(() =>
 );
 const AdvertisePage = lazyWithRetry(() => import('./AdvertisePage'));
 const PartnerNetworkPage = lazyWithRetry(() => import('./PartnerNetworkPage'));
-const CbtCenterLocator = lazyWithRetry(() => import('./CbtCenterLocator').then(m => ({ default: m.CbtCenterLocator })));
-const PdfStore = lazyWithRetry(() => import('./PdfStore').then(m => ({ default: m.PdfStore })));
-const LiveVoiceCoach = lazyWithRetry(() => import('./LiveVoiceCoach'));
-const ThreeJsLab = lazyWithRetry(() => import('./ThreeJsLab'));
-const BioscienceHub = lazyWithRetry(() => import('./BioscienceHub'));
 import { useDailyReminder } from '../hooks/useDailyReminder';
 import { useStandalone } from '../hooks/useStandalone';
 import { BrowserRouter as Router, Routes, Route, useNavigate, useParams, useLocation, Navigate } from 'react-router-dom';
 import { HelmetProvider } from 'react-helmet-async';
 import { auth } from '../services/firebaseConfig';
 import { signOut, onAuthStateChanged } from "firebase/auth";
-import { initializeUserProfile, subscribeToUserProfile, isRealUser } from '../services/userService';
+import { initializeUserProfile, subscribeToUserProfile } from '../services/userService';
 import { AdminState, NewsItem, UserRole } from '../types';
-import { MessageSquare, X, Brain, Radio } from 'lucide-react';
+import { Brain } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { slugify, triggerBrowserNotification } from '../services/utils';
 import { GoogleOneTapPrompt } from './GoogleOneTapPrompt';
@@ -264,19 +251,10 @@ const AppContent: React.FC = () => {
   const [isSupportOpen, setIsSupportOpen] = useState(false);
   const [isFeedbackOpen, setIsFeedbackOpen] = useState(false);
   const [isScholarPackOpen, setIsScholarPackOpen] = useState(false);
-  const [isVoiceCoachOpen, setIsVoiceCoachOpen] = useState(false);
   const [paymentConfig, setPaymentConfig] = useState<{ type: 'pack' | 'refill' | 'tool'; amount: number; label: string; toolId?: string } | undefined>(undefined);
   const [legalModal, setLegalModal] = useState<{ isOpen: boolean; type: 'terms' | 'privacy' | 'cookies' }>({ isOpen: false, type: 'terms' });
 
-  // Admin Auth — supports token-based login, master email, and Firebase claims
-  const [adminAuth, setAdminAuth] = useState<{ isLoggedIn: boolean; email: string | null }>(() => {
-    try {
-      const saved = sessionStorage.getItem('campusai_admin_auth');
-      return saved ? JSON.parse(saved) : { isLoggedIn: false, email: null };
-    } catch {
-      return { isLoggedIn: false, email: null };
-    }
-  });
+  // Admin Auth — backed solely by Firebase Auth custom claims or verified admin allowlist
   const { isAdmin: isAdminClaim, verifyAdminClaim, clearAdmin } = useAdminRole();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [directoryInitialCategory, setDirectoryInitialCategory] = useState<'All' | 'Federal' | 'State' | 'Private' | 'Polytechnic' | 'COE' | 'National'>('All');
@@ -291,14 +269,11 @@ const AppContent: React.FC = () => {
       const saved = localStorage.getItem('campusai_show_important_banner');
       if (saved !== null) setShowImportantBanner(saved === 'true');
     };
-    const handleOpenVoice = () => setIsVoiceCoachOpen(true);
     window.addEventListener('storage', handleConfigChange);
     window.addEventListener('campusai_config_updated', handleConfigChange);
-    window.addEventListener('campusai_open_voice_coach', handleOpenVoice);
     return () => {
       window.removeEventListener('storage', handleConfigChange);
       window.removeEventListener('campusai_config_updated', handleConfigChange);
-      window.removeEventListener('campusai_open_voice_coach', handleOpenVoice);
     };
   }, []);
 
@@ -432,14 +407,11 @@ const AppContent: React.FC = () => {
     }
   });
 
-  const isAuthorizedAdmin = 
-    user?.email === 'eiweh123@gmail.com' || 
-    adminAuth.isLoggedIn || 
-    isAdminClaim;
+  const isAuthorizedAdmin = Boolean(isAdminClaim);
 
   const adminState: AdminState = { 
     isLoggedIn: isAuthorizedAdmin, 
-    email: adminAuth.email || user?.email || null 
+    email: isAuthorizedAdmin ? (auth.currentUser?.email || user?.email || null) : null 
   };
 
   useEffect(() => {
@@ -545,7 +517,16 @@ const AppContent: React.FC = () => {
         const { getLocalProfile, isUserAdmin } = await import('../services/userService');
         const { identifyUser } = await import('../services/analytics');
         const localProfile = getLocalProfile();
-        const isAdmin = isUserAdmin(firebaseUser?.email);
+        let hasAdminClaim = false;
+        try {
+          const tokenRes = await firebaseUser.getIdTokenResult();
+          const claimRole = String(tokenRes?.claims?.['role'] || '').trim().toLowerCase();
+          hasAdminClaim =
+            claimRole === 'admin' ||
+            claimRole === 'super admin' ||
+            tokenRes?.claims?.['admin'] === true;
+        } catch {}
+        const isAdmin = Boolean(hasAdminClaim || (firebaseUser?.emailVerified && isUserAdmin(firebaseUser?.email)));
         if (localProfile && localProfile.uid === firebaseUser.uid) {
            setUser({ ...firebaseUser, ...localProfile, is_premium: isAdmin ? true : Boolean(localProfile.is_premium), role: isAdmin ? 'Super Admin' : (localProfile.role || 'Pre-Admission'), scholarCredits: isAdmin ? 100 : (localProfile.scholarCredits || 0) });
         } else {
@@ -735,8 +716,6 @@ const AppContent: React.FC = () => {
 
     if (path.startsWith('/news')) {
       setCurrentPage('news');
-    } else if (path.startsWith('/postutme')) {
-      setCurrentPage('postutme');
     } else if (path.startsWith('/calculator')) {
       setCurrentPage('calculator');
     } else if (path.startsWith('/syllabus')) {
@@ -755,8 +734,6 @@ const AppContent: React.FC = () => {
       setCurrentPage('cookies');
     } else if (path.startsWith('/jamb-caps') || path.startsWith('/caps')) {
       setCurrentPage('jamb-caps');
-    } else if (path.startsWith('/cbt-locator') || path.startsWith('/locator')) {
-      setCurrentPage('cbt-locator');
     } else if (path.startsWith('/chat') || path.startsWith('/advisor')) {
       setCurrentPage('chat');
     } else if (path.startsWith('/contact') || path.startsWith('/support')) {
@@ -830,10 +807,6 @@ const AppContent: React.FC = () => {
     } catch (e) {}
     window.dispatchEvent(new Event('campusai_clear_chat'));
     setUser(null);
-    setAdminAuth({ isLoggedIn: false, email: null });
-    try {
-      sessionStorage.removeItem('campusai_admin_auth');
-    } catch {}
     clearAdmin();
     setCurrentPage('home');
     navigate('/');
@@ -891,10 +864,6 @@ const AppContent: React.FC = () => {
       setCurrentPage('result-slip');
       navigate('/result-slip');
       window.scrollTo(0, 0);
-    } else if (p === 'pdf-store' || p === 'pdf') {
-      setCurrentPage('pdf-store');
-      navigate('/pdf-store');
-      window.scrollTo(0, 0);
     } else if (p === 'discussions' || p === 'discussion-hub' || p === 'discussion') {
       setCurrentPage('discussions');
       navigate('/discussions');
@@ -907,31 +876,13 @@ const AppContent: React.FC = () => {
       setCurrentPage('admission-summary');
       navigate('/reports/nigeria-admission-year-in-review/2026-2027');
       window.scrollTo(0, 0);
-    } else if (p === 'cbt-locator' || p === 'cbt_locator' || p === 'locator') {
-      setCurrentPage('cbt-locator');
-      navigate('/cbt-locator');
-      window.scrollTo(0, 0);
     } else if (p === 'jamb-caps' || p === 'caps' || p === 'caps-portal') {
       setCurrentPage('jamb-caps');
       navigate('/jamb-caps');
       window.scrollTo(0, 0);
-    } else if (p === 'voice-coach' || p === 'live-coach' || p === 'live-voice') {
-      setIsVoiceCoachOpen(true);
-    } else if (p === '3d-lab' || p === '3d-stem' || p === 'threejs-lab') {
-      setCurrentPage('3d-lab');
-      navigate('/3d-lab');
-      window.scrollTo(0, 0);
-    } else if (p === 'bioscience-hub' || p === 'science-hub' || p === 'bioscience') {
-      setCurrentPage('bioscience-hub');
-      navigate('/bioscience-hub');
-      window.scrollTo(0, 0);
     } else if (p === 'news') {
       setCurrentPage('news');
       navigate('/news');
-      window.scrollTo(0, 0);
-    } else if (p === 'postutme') {
-      setCurrentPage('postutme');
-      navigate('/postutme');
       window.scrollTo(0, 0);
     } else if (p === 'advertise' || p === 'advertise-with-us' || p === 'ads') {
       setCurrentPage('advertise');
@@ -1096,17 +1047,10 @@ const AppContent: React.FC = () => {
               isOpen={true} 
               onClose={() => { setCurrentPage('home'); navigate('/'); }} 
               admin={adminState} 
-              onAdminLogin={async (email: string) => {
-                const state = { isLoggedIn: true, email };
-                setAdminAuth(state);
-                try {
-                  sessionStorage.setItem('campusai_admin_auth', JSON.stringify(state));
-                } catch {}
+              onAdminLogin={async () => {
                 await verifyAdminClaim().catch(() => false);
               }} 
               onAdminLogout={() => { 
-                setAdminAuth({ isLoggedIn: false, email: null });
-                try { sessionStorage.removeItem('campusai_admin_auth'); } catch {}
                 clearAdmin(); 
                 handleLogout(); 
               }}
@@ -1135,12 +1079,6 @@ const AppContent: React.FC = () => {
                 onSignUpRequest={() => { setAuthModalMode('signup'); setIsAuthModalOpen(true); }}
                 initialTab="history"
               />
-            </div>
-          } />
-          <Route path="/cbt-locator" element={
-            <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-50 dark:bg-gray-950">
-              <SEO title="JAMB CBT Center & Campus Locator | Google Maps Grounding" description="Find accredited JAMB CBT examination centers, university campuses, and nearby student accommodation across Nigeria with Google Maps grounded location search." canonical="/cbt-locator" />
-              <CbtCenterLocator />
             </div>
           } />
           <Route path="/study-hub" element={
@@ -1180,39 +1118,6 @@ const AppContent: React.FC = () => {
             </div>
           } />
 
-          <Route path="/voice-coach" element={
-            <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-950 flex items-center justify-center p-4">
-              <SEO 
-                title="Live Voice Coach | Gemini 3.8 Real-Time Audio Tutoring" 
-                description="Speak directly with CampusAI's Live Voice Academic Coach powered by Gemini 3.8 Live API. Low-latency spoken audio coaching for JAMB and Post-UTME."
-                canonical="/voice-coach"
-              />
-              <LiveVoiceCoach isOpen={true} user={user} />
-            </div>
-          } />
-
-          <Route path="/3d-lab" element={
-            <div className="min-h-screen bg-gray-950">
-              <SEO 
-                title="CampusAI 3D STEM Lab | Interactive Procedural 3D Learning" 
-                description="Interactive 3D laboratory with Three.js: inspect DNA double helix base pairs, 4-chamber human heart anatomy, and UV-Vis spectrophotometers with PBR studio realism."
-                canonical="/3d-lab"
-              />
-              <ThreeJsLab onAskAI={(topic: string) => window.dispatchEvent(new CustomEvent('campusai_open_ai', { detail: topic }))} />
-            </div>
-          } />
-
-          <Route path="/bioscience-hub" element={
-            <div className="min-h-screen bg-slate-50">
-              <SEO 
-                title="CampusAI Bioscience Hub & Molecular Explorer | DeepMind AlphaFold & Genomics" 
-                description="Explore 3D AlphaFold protein structures with canonical pLDDT confidence scores, UniProt annotations, and biomedical literature search for sickle cell and Nigerian medical research."
-                canonical="/bioscience-hub"
-              />
-              <BioscienceHub onAskAI={(prompt: string) => window.dispatchEvent(new CustomEvent('campusai_open_ai', { detail: prompt }))} />
-            </div>
-          } />
-          
           <Route path="/calculator" element={
             <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-950">
               <SEO 
@@ -1305,111 +1210,14 @@ const AppContent: React.FC = () => {
             </div>
           } />
 
-          <Route path="/postutme" element={
-            <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-950">
-              <SEO 
-                title="2025/2026 Post-UTME Screening Hub & Release Dates"
-                description="Official tracking for 2026 Post-UTME registration dates, screening schedules, and merit cut-off marks for Nigerian federal and state universities."
-                canonical="/postutme"
-              />
-              <PostUtmeReleaseHub 
-                onCalculateChances={(schoolName: string) => {
-                    const nameLower = schoolName.toLowerCase();
-                    let slug = '';
-                    if (nameLower.includes('lagos') && !nameLower.includes('state')) slug = 'unilag';
-                    else if (nameLower.includes('lasu') || nameLower.includes('lagos state')) slug = 'lasu';
-                    else if (nameLower.includes('ibadan') || nameLower.includes(' ui')) slug = 'ui';
-                    else if (nameLower.includes('awolowo') || nameLower.includes('oau')) slug = 'oau';
-                    else if (nameLower.includes('benin') || nameLower.includes('uniben')) slug = 'uniben';
-                    else if (nameLower.includes('ilorin') || nameLower.includes('unilorin')) slug = 'unilorin';
-                    else if (nameLower.includes('nsukka') || nameLower.includes('unn') || nameLower.includes('nigeria')) slug = 'unn';
-                    else if (nameLower.includes('akure') || nameLower.includes('futa')) slug = 'futa';
-                    else if (nameLower.includes('funaab') || (nameLower.includes('agriculture') && nameLower.includes('abeokuta'))) slug = 'funaab';
-                    else if (nameLower.includes('abu') || nameLower.includes('abello')) slug = 'abu';
-
-                    if (slug) {
-                      navigate(`/${slug}-aggregate-calculator`);
-                    } else {
-                      setSelectedSchoolForChances(schoolName);
-                      navigate('/calculator');
-                    }
-                    window.scrollTo(0, 0);
-                }}
-                user={user}
-                onLoginRequest={() => navigate('/login')}
-              />
-            </div>
-          } />
-
-          <Route path="/post-utme" element={
-            <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-950">
-              <SEO 
-                title="2025/2026 Post-UTME Screening Hub & Release Dates"
-                description="Official tracking for 2026 Post-UTME registration dates, screening schedules, and merit cut-off marks for Nigerian federal and state universities."
-                canonical="/postutme"
-              />
-              <PostUtmeReleaseHub 
-                onCalculateChances={(schoolName: string) => {
-                    const nameLower = schoolName.toLowerCase();
-                    let slug = '';
-                    if (nameLower.includes('lagos') && !nameLower.includes('state')) slug = 'unilag';
-                    else if (nameLower.includes('lasu') || nameLower.includes('lagos state')) slug = 'lasu';
-                    else if (nameLower.includes('ibadan') || nameLower.includes(' ui')) slug = 'ui';
-                    else if (nameLower.includes('awolowo') || nameLower.includes('oau')) slug = 'oau';
-                    else if (nameLower.includes('benin') || nameLower.includes('uniben')) slug = 'uniben';
-                    else if (nameLower.includes('ilorin') || nameLower.includes('unilorin')) slug = 'unilorin';
-                    else if (nameLower.includes('nsukka') || nameLower.includes('unn') || nameLower.includes('nigeria')) slug = 'unn';
-                    else if (nameLower.includes('akure') || nameLower.includes('futa')) slug = 'futa';
-                    else if (nameLower.includes('funaab') || (nameLower.includes('agriculture') && nameLower.includes('abeokuta'))) slug = 'funaab';
-                    else if (nameLower.includes('abu') || nameLower.includes('abello')) slug = 'abu';
-
-                    if (slug) {
-                      navigate(`/${slug}-aggregate-calculator`);
-                    } else {
-                      setSelectedSchoolForChances(schoolName);
-                      navigate('/calculator');
-                    }
-                    window.scrollTo(0, 0);
-                }}
-                user={user}
-                onLoginRequest={() => navigate('/login')}
-              />
-            </div>
-          } />
-
           <Route path="/result-slip" element={
             <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-950">
               <SEO 
-                title="2025/2026 Post-UTME Screening Hub & Result Slip"
-                description="Official tracking for 2026 Post-UTME registration dates, screening schedules, and JAMB Original Result Slip printing."
+                title="JAMB Original Result Slip Printing Guide & Portal"
+                description="Step-by-step guidelines on how to print your original JAMB result slip from the e-Facility portal for Post-UTME screening."
                 canonical="/result-slip"
               />
-              <PostUtmeReleaseHub 
-                onCalculateChances={(schoolName: string) => {
-                    const nameLower = schoolName.toLowerCase();
-                    let slug = '';
-                    if (nameLower.includes('lagos') && !nameLower.includes('state')) slug = 'unilag';
-                    else if (nameLower.includes('lasu') || nameLower.includes('lagos state')) slug = 'lasu';
-                    else if (nameLower.includes('ibadan') || nameLower.includes(' ui')) slug = 'ui';
-                    else if (nameLower.includes('awolowo') || nameLower.includes('oau')) slug = 'oau';
-                    else if (nameLower.includes('benin') || nameLower.includes('uniben')) slug = 'uniben';
-                    else if (nameLower.includes('ilorin') || nameLower.includes('unilorin')) slug = 'unilorin';
-                    else if (nameLower.includes('nsukka') || nameLower.includes('unn') || nameLower.includes('nigeria')) slug = 'unn';
-                    else if (nameLower.includes('akure') || nameLower.includes('futa')) slug = 'futa';
-                    else if (nameLower.includes('funaab') || (nameLower.includes('agriculture') && nameLower.includes('abeokuta'))) slug = 'funaab';
-                    else if (nameLower.includes('abu') || nameLower.includes('abello')) slug = 'abu';
-                    
-                    if (slug) {
-                      navigate(`/${slug}-aggregate-calculator`);
-                    } else {
-                      setSelectedSchoolForChances(schoolName);
-                      navigate('/calculator');
-                    }
-                    window.scrollTo(0, 0);
-                }}
-                user={user}
-                onLoginRequest={() => navigate('/login')}
-              />
+              <AdmissionsExplorer initialArticleId="jamb_result_slip" />
             </div>
           } />
 
@@ -1421,12 +1229,6 @@ const AppContent: React.FC = () => {
                 canonical="/result-slip-guide"
               />
               <AdmissionsExplorer initialArticleId="jamb_result_slip" />
-            </div>
-          } />
-
-          <Route path="/pdf-store" element={
-            <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-50 dark:bg-gray-950">
-              <PdfStore user={user} onLoginRequest={() => setIsAuthModalOpen(true)} />
             </div>
           } />
 
@@ -1516,78 +1318,9 @@ const AppContent: React.FC = () => {
                       navigate('/calculator');
                     }}
                   />
-                  
-                  {/* Top Homepage Banner / Hero Billboard */}
-                  <div className="container mx-auto px-4 md:px-8 max-w-5xl my-6">
-                    <AdUnit type="leaderboard" placement="banner" />
-                  </div>
 
                   <Suspense fallback={<div className="h-40 flex items-center justify-center text-blue-500">Loading tools...</div>}>
                     <ToolsGrid />
-                  </Suspense>
-
-                  {/* Mid-Page Billboard Banner */}
-                  <div className="container mx-auto px-4 md:px-8 max-w-5xl my-8">
-                    <AdUnit type="billboard" placement="all" />
-                  </div>
-
-                  <HowItWorks />
-
-                  
-                  <div className="container mx-auto px-4 md:px-8 mt-20 max-w-lg">
-                    {user && (
-                      <>
-                        <div className="mb-12">
-                          <InviteEarn user={user} />
-                        </div>
-                        <RecentActivity userId={isRealUser(user?.uid) ? user.uid : null} />
-                      </>
-                    )}
-                  </div>
-
-                  {/* FAQ block — back to centered */}
-                  <div className="mt-24 px-4 md:px-8">
-                    <div className="text-left p-6 md:p-8 bg-blue-50/50 dark:bg-blue-900/10 border border-blue-100 dark:border-blue-900/30 rounded-[32px] max-w-2xl mx-auto space-y-3">
-                      <h3 className="text-sm md:text-base font-black text-blue-600 dark:text-cyan-400 uppercase tracking-wider flex items-center gap-2">
-                        💡 How can I calculate my 2026 university aggregate score?
-                      </h3>
-                      <p className="text-xs md:text-sm text-gray-600 dark:text-gray-300 font-medium leading-relaxed">
-                        To calculate your aggregate score for the 2026 admission cycle, use the CampusAI.ng predictive engine. Our system automatically applies the latest institutional formulas for Nigerian universities—including the 50/50 JAMB-to-Post-UTME ratio, O'Level point grading, and ELDS (Educationally Less Developed States) quota criteria—while ensuring your results comply with the current 150-score national minimum threshold. You can also use our Custom Formula Mode to manually define your own aggregate percentage ratio if your institution's formula isn't listed.
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* TOP RANKINGS SECTION */}
-                  <Suspense fallback={<div className="py-12 text-center text-gray-400">Loading Rankings...</div>}>
-                    <TopRankings onSelectUni={(slug: string) => {
-                      setCurrentPage('universities');
-                      navigate(`/universities/${slug}`);
-                    }} />
-                  </Suspense>
-
-                  {/* INSTITUTIONAL PORTAL DIRECTORY */}
-                  <Suspense fallback={<div className="py-12 text-center text-gray-400">Loading Portal Directory...</div>}>
-                    <UniversityDirectory 
-                      isPremium={user?.is_premium} 
-                      onUpgrade={() => setIsScholarPackOpen(true)} 
-                      initialCategory={directoryInitialCategory}
-                    />
-
-                  </Suspense>
-
-                  {/* POLICIES SECTION */}
-                  <Suspense fallback={<div className="py-12 text-center text-gray-400">Loading Policies...</div>}>
-                    <PolicySection />
-                  </Suspense>
-
-                  {/* TESTIMONIALS SECTION */}
-                  <Suspense fallback={<div className="py-12 text-center text-gray-400">Loading Testimonials...</div>}>
-                    <Testimonials />
-                  </Suspense>
-
-                  {/* FAQ SECTION */}
-                  <Suspense fallback={<div className="py-12 text-center text-gray-400">Loading FAQ...</div>}>
-                    <FAQSection />
                   </Suspense>
                 </>
               )}
@@ -1605,17 +1338,10 @@ const AppContent: React.FC = () => {
                     isOpen={true} 
                     onClose={() => setCurrentPage('home')} 
                     admin={adminState} 
-                    onAdminLogin={async (email: string) => {
-                      const state = { isLoggedIn: true, email };
-                      setAdminAuth(state);
-                      try {
-                        sessionStorage.setItem('campusai_admin_auth', JSON.stringify(state));
-                      } catch {}
+                    onAdminLogin={async () => {
                       await verifyAdminClaim().catch(() => false);
                     }} 
                     onAdminLogout={() => { 
-                      setAdminAuth({ isLoggedIn: false, email: null });
-                      try { sessionStorage.removeItem('campusai_admin_auth'); } catch {}
                       clearAdmin(); 
                       handleLogout(); 
                     }}
@@ -1626,25 +1352,6 @@ const AppContent: React.FC = () => {
             </>
           } />
           
-          <Route path="/postutme" element={
-            <div className="pt-8 min-h-screen bg-gray-950">
-              <SEO 
-                title="2025/2026 Post-UTME Hub | Registration & Schedules" 
-                description="Official tracking for 2026 Post-UTME registration dates, exam schedules, and merit cut-off marks for Nigerian federal and state universities."
-                canonical="/postutme"
-              />
-              <PostUtmeReleaseHub 
-                user={user} 
-                onLoginRequest={() => navigate('/login')}
-                onCalculateChances={(schoolName: string) => {
-                  setSelectedSchoolForChances(schoolName);
-                  setCurrentPage('home');
-                  navigate('/');
-                }}
-              />
-            </div>
-          } />
-
           <Route path="/admission-checklist" element={
             <>
               <SEO 
@@ -1769,22 +1476,6 @@ const AppContent: React.FC = () => {
         </Suspense>
       </main>
 
-      {/* WHATSAPP STICKY FLOATING BUTTON */}
-      {!isAdminPage && (
-        <div className="fixed bottom-20 right-3.5 sm:right-6 sm:bottom-20 z-[120] flex items-center">
-          <a 
-            href="https://whatsapp.com/channel/0029VbD6bCD1NCraoIlpD218"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="bg-emerald-600 hover:bg-emerald-500 text-white p-2.5 sm:p-3 rounded-full shadow-lg flex items-center gap-2 hover:scale-105 active:scale-95 transition-all border border-emerald-400/30 opacity-95 hover:opacity-100"
-            title="Join WhatsApp Updates Channel"
-          >
-            <MessageSquare size={16} className="sm:w-5 sm:h-5" />
-            <span className="hidden sm:inline text-[10px] font-black uppercase tracking-wider pr-1">WhatsApp Channel</span>
-          </a>
-        </div>
-      )}
-
 
 
       {!isAdminPage && (
@@ -1821,53 +1512,27 @@ const AppContent: React.FC = () => {
         <ScholarPackModal isOpen={isScholarPackOpen} onClose={() => setIsScholarPackOpen(false)} user={user} paymentConfig={paymentConfig} />
         <LegalModal isOpen={legalModal.isOpen} type={legalModal.type} onClose={() => setLegalModal({ ...legalModal, isOpen: false })} />
         <FeedbackModal isOpen={isFeedbackOpen} onClose={() => setIsFeedbackOpen(false)} user={user} />
-        {/* Floating Ask AI & Live Voice Buttons */}
-        {!isAdminPage && (
+        {/* Floating Ask AI Button */}
+        {!isAdminPage && currentPage !== 'chat' && (
           <div className="fixed bottom-20 left-3.5 md:left-8 md:bottom-8 z-[150] flex flex-col space-y-2.5">
-            {/* Live Voice Coach Call Button */}
+            {/* Consult Text AI Advisor */}
             <button
-              onClick={() => setIsVoiceCoachOpen(true)}
-              className="relative bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white p-3 md:p-3.5 rounded-full shadow-2xl flex items-center justify-center hover:scale-105 active:scale-95 transition-all cursor-pointer border border-emerald-400/30 group"
-              title="Launch Live Voice Coach (Gemini Live)"
+              id="campusai-floating-chat-bubble"
+              onClick={() => {
+                setCurrentPage('chat');
+                navigate('/chat');
+                window.scrollTo(0, 0);
+              }}
+              className="relative bg-gradient-to-r from-blue-600 via-indigo-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white p-3 md:p-3.5 rounded-full shadow-2xl flex items-center justify-center hover:scale-105 active:scale-95 transition-all cursor-pointer border border-blue-500/20 group"
+              title="Consult AI Admissions Advisor"
             >
-              <Radio size={20} className="md:w-5 md:h-5 text-white" />
-              <span className="max-w-0 overflow-hidden group-hover:max-w-xs group-hover:ml-2 font-bold uppercase text-[10px] tracking-wider transition-all duration-300 whitespace-nowrap">
-                Live Voice
+              <Brain size={20} className="md:w-5 md:h-5 group-hover:rotate-12 transition-transform duration-300" />
+              <span className="max-w-0 overflow-hidden group-hover:max-w-xs group-hover:ml-2 font-black uppercase text-[10px] tracking-widest transition-all duration-300 whitespace-nowrap">
+                Ask AI
               </span>
             </button>
-
-            {/* Consult Text AI Advisor */}
-            {currentPage !== 'chat' && (
-              <button
-                id="campusai-floating-chat-bubble"
-                onClick={() => {
-                  setCurrentPage('chat');
-                  navigate('/chat');
-                  window.scrollTo(0, 0);
-                }}
-                className="relative bg-gradient-to-r from-blue-600 via-indigo-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white p-3 md:p-3.5 rounded-full shadow-2xl flex items-center justify-center hover:scale-105 active:scale-95 transition-all cursor-pointer border border-blue-500/20 group"
-                title="Consult AI Admissions Advisor"
-              >
-                <Brain size={20} className="md:w-5 md:h-5 group-hover:rotate-12 transition-transform duration-300" />
-                <span className="max-w-0 overflow-hidden group-hover:max-w-xs group-hover:ml-2 font-black uppercase text-[10px] tracking-widest transition-all duration-300 whitespace-nowrap">
-                  Ask AI
-                </span>
-              </button>
-            )}
           </div>
         )}
-
-        {/* Global Live Voice Coach (Background-capable with page awareness) */}
-        <LiveVoiceCoach
-          isOpen={isVoiceCoachOpen}
-          onClose={() => setIsVoiceCoachOpen(false)}
-          user={user}
-          pageContext={{
-            path: location.pathname,
-            title: document.title || 'CampusAI Nigeria',
-            details: `Active page: ${currentPage}, Path: ${location.pathname}`
-          }}
-        />
         {/* Contextual Academic & Campus News Rail across all pages */}
         <ContextualNewsRail onReadArticle={openArticle} />
 

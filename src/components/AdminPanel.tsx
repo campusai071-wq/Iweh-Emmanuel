@@ -32,13 +32,15 @@ import {
 import { fetchRecentUsers, getTotalUserCount, updateUserProfile, FREE_USER_LIMIT } from '../services/userService';
 import { admissionsService } from '../services/admissionsService';
 import { fetchLiveNews, getUniversityScoringSystem, getAPIKeysSummary, APIKeySummaryItem } from '../services/geminiService';
-import { auth, db } from '../services/firebaseConfig';
+import { auth, db, googleProvider } from '../services/firebaseConfig';
+import { signInWithPopup } from 'firebase/auth';
 import { collection, getDocs } from 'firebase/firestore';
 import { getApiUrl, compressImage } from '../services/utils';
 import { SystemHealthStatus } from './SystemHealthStatus';
 import { submitToIndexNow, INDEXNOW_KEY, INDEXNOW_KEY_LOCATION } from '../services/indexNowService';
 import NewsDetailView from './NewsDetailView';
-import { ADMIN_TOKEN } from '../lib/adminAuth';
+import { getAuthHeaders } from '../lib/authHeaders';
+import { useAdminRole } from '../contexts/AdminContext';
 import PredictionDetailsModal from './PredictionDetailsModal';
 import { AdminAdsAndPartners } from './AdminAdsAndPartners';
 import CalculationStats from './CalculationStats';
@@ -155,7 +157,7 @@ interface AdminPanelProps {
 const AdminPanel: React.FC<AdminPanelProps> = ({
   isOpen, onClose, admin, onAdminLogin, onAdminLogout,
 }) => {
-  const SECRET_TOKEN = ADMIN_TOKEN;
+  const { verifyAdminClaim } = useAdminRole();
 
   // ── Tab ─────────────────────────────────────────────────────────────────────
   const [activeTab, setActiveTab] = useState<AdminTab>('analytics');
@@ -209,7 +211,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   // ── Auth state ──────────────────────────────────────────────────────────────
-  const [loginToken, setLoginToken] = useState('');
+  const [isAuthenticatingAdmin, setIsAuthenticatingAdmin] = useState(false);
   const [authFailed, setAuthFailed]   = useState(false);
   const [selectedUserForPredictions, setSelectedUserForPredictions] = useState<any>(null);
 
@@ -415,21 +417,21 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       alert("Please enter both subject and HTML content.");
       return;
     }
-    const testEmail = prompt("Enter email address to send test email to:", "eiweh123@gmail.com");
+    const testEmail = prompt("Enter email address to send test email to:", admin.email || auth.currentUser?.email || "");
     if (!testEmail || !testEmail.trim() || !testEmail.includes('@')) return;
 
     setIsSendingEmails(true);
     setEmailSendResult(null);
 
     try {
+      const headers = await getAuthHeaders();
       const res = await axios.post('/api/admin/send-email', {
-        token: SECRET_TOKEN,
         recipients: [testEmail.trim()],
         subject: `[TEST] ${emailSubject}`,
         htmlContent: emailHtmlContent,
         apiKey: resendApiKey.trim() || undefined,
         senderEmail: resendFromEmail.trim() || undefined,
-      });
+      }, { headers });
 
       if (res.data.success) {
         setEmailSendResult({ success: true, sentCount: 1, total: 1 });
@@ -493,14 +495,14 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       setIsSendingEmails(true);
       setEmailSendResult(null);
 
+      const headers = await getAuthHeaders();
       const res = await axios.post('/api/admin/send-email', {
-        token: SECRET_TOKEN,
         recipients: recipientsList,
         subject: emailSubject,
         htmlContent: emailHtmlContent,
         apiKey: resendApiKey.trim() || undefined,
         senderEmail: resendFromEmail.trim() || undefined,
-      });
+      }, { headers });
 
       if (res.data.success) {
         setEmailSendResult({ success: true, sentCount: res.data.sentCount, total: res.data.total });
@@ -722,7 +724,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     setIsFirecrawlTesting(true);
     setFirecrawlTestResult(null);
     try {
-      const res = await axios.post(getApiUrl('/api/firecrawl/scrape'), { url: firecrawlTestUrl.trim() });
+      const headers = await getAuthHeaders();
+      const res = await axios.post(getApiUrl('/api/firecrawl/scrape'), { url: firecrawlTestUrl.trim() }, { headers });
       setFirecrawlTestResult(res.data);
     } catch (e: any) {
       setFirecrawlTestResult({ success: false, error: e.response?.data?.error || e.message });
@@ -804,12 +807,11 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     setIsProcessingMonitor(true);
     setManualMonitorStatus(null);
     try {
+      const headers = await getAuthHeaders();
       const scrapeRes = await axios.post(getApiUrl('/api/firecrawl/scrape'), {
         url: manualMonitorUrl.trim(),
         formats: ['markdown']
-      }, {
-        headers: { 'x-admin-token': SECRET_TOKEN }
-      });
+      }, { headers });
 
       if (!scrapeRes.data?.success || !scrapeRes.data?.data) {
         throw new Error(scrapeRes.data?.error || "Failed to scrape URL with Firecrawl");
@@ -825,7 +827,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
           markdown,
           url: manualMonitorUrl.trim()
         }
-      });
+      }, { headers });
 
       if (webhookRes.data?.success) {
         setManualMonitorStatus(`✅ Success: ${webhookRes.data.message || 'Article processed & published!'}`);
@@ -1029,10 +1031,11 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     try {
       await resetTrafficStats();
       try {
+        const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
         await fetch('/api/admin/recalibrate-traffic-and-users', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: admin.email, resetToReal: true })
+          headers,
+          body: JSON.stringify({ resetToReal: true })
         });
       } catch {}
       await loadAnalyticsData();
@@ -1309,7 +1312,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleSyncLiveNews = async () => {
     setIsContentLoading(true);
     try {
-      const liveData = await fetchLiveNews('eiweh123@gmail.com');
+      const liveData = await fetchLiveNews();
       if (liveData?.length) {
         // AI Synced news starts as pending (defaultLiveStatus = false)
         await archiveNewsItems(liveData, false);
@@ -1378,7 +1381,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     setAiGeneratedPost(null);
     setAiSources([]);
     try {
-      const response = await axios.post(getApiUrl('/api/admin/generate-blog-post'), { query: aiBlogQuery });
+      const headers = await getAuthHeaders();
+      const response = await axios.post(getApiUrl('/api/admin/generate-blog-post'), { query: aiBlogQuery }, { headers });
       if (response.data && response.data.success) {
         setAiGeneratedPost(response.data.post);
         setAiSources(response.data.sources || []);
@@ -1434,6 +1438,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     setIsFirecrawlRunning(true);
     setFirecrawlResult(null);
     try {
+      const headers = await getAuthHeaders();
       const response = await axios.post(
         getApiUrl('/api/admin/firecrawl-research'),
         {
@@ -1441,11 +1446,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
           customPrompt: firecrawlCustomPrompt.trim() || undefined,
           autoPublish: firecrawlAutoPublish
         },
-        {
-          headers: {
-            'x-admin-token': SECRET_TOKEN
-          }
-        }
+        { headers }
       );
 
       if (response.data && response.data.success) {
@@ -1688,25 +1689,6 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     });
   }, [mergedToolItems, toolFilter, toolSearch]);
 
-  // ── Auth fail screen ──────────────────────────────────────────────────────────
-  if (authFailed) {
-    return (
-      <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/90 backdrop-blur-xl p-6">
-        <div className="text-center space-y-4">
-          <ShieldAlert size={64} className="text-red-500 mx-auto" />
-          <h2 className="text-2xl font-black text-white uppercase tracking-tighter">Authentication Failed</h2>
-          <p className="text-xs text-gray-400 uppercase tracking-widest font-black">Invalid Security Key</p>
-          <button
-            onClick={() => { setAuthFailed(false); onAdminLogout(); onClose(); }}
-            className="px-8 py-3 bg-white text-black rounded-xl font-black uppercase text-xs"
-          >
-            Reset & Exit
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   if (!isOpen) return null;
 
   // ── Analytics computation (memoised inline) ───────────────────────────────────
@@ -1813,43 +1795,80 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                 <p className="text-xs text-slate-400 mt-1 font-medium">CampusAI Architecture & Master Control Console</p>
               </div>
 
-              <form
-                onSubmit={e => {
-                  e.preventDefault();
-                  if (loginToken === SECRET_TOKEN) {
-                    onAdminLogin(auth.currentUser?.email || 'eiweh123@gmail.com');
-                  } else {
-                    setAuthFailed(true);
-                  }
-                }}
-                className="space-y-4"
-              >
-                <div className="space-y-2 text-left">
-                  <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
-                    <Key size={12} className="text-red-400" /> Security Architect Token
-                  </label>
-                  <input
-                    type="password"
-                    value={loginToken}
-                    onChange={e => { setLoginToken(e.target.value); setAuthFailed(false); }}
-                    placeholder="••••••••••••••••"
-                    autoFocus
-                    className="w-full bg-slate-950/90 border border-slate-800 focus:border-red-500 p-4 rounded-2xl text-center font-mono text-white text-base tracking-widest outline-none transition-all focus:ring-4 focus:ring-red-500/20"
-                  />
-                  {authFailed && (
-                    <p className="text-xs text-red-400 font-bold text-center mt-2 flex items-center justify-center gap-1">
-                      <AlertTriangle size={14} /> Invalid authentication token. Access denied.
-                    </p>
-                  )}
-                </div>
+              <div className="space-y-4">
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  {auth.currentUser?.email
+                    ? `Signed in as ${auth.currentUser.email}. Verify your Firebase administrator clearance to access this console.`
+                    : 'Sign in with your authorized Firebase Administrator Google account to continue.'}
+                </p>
+
+                {authFailed && (
+                  <p className="text-xs text-red-400 font-bold text-center flex items-center justify-center gap-1">
+                    <AlertTriangle size={14} /> This account does not have verified administrator privileges.
+                  </p>
+                )}
 
                 <button
-                  type="submit"
-                  className="w-full py-4 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 active:scale-[0.98] text-white rounded-2xl font-black uppercase text-xs tracking-widest shadow-xl shadow-red-600/25 transition-all flex items-center justify-center gap-2"
+                  type="button"
+                  disabled={isAuthenticatingAdmin}
+                  onClick={async () => {
+                    setIsAuthenticatingAdmin(true);
+                    setAuthFailed(false);
+                    try {
+                      let currentUser = auth.currentUser;
+                      if (!currentUser) {
+                        const cred = await signInWithPopup(auth, googleProvider);
+                        currentUser = cred.user;
+                      }
+                      const authorized = await verifyAdminClaim();
+                      if (authorized && currentUser?.email) {
+                        onAdminLogin(currentUser.email);
+                      } else {
+                        setAuthFailed(true);
+                      }
+                    } catch {
+                      setAuthFailed(true);
+                    } finally {
+                      setIsAuthenticatingAdmin(false);
+                    }
+                  }}
+                  className="w-full py-4 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 active:scale-[0.98] disabled:opacity-60 text-white rounded-2xl font-black uppercase text-xs tracking-widest shadow-xl shadow-red-600/25 transition-all flex items-center justify-center gap-2"
                 >
-                  <ShieldCheck size={16} /> Authenticate Access
+                  {isAuthenticatingAdmin ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={16} />}
+                  {isAuthenticatingAdmin
+                    ? 'Verifying Firebase Clearance...'
+                    : auth.currentUser
+                      ? 'Verify Administrator Session'
+                      : 'Sign In with Google Admin'}
                 </button>
-              </form>
+
+                {auth.currentUser && (
+                  <button
+                    type="button"
+                    disabled={isAuthenticatingAdmin}
+                    onClick={async () => {
+                      setIsAuthenticatingAdmin(true);
+                      setAuthFailed(false);
+                      try {
+                        const cred = await signInWithPopup(auth, googleProvider);
+                        const authorized = await verifyAdminClaim();
+                        if (authorized && cred.user?.email) {
+                          onAdminLogin(cred.user.email);
+                        } else {
+                          setAuthFailed(true);
+                        }
+                      } catch {
+                        setAuthFailed(true);
+                      } finally {
+                        setIsAuthenticatingAdmin(false);
+                      }
+                    }}
+                    className="w-full py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-2xl font-bold text-xs uppercase tracking-wider transition-all"
+                  >
+                    Switch Google Account
+                  </button>
+                )}
+              </div>
 
               <div className="pt-2 border-t border-slate-800/80">
                 <button
@@ -3353,7 +3372,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                     </div>
                   </div>
 
-                  <SystemHealthStatus token={SECRET_TOKEN} />
+                  <SystemHealthStatus />
 
                   <div className="p-6 bg-gray-50 dark:bg-gray-900 rounded-3xl space-y-6">
                     <h3 className="text-xs font-black uppercase tracking-widest text-gray-400 flex items-center gap-2">
@@ -4624,7 +4643,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           <ImageIcon size={18} /> Link Preview Pictures Manager
                         </h3>
                         <p className="text-xs text-gray-600 dark:text-slate-300 mt-1 max-w-2xl">
-                          Upload custom preview pictures for all app pages & tool links (Calculators, Dashboard, Login, Syllabus, Post-UTME Hub, Directory, etc.). These pictures are rendered on tool cards and OpenGraph social share cards.
+                          Upload custom preview pictures for all app pages & tool links (Calculators, Dashboard, Login, Syllabus, Directory, etc.). These pictures are rendered on tool cards and OpenGraph social share cards.
                         </p>
                       </div>
                       <button
