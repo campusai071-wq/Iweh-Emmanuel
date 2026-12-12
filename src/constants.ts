@@ -1,4 +1,4 @@
-import { NewsItem } from './types';
+import type { NewsItem } from './types';
 
 export const ADMISSION_DATES = {
   JAMB_REG_START: '2026-01-26T08:00:00',

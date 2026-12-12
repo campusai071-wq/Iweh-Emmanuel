@@ -722,10 +722,16 @@ export const runAIWithFallback = async (
         }
       }
       
+      const status = error?.response?.status;
       const msg = errorDetail.toLowerCase();
       const isNetwork = msg.includes('network error') || msg.includes('econrefused') || msg.includes('failed to fetch') || msg.includes('net::err') || msg.includes('err_connection');
       if (isNetwork) {
         console.warn(`Network error connecting to API server. Stopping key rotation.`);
+        break;
+      }
+
+      if (status === 500 || status === 502 || status === 403) {
+        console.error(`Backend AI proxy returned HTTP ${status}. Stopping redundant retries.`);
         break;
       }
 

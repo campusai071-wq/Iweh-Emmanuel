@@ -172,6 +172,10 @@ const LoginPage: React.FC<LoginPageProps> = ({ user, onSuccess }) => {
         errMsg = "This email is already registered. Please sign in instead.";
       } else if (err.code === 'auth/weak-password') {
         errMsg = "Password should be at least 6 characters long.";
+      } else if (err.code === 'auth/permission-denied-on-the-service') {
+        errMsg = "Authentication service blocked (403): Enable Identity Toolkit API and allow this API key/domain in Google Cloud Console.";
+      } else if (err.code === 'auth/unauthorized-domain') {
+        errMsg = "This domain is not authorized for Firebase Authentication. Add it in Firebase Console → Authentication → Settings → Authorized domains.";
       }
       setError(errMsg);
     } finally {
@@ -223,10 +227,14 @@ const LoginPage: React.FC<LoginPageProps> = ({ user, onSuccess }) => {
       console.error("Google Auth Failure:", err);
 
       const isPopupBlocked = err.code === 'auth/popup-blocked' || err.message?.includes('popup-blocked');
-      if (isPopupBlocked) {
+      if (err.code === 'auth/permission-denied-on-the-service') {
+        setError("Google Sign-In blocked (403): Identity Toolkit API access is denied for this Firebase API key or domain. Check API key restrictions in Google Cloud Console.");
+      } else if (err.code === 'auth/unauthorized-domain') {
+        setError("This domain is not authorized in Firebase Auth. Add this domain under Firebase Console → Authentication → Settings → Authorized domains.");
+      } else if (isPopupBlocked) {
         setError("Your browser blocked the popup. Click below to open CampusAI in a new tab to complete Google Sign-In.");
       } else {
-        setError(`Google Authentication failed: ${err.message || 'Unknown error'}. Try opening in a new browser tab.`);
+        setError(`Google Authentication failed: ${err.message || 'Unknown error'}`);
       }
     }
   };

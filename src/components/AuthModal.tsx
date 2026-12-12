@@ -156,7 +156,13 @@ const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onSuccess, initi
         }
       }
     } catch (err: any) {
-      setError(err.message || "An authentication protocol error occurred.");
+      if (err.code === 'auth/permission-denied-on-the-service') {
+        setError("Authentication service blocked (403): Enable Identity Toolkit API and check API key restrictions in Google Cloud Console.");
+      } else if (err.code === 'auth/unauthorized-domain') {
+        setError("Domain not authorized in Firebase Authentication. Add this domain in Firebase Console → Authentication → Settings.");
+      } else {
+        setError(err.message || "An authentication protocol error occurred.");
+      }
     } finally {
       setIsLoading(false);
     }
@@ -214,12 +220,20 @@ const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onSuccess, initi
       
       const isPopupBlocked = err.code === 'auth/popup-blocked' || err.message?.includes('popup-blocked') || err.message?.includes('popupBlocked');
       
-      if (isPopupBlocked) {
+      if (err.code === 'auth/permission-denied-on-the-service') {
+        setError(
+          "Google Sign-In blocked (403): Identity Toolkit API access is denied for this Firebase API key or domain. Check API key restrictions in Google Cloud Console."
+        );
+      } else if (err.code === 'auth/unauthorized-domain') {
+        setError(
+          "This domain is not authorized in Firebase Auth. Add this domain under Firebase Console → Authentication → Settings → Authorized domains."
+        );
+      } else if (isPopupBlocked) {
         setError(
           "Popup Blocked: Your browser blocked the authentication popup. Please click below to open CampusAI in a new tab to complete sign-in, or enable popups in your browser settings."
         );
       } else {
-        setError(`Synchronization Failed: ${err.message || 'Unknown protocol error'}. TIP: Try opening this app in a new tab to bypass iframe sandbox restrictions.`);
+        setError(`Synchronization Failed: ${err.message || 'Unknown protocol error'}.`);
       }
     }
   };

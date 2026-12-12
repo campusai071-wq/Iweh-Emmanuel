@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 import {
   initializeApp as sdkInitializeApp,
   getApps as sdkGetApps,
@@ -157,9 +158,17 @@ export function extractBearerToken(req: any): string | null {
   return token.length > 0 ? token : null;
 }
 
-export function loadFirebaseAppletConfig(cwd: string = process.cwd()): FirebaseAdminConfig {
+export function loadFirebaseAppletConfig(cwd?: string): FirebaseAdminConfig {
   try {
-    const configPath = path.resolve(cwd, "firebase-applet-config.json");
+    const resolvedCwd = cwd ?? process.cwd();
+    let configPath = path.resolve(resolvedCwd, "firebase-applet-config.json");
+    if (!fs.existsSync(configPath) && cwd === undefined) {
+      const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+      const relativeFallback = path.resolve(moduleDir, "../firebase-applet-config.json");
+      if (fs.existsSync(relativeFallback)) {
+        configPath = relativeFallback;
+      }
+    }
     if (!fs.existsSync(configPath)) return {};
     const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
     return {

@@ -1,7 +1,6 @@
 import { Request, Response } from 'express';
 import axios from 'axios';
 import { handleOgImageRequest, generateOgImageSvg } from './ogImage.js';
-import { Resvg } from '@resvg/resvg-js';
 import { MOCK_NEWS } from '../src/constants.js';
 
 // Memory cache for proxied or generated article images (max 100 items)
@@ -152,6 +151,7 @@ export async function handleArticleImageRequest(req: Request, res: Response, adm
 
     // 4. Generate dynamic branded OpenGraph PNG card for this article
     try {
+      const { Resvg } = await import('@resvg/resvg-js');
       const svgContent = generateOgImageSvg(title, category, date);
       const resvg = new Resvg(svgContent, {
         fitTo: { mode: 'width', value: 1200 },

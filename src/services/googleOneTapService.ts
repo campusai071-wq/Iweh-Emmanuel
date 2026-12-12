@@ -151,15 +151,7 @@ export const initGoogleOneTap = (options: OneTapOptions = {}) => {
         isInitialized = true;
       }
 
-      window.google.accounts.id.prompt((notification) => {
-        if (notification.isNotDisplayed()) {
-          console.debug("[GoogleOneTap] Prompt not displayed:", notification.getNotDisplayedReason());
-        } else if (notification.isSkippedMoment()) {
-          console.debug("[GoogleOneTap] Prompt skipped:", notification.getSkippedReason());
-        } else if (notification.isDismissedMoment()) {
-          console.debug("[GoogleOneTap] Prompt dismissed:", notification.getDismissedReason());
-        }
-      });
+      window.google.accounts.id.prompt();
     } catch (e) {
       console.warn("[GoogleOneTap] Initialization error:", e);
     }

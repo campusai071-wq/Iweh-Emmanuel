@@ -11,7 +11,11 @@ import {
 } from '../utils/cbtStorage';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { jsPDF } from 'jspdf';
+import {
+  downloadPerformancePdfReport,
+  PdfCbtResultSection,
+  PdfSubjectRow
+} from '../services/pdfReportService';
 import { collection, doc, getDoc, setDoc, updateDoc, deleteDoc, getDocs, query, where, limit as fsLimit } from 'firebase/firestore';
 import { db } from '../services/firebaseConfig';
 import { FormulaSheet } from './FormulaSheet';
@@ -783,6 +787,166 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
     } catch (err) {
       console.error('[CBT] Failed to delete CBT record from Firestore:', err);
     }
+  };
+
+  const handleDownloadCurrentCbtPdf = () => {
+    const rawTotal = calculateScore();
+    const acc = totalQuestions > 0 ? Math.round((rawTotal / totalQuestions) * 100) : 0;
+
+    let cbtSection: PdfCbtResultSection;
+    if (instantScoreReport) {
+      cbtSection = {
+        title: activeWeeklySchedule?.title || `${examType.toUpperCase()} CBT Mock Examination`,
+        examType: examType.toUpperCase(),
+        testMode: testMode === 'full' ? 'Timed Full Simulation' : 'Practice Drill',
+        completedAt: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+        score: instantScoreReport.utmeScaledScore,
+        maxScore: examType === 'post_utme' ? 100 : 400,
+        totalRawScore: instantScoreReport.totalRawScore,
+        totalQuestions: instantScoreReport.totalQuestions,
+        totalAttempted: instantScoreReport.totalAttempted,
+        accuracy: instantScoreReport.accuracy,
+        timeElapsedSeconds: instantScoreReport.timeElapsedSeconds,
+        secondsPerQuestion: instantScoreReport.secondsPerQuestion,
+        paceVerdict: instantScoreReport.paceVerdict,
+        readinessTier: instantScoreReport.readinessTier,
+        targetScore: instantScoreReport.targetScore,
+        targetGap: instantScoreReport.targetGap,
+        trendDeltaFromPrevious: instantScoreReport.trendDeltaFromPrevious,
+        subjectBreakdown: instantScoreReport.subjectBreakdown.map((sub) => ({
+          subjectLabel: sub.subjectLabel,
+          rawScore: sub.rawScore,
+          totalQuestions: sub.totalQuestions,
+          scaledScore: sub.scaledScore,
+          accuracy: sub.accuracy,
+        })),
+        strongestTopics: instantScoreReport.strongestTopics,
+        weakestTopics: instantScoreReport.weakestTopics,
+      };
+    } else {
+      const subjectRows: PdfSubjectRow[] = selectedSubjects.map((subKey) => {
+        const pool = questionsBySubject[subKey] || [];
+        const ans = answersBySubject[subKey] || {};
+        const subRaw = pool.filter((q) => isAnswerCorrect(q, ans[q.id])).length;
+        const scaled = pool.length > 0 ? Math.round((subRaw / pool.length) * 100) : 0;
+        const label = SUBJECT_OPTIONS.find((s) => s.key === subKey)?.label || subKey;
+        return {
+          subjectLabel: label,
+          rawScore: subRaw,
+          totalQuestions: pool.length,
+          scaledScore: scaled,
+          accuracy: scaled,
+        };
+      });
+      const scaledTotal =
+        examType === 'post_utme'
+          ? acc
+          : Math.round(subjectRows.reduce((sum, s) => sum + s.scaledScore, 0));
+      cbtSection = {
+        title: `${examType.toUpperCase()} CBT Mock Examination`,
+        examType: examType.toUpperCase(),
+        testMode: testMode === 'full' ? 'Timed Full Simulation' : 'Practice Drill',
+        completedAt: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+        score: scaledTotal,
+        maxScore: examType === 'post_utme' ? 100 : 400,
+        totalRawScore: rawTotal,
+        totalQuestions,
+        totalAttempted,
+        accuracy: acc,
+        timeElapsedSeconds,
+        secondsPerQuestion: Math.round(timeElapsedSeconds / (totalQuestions || 1)),
+        targetScore: typeof targetScore === 'number' ? targetScore : undefined,
+        targetGap:
+          examType !== 'post_utme' && typeof targetScore === 'number'
+            ? scaledTotal - targetScore
+            : undefined,
+        subjectBreakdown: subjectRows,
+      };
+    }
+
+    downloadPerformancePdfReport({
+      userId: user?.uid || null,
+      studentName: user?.displayName,
+      studentEmail: user?.email,
+      cbtResult: cbtSection,
+    });
+
+    trackResultSaved({
+      tool_name: 'cbt_pdf_report',
+      exam_type: examType,
+      score: cbtSection.score,
+      total: cbtSection.totalQuestions,
+    });
+  };
+
+  const handleDownloadHistoryRecordPdf = (record?: CbtExamRecord) => {
+    if (!record) {
+      downloadPerformancePdfReport({
+        userId: user?.uid || null,
+        studentName: user?.displayName,
+        studentEmail: user?.email,
+      });
+      return;
+    }
+
+    const maxScore = record.examType === 'post_utme' ? 100 : 400;
+    const topics = record.topicPerformance || [];
+    const cbtSection: PdfCbtResultSection = {
+      title: `${(record.examType || 'jamb').toUpperCase()} Saved Mock Report`,
+      examType: (record.examType || 'jamb').toUpperCase(),
+      testMode: record.testMode === 'full' ? 'Timed Full Simulation' : 'Practice Drill',
+      completedAt: record.formattedDate || record.createdAt,
+      score: record.score,
+      maxScore,
+      totalRawScore: record.totalRawScore,
+      totalQuestions: record.totalQuestions,
+      accuracy: record.percentage,
+      timeElapsedSeconds: record.timeElapsedSeconds,
+      secondsPerQuestion:
+        record.totalQuestions > 0
+          ? Math.round(record.timeElapsedSeconds / record.totalQuestions)
+          : undefined,
+      subjectBreakdown: (record.subjectBreakdown || []).map((sb) => {
+        const total = Math.max(1, sb.total || 1);
+        const scaled = Math.round((sb.score / total) * 100);
+        return {
+          subjectLabel: sb.subjectLabel,
+          rawScore: sb.score,
+          totalQuestions: total,
+          scaledScore: scaled,
+          accuracy: scaled,
+        };
+      }),
+      strongestTopics: [...topics]
+        .filter((t) => t.accuracy >= 70)
+        .sort((a, b) => b.accuracy - a.accuracy)
+        .slice(0, 4),
+      weakestTopics: [...topics]
+        .filter((t) => t.accuracy < 60)
+        .sort((a, b) => a.accuracy - b.accuracy)
+        .slice(0, 4),
+    };
+
+    downloadPerformancePdfReport({
+      userId: user?.uid || null,
+      studentName: user?.displayName || record.userName,
+      studentEmail: user?.email || record.userEmail,
+      cbtResult: cbtSection,
+      recentCbtTrend: cbtHistoryList.slice(0, 6).map((h) => ({
+        label: h.formattedDate || (h.createdAt ? new Date(h.createdAt).toLocaleDateString() : 'Attempt'),
+        examType: (h.examType || 'jamb').toUpperCase(),
+        score: h.score,
+        maxScore: h.examType === 'post_utme' ? 100 : 400,
+        accuracy: h.percentage,
+      })),
+    });
+
+    trackResultSaved({
+      tool_name: 'cbt_history_pdf_report',
+      exam_type: record.examType,
+      score: record.score,
+      total: record.totalQuestions,
+    });
   };
 
   const filteredHistoryList = useMemo(() => {
@@ -3346,7 +3510,14 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={handleDownloadCurrentCbtPdf}
+                        className="px-4 py-2.5 rounded-2xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs sm:text-sm transition-all flex items-center gap-2 cursor-pointer shadow-md shadow-cyan-500/20"
+                      >
+                        <Download size={16} /> Download PDF Report
+                      </button>
                       <button
                         onClick={() => {
                           setStarted(false);
@@ -4487,16 +4658,28 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                     Review your completed JAMB UTME, WAEC SSCE, and Post-UTME mock attempts. All your scores, subject breakdowns, and timing records are permanently preserved.
                   </p>
                 </div>
-                <button
-                  onClick={() => {
-                    setActiveTab('cbt');
-                    navigate('/cbt-simulator');
-                  }}
-                  className="px-5 py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs uppercase tracking-wider rounded-2xl shadow-xl shadow-emerald-600/30 transition-all flex items-center justify-center gap-2 cursor-pointer shrink-0"
-                >
-                  <Play size={14} fill="currentColor" />
-                  <span>Start New CBT Exam</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  {cbtHistoryList.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadHistoryRecordPdf(cbtHistoryList[0])}
+                      className="px-4 py-3.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs uppercase tracking-wider rounded-2xl shadow-lg shadow-cyan-500/20 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Download size={14} />
+                      <span>Download PDF Summary</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setActiveTab('cbt');
+                      navigate('/cbt-simulator');
+                    }}
+                    className="px-5 py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs uppercase tracking-wider rounded-2xl shadow-xl shadow-emerald-600/30 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Play size={14} fill="currentColor" />
+                    <span>Start New CBT Exam</span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -4683,7 +4866,7 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-4 self-end sm:self-center">
+                        <div className="flex items-center gap-3 self-end sm:self-center">
                           <div className="text-right">
                             <div className="text-2xl sm:text-3xl font-black text-slate-900">
                               {record.score}
@@ -4695,6 +4878,14 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                               {record.percentage}% accuracy ({record.totalRawScore}/{record.totalQuestions} marks)
                             </div>
                           </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadHistoryRecordPdf(record)}
+                            className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-emerald-600 text-white text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
+                            title="Download CBT & Aggregate Summary PDF"
+                          >
+                            <Download size={13} /> PDF
+                          </button>
                           <button
                             onClick={() => handleDeleteHistoryRecord(record.id)}
                             className="p-2 text-slate-300 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-all cursor-pointer"

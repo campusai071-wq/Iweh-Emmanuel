@@ -9,6 +9,7 @@ import {
   Clock,
   Download,
   Edit3,
+  FileText,
   Flame,
   Gauge,
   PauseCircle,
@@ -46,6 +47,10 @@ import {
   WeeklyMockFormat,
   WeeklyMockSchedule,
 } from '../services/weeklyMockService';
+import {
+  downloadPerformancePdfReport,
+  mapWeeklyAttemptToPdfCbt,
+} from '../services/pdfReportService';
 
 interface SubjectOptionItem {
   key: string;
@@ -831,18 +836,42 @@ export const WeeklyMockScheduler: React.FC<WeeklyMockSchedulerProps> = ({
             </p>
           </div>
 
-          {attempts.length > 0 && (
-            <select
-              value={activeAttempt?.id || ''}
-              onChange={(e) => setSelectedAttemptId(e.target.value)}
-              className="px-3.5 py-2 rounded-xl border border-slate-300 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-emerald-500"
-            >
-              {attempts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.formattedDate} — {a.report.utmeScaledScore}/400 ({a.scheduleTitle || a.weekLabel})
-                </option>
-              ))}
-            </select>
+          {attempts.length > 0 && activeAttempt && (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={activeAttempt.id}
+                onChange={(e) => setSelectedAttemptId(e.target.value)}
+                className="px-3.5 py-2 rounded-xl border border-slate-300 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-emerald-500"
+              >
+                {attempts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.formattedDate} — {a.report.utmeScaledScore}/400 ({a.scheduleTitle || a.weekLabel})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadPerformancePdfReport({
+                    userId: user?.uid || null,
+                    studentName: user?.displayName,
+                    studentEmail: user?.email,
+                    targetUtmeScore: activeAttempt.report.targetScore,
+                    cbtResult: mapWeeklyAttemptToPdfCbt(activeAttempt),
+                    recentCbtTrend: attempts.slice(0, 6).map((a) => ({
+                      label: a.formattedDate || a.weekLabel,
+                      examType: 'Weekly UTME Mock',
+                      score: a.report.utmeScaledScore,
+                      maxScore: 400,
+                      accuracy: a.report.accuracy,
+                    })),
+                  })
+                }
+                className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-emerald-600 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
+              >
+                <FileText size={14} /> Download PDF
+              </button>
+            </div>
           )}
         </div>
 

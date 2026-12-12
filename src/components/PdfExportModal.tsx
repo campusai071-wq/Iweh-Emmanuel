@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Printer, Download, Share2, ShieldCheck, Award, FileText, Loader2, Image as ImageIcon } from 'lucide-react';
 import { formatStrategyMarkdown } from '../services/geminiService';
+import { downloadPerformancePdfReport } from '../services/pdfReportService';
 
 interface PdfExportModalProps {
   isOpen: boolean;
@@ -128,11 +129,37 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({ isOpen, onClose,
         pdf.save(cleanFileName);
       }
     } catch (error) {
-      console.error("PDF generation failed:", error);
-      handleDownloadText();
+      console.error("PDF generation failed, falling back to structured PDF generator:", error);
+      handleDownloadCombinedPdf();
     } finally {
       setIsGeneratingPdf(false);
     }
+  };
+
+  const handleDownloadCombinedPdf = () => {
+    downloadPerformancePdfReport({
+      targetInstitution: targetUni?.name,
+      targetCourse: targetCourse || courseSearch,
+      aggregateSummary: {
+        institution: targetUni?.name || 'University not specified',
+        course: targetCourse || courseSearch || 'Course not specified',
+        jambScore,
+        postUtmeScore,
+        isPostUtmePending,
+        hasPostUtme,
+        olevelPoints,
+        stateOfOrigin,
+        aggregateScore,
+        admissionProbability,
+        confidenceLevel,
+        verdict: aiResult?.verdict,
+        formulaExplanation: computedScoringSystem?.formulaExplanation,
+        recommendation: formatStrategyMarkdown(aiResult?.detailedStrategy || aiResult?.recommendation || ''),
+        olevelSubjects: subjects,
+        isProjectedEstimate: false,
+        calculatedAt: slipDate,
+      },
+    });
   };
 
   const handleDownloadImage = async () => {
@@ -491,6 +518,16 @@ Verified via CampusAI.ng (Official JAMB & University Aggregate Calculator)
                   <span className="hidden sm:inline">Save Image</span>
                 </>
               )}
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadCombinedPdf}
+              disabled={isGeneratingPdf}
+              className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-bold text-xs rounded-xl flex items-center gap-2 transition-all active:scale-95"
+              title="Download structured vector PDF combining CBT mock results & aggregate summary"
+            >
+              <Download size={14} />
+              <span className="hidden sm:inline">CBT + Aggregate PDF</span>
             </button>
             <button
               onClick={handleDownloadPdf}

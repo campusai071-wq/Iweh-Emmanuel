@@ -1,6 +1,5 @@
 import fs from "fs";
 import path from "path";
-import { jsPDF } from "jspdf";
 
 const VAULT_DIR = path.join(process.cwd(), "vault_storage", "pdfs");
 const META_FILE = path.join(process.cwd(), "vault_storage", "pdf_meta.json");
@@ -194,7 +193,7 @@ export function getAllVaultItems(): any[] {
  * ONLY when physical user PDF is not available yet.
  * Does NOT overwrite physical files on disk.
  */
-export function generateOrRecoverStudyPdf(id: string, metaInput?: any): { buffer: Buffer; meta: any } {
+export async function generateOrRecoverStudyPdf(id: string, metaInput?: any): Promise<{ buffer: Buffer; meta: any }> {
   // Check if real physical PDF is already in vault
   const existing = getPdfFromVault(id);
   if (existing && existing.buffer && existing.buffer.length > 0 && !existing.meta?.isSyntheticFallback) {
@@ -373,7 +372,8 @@ export function generateOrRecoverStudyPdf(id: string, metaInput?: any): { buffer
     ];
   }
 
-  // Generate multi-page PDF using jsPDF
+  // Generate multi-page PDF using jsPDF (lazy-loaded on demand)
+  const { jsPDF } = await import("jspdf");
   const doc = new jsPDF({
     unit: "mm",
     format: "a4",

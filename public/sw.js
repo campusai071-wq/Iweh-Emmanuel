@@ -1,18 +1,19 @@
-const CACHE_NAME = 'campusai-v3.3-fresh';
+const CACHE_NAME = 'campusai-v3.4-fresh';
 const OFFLINE_URL = '/index.html';
 
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
-  '/manifest.json',
-  'https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap'
+  '/manifest.json'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
+    caches.open(CACHE_NAME).then(async (cache) => {
       console.log('CampusAI: Shielding Core Assets...');
-      return cache.addAll(ASSETS_TO_CACHE);
+      await Promise.allSettled(
+        ASSETS_TO_CACHE.map((assetUrl) => cache.add(assetUrl))
+      );
     })
   );
   self.skipWaiting();
@@ -35,40 +36,42 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
-  
-  // Only cache http/https requests (prevents errors with chrome-extension:// etc)
+
+  // Only intercept same-origin GET requests; never intercept Google Auth, Firestore, or /api/*
+  let url;
   try {
-    const url = new URL(event.request.url);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
-    
-    // CRITICAL: NEVER cache API routes or dynamic backend telemetry in service worker
-    if (url.pathname.startsWith('/api/')) {
-      return;
-    }
+    url = new URL(event.request.url);
   } catch (e) {
     return;
   }
 
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
+
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        // Only cache successful basic responses (not opaque, not errors)
         if (response && response.status === 200 && response.type === 'basic') {
           const resClone = response.clone();
           caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, resClone);
+            cache.put(event.request, resClone).catch(() => {});
           });
         }
         return response;
       })
-      .catch(() => {
-        // Fallback to cache if network is down
-        return caches.match(event.request).then((cachedResponse) => {
-          if (cachedResponse) return cachedResponse;
-          // If the main document fails, return index.html
-          if (event.request.mode === 'navigate') {
-             return caches.match(OFFLINE_URL);
-          }
+      .catch(async () => {
+        const cachedResponse = await caches.match(event.request);
+        if (cachedResponse) return cachedResponse;
+
+        if (event.request.mode === 'navigate') {
+          const offlineResponse = await caches.match(OFFLINE_URL);
+          if (offlineResponse) return offlineResponse;
+        }
+
+        return new Response('Offline — please check your internet connection and reload.', {
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' }
         });
       })
   );

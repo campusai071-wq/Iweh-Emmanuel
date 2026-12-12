@@ -8,10 +8,11 @@ import {
   Zap, Brain, Edit3, 
   MapPin, Check, Plus, AlertCircle, ArrowUpRight,
   School, GraduationCap, ChevronRight, FileCheck,
-  Calculator, Monitor, MessageSquare
+  Calculator, Monitor, MessageSquare, Download
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import { getLocalProfile, calculateProfileCompletion } from '../services/userService';
+import { downloadPerformancePdfReport } from '../services/pdfReportService';
 import { getFUTACutoffByCourse } from '../data/futaCutoffs2026_2027';
 import { UI_CUTOFFS_2025_2026 } from '../data/uiCutoffs2025_2026';
 import { LAUTECH_CUTOFFS_2025_2026 } from '../data/lautechCutoffs2025_2026';
@@ -423,6 +424,42 @@ export const StudentCommandCenter: React.FC<StudentCommandCenterProps> = ({
     }
   };
 
+  const handleDownloadCombinedPdf = () => {
+    downloadPerformancePdfReport({
+      userId: user?.uid || null,
+      studentName: user?.displayName || profile?.displayName,
+      studentEmail: user?.email || profile?.email,
+      targetInstitution: targetUni,
+      targetCourse,
+      targetUtmeScore: Number(targetUTMEScore) || 260,
+      aggregateSummary:
+        activeTelemetry.aggregateScore !== null
+          ? {
+              institution: targetUni,
+              course: targetCourse,
+              jambScore: currentJambScore,
+              postUtmeScore: activeTelemetry.isMatching ? lastCalculation?.postUtmeScore : undefined,
+              stateOfOrigin,
+              aggregateScore: activeTelemetry.aggregateScore,
+              departmentalCutoff: activeTelemetry.cutoffText,
+              admissionProbability: activeTelemetry.isMatching
+                ? lastCalculation?.aiResult?.probability
+                : undefined,
+              confidenceLevel: activeTelemetry.isMatching
+                ? lastCalculation?.aiResult?.reliability
+                : undefined,
+              verdict: activeTelemetry.verdictText,
+              olevelSubjects: olevelGrades.map((g) => ({ name: g.subject, grade: g.grade })),
+              isProjectedEstimate: !activeTelemetry.isMatching,
+              calculatedAt:
+                activeTelemetry.isMatching && lastCalculation?.timestamp
+                  ? new Date(lastCalculation.timestamp).toLocaleDateString()
+                  : undefined,
+            }
+          : null,
+    });
+  };
+
   // Helper for formatted AI verdict badge
   const getVerdictBadge = (verdict?: string) => {
     if (!verdict) {
@@ -529,12 +566,22 @@ export const StudentCommandCenter: React.FC<StudentCommandCenterProps> = ({
               </p>
             </div>
 
-            <button
-              onClick={openSettingsModal}
-              className="px-3.5 py-2 sm:px-4 sm:py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-[11px] sm:text-xs uppercase tracking-wider rounded-lg sm:rounded-xl transition-all shadow-md shadow-blue-600/30 flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer active:scale-95 whitespace-nowrap"
-            >
-              <Edit3 size={13} /> Edit Targets & O&apos;Level
-            </button>
+            <div className="flex flex-col sm:flex-row lg:flex-col xl:flex-row gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleDownloadCombinedPdf}
+                className="px-3.5 py-2 sm:px-4 sm:py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-[11px] sm:text-xs uppercase tracking-wider rounded-lg sm:rounded-xl transition-all shadow-md shadow-emerald-500/20 flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer active:scale-95 whitespace-nowrap"
+                title="Download CBT mock results and aggregate summary as PDF"
+              >
+                <Download size={13} /> Download PDF Report
+              </button>
+              <button
+                onClick={openSettingsModal}
+                className="px-3.5 py-2 sm:px-4 sm:py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-[11px] sm:text-xs uppercase tracking-wider rounded-lg sm:rounded-xl transition-all shadow-md shadow-blue-600/30 flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer active:scale-95 whitespace-nowrap"
+              >
+                <Edit3 size={13} /> Edit Targets & O&apos;Level
+              </button>
+            </div>
           </div>
         </div>
       </div>

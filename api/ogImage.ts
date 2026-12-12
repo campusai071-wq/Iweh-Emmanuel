@@ -1,5 +1,4 @@
 import { Request, Response } from 'express';
-import { Resvg } from '@resvg/resvg-js';
 
 function escapeXml(unsafe: string): string {
   return unsafe
@@ -159,7 +158,7 @@ export function generateOgImageSvg(titleParam?: string, categoryParam?: string, 
 </svg>`;
 }
 
-export function handleOgImageRequest(req: Request, res: Response) {
+export async function handleOgImageRequest(req: Request, res: Response) {
   try {
     const title = typeof req.query.title === 'string' ? req.query.title : undefined;
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
@@ -175,6 +174,7 @@ export function handleOgImageRequest(req: Request, res: Response) {
     }
 
     // Convert SVG to PNG for WhatsApp, Facebook, Twitter, LinkedIn Open Graph previews
+    const { Resvg } = await import('@resvg/resvg-js');
     const resvg = new Resvg(svgContent, {
       fitTo: { mode: 'width', value: 1200 },
     });
@@ -188,6 +188,7 @@ export function handleOgImageRequest(req: Request, res: Response) {
   } catch (err: any) {
     console.error("[OG Image Generation Error]:", err);
     try {
+      const { Resvg } = await import('@resvg/resvg-js');
       const fallbackSvg = generateOgImageSvg("CampusAI Nigeria", "ADMISSION NEWS", "2026 SEASON");
       const resvg = new Resvg(fallbackSvg, { fitTo: { mode: 'width', value: 1200 } });
       const pngBuffer = resvg.render().asPng();

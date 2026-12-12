@@ -33,15 +33,21 @@ import {
 } from "./firebaseAdmin.js";
 import { injectSEO as seoInject, clearSeoCache } from "./seo.js";
 import { handleOgImageRequest, generateOgImageSvg } from "./ogImage.js";
-import { Resvg } from "@resvg/resvg-js";
 import { handleArticleImageRequest, clearArticleImageCache } from "./articleImage.js";
 import universityData from "../src/data/universities.js";
 import { MOCK_NEWS } from "../src/constants.js";
 import { savePdfToVault, getPdfFromVault, generateOrRecoverStudyPdf } from "./pdfVault.js";
+import { fileURLToPath } from "url";
 
 const getFirebaseAppletConfig = (): any => {
   try {
-    const configPath = path.resolve(process.cwd(), "firebase-applet-config.json");
+    let configPath = path.resolve(process.cwd(), "firebase-applet-config.json");
+    if (!fs.existsSync(configPath)) {
+      const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+      const fallbackPath = path.resolve(moduleDir, "../firebase-applet-config.json");
+      if (fs.existsSync(fallbackPath)) configPath = fallbackPath;
+    }
+    if (!fs.existsSync(configPath)) return {};
     return JSON.parse(fs.readFileSync(configPath, "utf-8"));
   } catch (e: any) {
     console.error("Failed to read firebase-applet-config.json:", e);
@@ -275,18 +281,25 @@ function slidingWindowAllow(
 }
 
 // Periodic sweep to prevent unbounded Map growth (~every 5 minutes)
-setInterval(() => {
+const rlSweepTimer = setInterval(() => {
   const now = Date.now();
   for (const [key, bucket] of rlStore.entries()) {
     bucket.timestamps = bucket.timestamps.filter(t => now - t < 60_000);
     if (bucket.timestamps.length === 0) rlStore.delete(key);
   }
 }, 5 * 60 * 1000);
+if (typeof rlSweepTimer.unref === "function") {
+  rlSweepTimer.unref();
+}
 
 function getClientIp(req: any): string {
+  const rawXff = req.headers['x-forwarded-for'];
+  const xff = Array.isArray(rawXff) ? rawXff[0] : rawXff;
+  const rawRealIp = req.headers['x-real-ip'];
+  const realIp = Array.isArray(rawRealIp) ? rawRealIp[0] : rawRealIp;
   return (
-    req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
-    req.headers['x-real-ip'] ||
+    (typeof xff === 'string' ? xff.split(',')[0]?.trim() : '') ||
+    (typeof realIp === 'string' ? realIp.trim() : '') ||
     req.socket?.remoteAddress ||
     'unknown'
   );
@@ -3810,7 +3823,7 @@ app.get("/api/pdf-store/file/:id", async (req: any, res: any) => {
 
     // 3. If not found on disk, dynamically recover study document
     console.log(`[PDF Vault] File ${id} not found on disk, generating study document...`);
-    const fallback = generateOrRecoverStudyPdf(id, {
+    const fallback = await generateOrRecoverStudyPdf(id, {
       id,
       title: requestedTitle,
       category: "Study Document"
@@ -3833,7 +3846,7 @@ app.get("/api/pdf-store/file/:id", async (req: any, res: any) => {
   } catch (err: any) {
     console.error("[PDF Vault File Retrieval Error]:", err);
     try {
-      const fallback = generateOrRecoverStudyPdf(req.params.id || "document", {
+      const fallback = await generateOrRecoverStudyPdf(req.params.id || "document", {
         title: "CampusAI Academic Past Questions & Study Guide"
       });
       res.setHeader("Content-Type", "application/pdf");
@@ -3861,7 +3874,7 @@ app.get("/api/pdf/proxy-download", async (req: any, res: any) => {
     if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {
       const cleanId = rawUrl.replace(/^\/api\/pdf-store\/file\//, "").split("?")[0];
       const vaultRes = getPdfFromVault(cleanId);
-      const finalBuffer = vaultRes?.buffer || generateOrRecoverStudyPdf(cleanId, { title: requestedTitle }).buffer;
+      const finalBuffer = vaultRes?.buffer || (await generateOrRecoverStudyPdf(cleanId, { title: requestedTitle })).buffer;
       res.setHeader("Content-Type", "application/pdf");
       res.setHeader(
         "Content-Disposition",
@@ -3891,7 +3904,7 @@ app.get("/api/pdf/proxy-download", async (req: any, res: any) => {
 
     // 4. Internal fallback if file not on disk
     console.log(`[PDF Proxy] Serving document for: ${requestedTitle}`);
-    const fallback = generateOrRecoverStudyPdf(safeFilename, { title: requestedTitle });
+    const fallback = await generateOrRecoverStudyPdf(safeFilename, { title: requestedTitle });
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader(
       "Content-Disposition",
@@ -4005,115 +4018,126 @@ Give concise, clear, and direct spoken answers suitable for a voice response (2 
 });
 
 app.post("/api/gemini", async (req: any, res: any) => {
-  const { params } = req.body;
+  try {
+    const { params } = req.body || {};
 
-  if (!isAllowedOrigin(req)) {
-    return res.status(403).json({ error: "Origin not allowed" });
-  }
-
-  let promptText = "";
-  const messages: { role: 'user' | 'assistant'; content: string }[] = [];
-  let systemInstruction: string | undefined;
-
-  let rawSystemInstruction = params?.systemInstruction || params?.config?.systemInstruction;
-  if (typeof rawSystemInstruction === "string") {
-    systemInstruction = rawSystemInstruction;
-  } else if (rawSystemInstruction?.parts) {
-    if (Array.isArray(rawSystemInstruction.parts)) {
-      systemInstruction = rawSystemInstruction.parts.map((p: any) => typeof p === 'string' ? p : (p?.text || '')).join('\n');
-    } else if (typeof rawSystemInstruction.parts === 'string') {
-      systemInstruction = rawSystemInstruction.parts;
+    if (!isAllowedOrigin(req)) {
+      return res.status(403).json({ error: "Origin not allowed" });
     }
-  } else if (rawSystemInstruction?.text) {
-    systemInstruction = rawSystemInstruction.text;
-  }
 
-  if (params && params.contents) {
-    if (typeof params.contents === "string") {
-      promptText = params.contents;
-      messages.push({ role: 'user', content: params.contents });
-    } else if (Array.isArray(params.contents)) {
-      params.contents.forEach((turn: any) => {
-        const role = turn.role === 'model' || turn.role === 'assistant' ? 'assistant' : 'user';
-        let contentText = "";
-        if (Array.isArray(turn.parts)) contentText = turn.parts.map((p: any) => p.text || "").join(" ");
-        else if (typeof turn.parts === "string") contentText = turn.parts;
-        else if (turn.text) contentText = turn.text;
-        if (contentText) {
-          messages.push({ role, content: contentText });
-          promptText += contentText + " ";
-        }
+    let promptText = "";
+    const messages: { role: 'user' | 'assistant'; content: string }[] = [];
+    let systemInstruction: string | undefined;
+
+    let rawSystemInstruction = params?.systemInstruction || params?.config?.systemInstruction;
+    if (typeof rawSystemInstruction === "string") {
+      systemInstruction = rawSystemInstruction;
+    } else if (rawSystemInstruction?.parts) {
+      if (Array.isArray(rawSystemInstruction.parts)) {
+        systemInstruction = rawSystemInstruction.parts.map((p: any) => typeof p === 'string' ? p : (p?.text || '')).join('\n');
+      } else if (typeof rawSystemInstruction.parts === 'string') {
+        systemInstruction = rawSystemInstruction.parts;
+      }
+    } else if (rawSystemInstruction?.text) {
+      systemInstruction = rawSystemInstruction.text;
+    }
+
+    if (params && params.contents) {
+      if (typeof params.contents === "string") {
+        promptText = params.contents;
+        messages.push({ role: 'user', content: params.contents });
+      } else if (Array.isArray(params.contents)) {
+        params.contents.forEach((turn: any) => {
+          const role = turn.role === 'model' || turn.role === 'assistant' ? 'assistant' : 'user';
+          let contentText = "";
+          if (Array.isArray(turn.parts)) contentText = turn.parts.map((p: any) => p.text || "").join(" ");
+          else if (typeof turn.parts === "string") contentText = turn.parts;
+          else if (turn.text) contentText = turn.text;
+          if (contentText) {
+            messages.push({ role, content: contentText });
+            promptText += contentText + " ";
+          }
+        });
+      }
+    }
+
+    const isJsonRequested = params?.generationConfig?.responseMimeType === "application/json" ||
+      params?.responseMimeType === "application/json" ||
+      (typeof params?.contents === "string" && params.contents.toLowerCase().includes("json"));
+
+    // Truncate if too long
+    let totalLength = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
+    if (totalLength > 30000) {
+      messages.forEach(m => {
+        if (m.content && m.content.length > 10000) m.content = m.content.substring(0, 10000) + "... [TRUNCATED]";
       });
     }
-  }
 
-  const isJsonRequested = params?.generationConfig?.responseMimeType === "application/json" ||
-    params?.responseMimeType === "application/json" ||
-    (typeof params?.contents === "string" && params.contents.toLowerCase().includes("json"));
-
-  // Truncate if too long
-  let totalLength = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
-  if (totalLength > 30000) {
-    messages.forEach(m => {
-      if (m.content && m.content.length > 10000) m.content = m.content.substring(0, 10000) + "... [TRUNCATED]";
+    const aiResult = await callAIWithFallback({
+      systemInstruction,
+      messages,
+      jsonMode: isJsonRequested,
+      label: 'gemini-proxy'
     });
+
+    if (aiResult) {
+      return res.json({ text: aiResult.text, candidates: [{ content: { parts: [{ text: aiResult.text }] } }], provider: aiResult.provider });
+    }
+
+    try {
+      const fallbackResponse = generateSovereignGeminiFallback(promptText, params);
+      console.log(`[API Gemini] Triggered sovereign fallback to avoid crashing the applet.`);
+      return res.json(fallbackResponse);
+    } catch (fallbackErr: any) {
+      console.log(`[API Gemini] Sovereign fallback generation itself failed:`, fallbackErr.message);
+    }
+
+    return res.status(502).json({ error: "All AI providers failed and sovereign fallback could not generate a response." });
+  } catch (err: any) {
+    console.error("[API Gemini Unexpected Error]:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Unexpected Gemini proxy error" });
   }
-
-  const aiResult = await callAIWithFallback({
-    systemInstruction,
-    messages,
-    jsonMode: isJsonRequested,
-    label: 'gemini-proxy'
-  });
-
-  if (aiResult) {
-    return res.json({ text: aiResult.text, candidates: [{ content: { parts: [{ text: aiResult.text }] } }], provider: aiResult.provider });
-  }
-
-  try {
-    const fallbackResponse = generateSovereignGeminiFallback(promptText, params);
-    console.log(`[API Gemini] Triggered sovereign fallback to avoid crashing the applet.`);
-    return res.json(fallbackResponse);
-  } catch (fallbackErr: any) {
-    console.log(`[API Gemini] Sovereign fallback generation itself failed:`, fallbackErr.message);
-  }
-
-  res.status(502).json({ error: "All AI providers failed and sovereign fallback could not generate a response." });
 });
 
 app.post("/api/ai/generate", async (req: any, res: any) => {
-  const { prompt, history = [], systemInstruction } = req.body;
-
-  if (!isAllowedOrigin(req)) {
-    return res.status(403).json({ error: "Origin not allowed" });
-  }
-
-  const messages: { role: 'user' | 'assistant'; content: string }[] = [
-    ...history.map((m: any) => ({ role: (m.role === 'model' ? 'assistant' : 'user') as 'user' | 'assistant', content: m.text })),
-    { role: 'user', content: prompt }
-  ];
-
-  let totalLength = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
-  if (totalLength > 30000) {
-    messages.forEach(m => {
-      if (m.content && m.content.length > 10000) m.content = m.content.substring(0, 10000) + "... [TRUNCATED]";
-    });
-  }
-
-  const aiResult = await callAIWithFallback({ systemInstruction, messages, label: 'ai-generate' });
-
-  if (aiResult) {
-    return res.json({ text: aiResult.text, provider: aiResult.provider });
-  }
-
   try {
-    const fallbackResponse = generateSovereignGeminiFallback(prompt, { contents: prompt, systemInstruction });
-    return res.json({ text: fallbackResponse.text, isSovereignFallback: fallbackResponse.isSovereignFallback });
-  } catch (fallbackErr: any) {
-    console.error("[API AI] Sovereign fallback failed:", fallbackErr.message);
-  }
+    const { prompt, history = [], systemInstruction } = req.body || {};
 
-  return res.status(502).json({ error: "All AI providers failed." });
+    if (!isAllowedOrigin(req)) {
+      return res.status(403).json({ error: "Origin not allowed" });
+    }
+
+    const safeHistory = Array.isArray(history) ? history : [];
+    const messages: { role: 'user' | 'assistant'; content: string }[] = [
+      ...safeHistory.map((m: any) => ({ role: (m.role === 'model' ? 'assistant' : 'user') as 'user' | 'assistant', content: m.text })),
+      { role: 'user', content: prompt || "" }
+    ];
+
+    let totalLength = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
+    if (totalLength > 30000) {
+      messages.forEach(m => {
+        if (m.content && m.content.length > 10000) m.content = m.content.substring(0, 10000) + "... [TRUNCATED]";
+      });
+    }
+
+    const aiResult = await callAIWithFallback({ systemInstruction, messages, label: 'ai-generate' });
+
+    if (aiResult) {
+      return res.json({ text: aiResult.text, provider: aiResult.provider });
+    }
+
+    try {
+      const fallbackResponse = generateSovereignGeminiFallback(prompt, { contents: prompt, systemInstruction });
+      return res.json({ text: fallbackResponse.text, isSovereignFallback: fallbackResponse.isSovereignFallback });
+    } catch (fallbackErr: any) {
+      console.error("[API AI] Sovereign fallback failed:", fallbackErr.message);
+    }
+
+    return res.status(502).json({ error: "All AI providers failed." });
+  } catch (err: any) {
+    console.error("[API AI Unexpected Error]:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Unexpected AI proxy error" });
+  }
 });
 
 app.post("/api/admin/generate-blog-post", requireAdminAuth as any, async (req: any, res: any) => {
@@ -4316,6 +4340,7 @@ app.post("/api/admin/generate-article-graphics", requireAdminAuth as any, async 
     
     let pngBuffer: Buffer;
     try {
+      const { Resvg } = await import("@resvg/resvg-js");
       const resvg = new Resvg(svg, {
         fitTo: { mode: 'width', value: 1200 }
       });
@@ -7669,6 +7694,17 @@ app.use("/api", (req, res) => {
     error: "API Route not found",
     path: req.originalUrl,
     method: req.method
+  });
+});
+
+// Global JSON error handler for /api routes
+app.use("/api", (err: any, req: any, res: any, _next: any) => {
+  console.error(`[API Unhandled Error] ${req.method} ${req.originalUrl}:`, err?.stack || err);
+  if (res.headersSent) return;
+  res.status(err?.statusCode || err?.status || 500).json({
+    success: false,
+    error: err?.message || "Internal server error",
+    requestId: req.requestId
   });
 });
 

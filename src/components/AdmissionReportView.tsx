@@ -15,6 +15,7 @@ import {
   ChevronDown,
   Crown,
   Database,
+  Download,
   ExternalLink,
   FileText,
   Info,
@@ -43,6 +44,7 @@ import {
   solveReverseTargetScore,
 } from '../utils/ruleBasedAdmissionEngine';
 import { trackResultSaved } from '../services/analytics';
+import { downloadPerformancePdfReport } from '../services/pdfReportService';
 import AdUnit from './AdUnit';
 import CalculationAnimation from './CalculationAnimation';
 import SideNewsWidget from './SideNewsWidget';
@@ -364,6 +366,43 @@ export const AdmissionReportView: React.FC<AdmissionReportViewProps> = ({
   const courseDisplayName = report?.course || targetCourse || 'Selected Programme';
   const aggScore = report?.calculation?.aggregateScore ?? 0;
 
+  const handleDownloadCombinedReport = () => {
+    if (!report) return;
+    downloadPerformancePdfReport({
+      userId: user?.uid || null,
+      studentName: user?.displayName,
+      studentEmail: user?.email,
+      targetInstitution: uniDisplayName,
+      targetCourse: courseDisplayName,
+      aggregateSummary: {
+        institution: uniDisplayName,
+        course: courseDisplayName,
+        jambScore,
+        postUtmeScore,
+        isPostUtmePending,
+        hasPostUtme: report.calculation.usesPostUtme,
+        olevelPoints: report.calculation.olevelTotalPoints,
+        stateOfOrigin,
+        aggregateScore: aggScore,
+        departmentalCutoff: report.departmentalCutoff,
+        admissionProbability: report.probability,
+        confidenceLevel: report.reliability,
+        verdict: report.verdict,
+        formulaExplanation: report.calculation.formulaExplanation,
+        recommendation: report.recommendation,
+        olevelSubjects: subjects.map((s) => ({ name: s.name, grade: s.grade })),
+        isProjectedEstimate: false,
+        calculatedAt: new Date().toLocaleDateString(),
+      },
+    });
+    trackResultSaved({
+      tool_name: 'combined_cbt_aggregate_pdf',
+      result_id: report.predictionId,
+      institution: uniDisplayName,
+      course: courseDisplayName,
+    });
+  };
+
   if (isAnalysisLoading || !report) {
     return (
       <div className="bg-white/5 border border-white/10 rounded-[28px] p-8 md:p-10 relative overflow-hidden">
@@ -499,6 +538,16 @@ export const AdmissionReportView: React.FC<AdmissionReportViewProps> = ({
                   ? ` (-${report.calculation.sittingPenalty} pts applied for 2 O'Level sittings)`
                   : ''}
               </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleDownloadCombinedReport}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl flex items-center gap-2 transition-all cursor-pointer"
+              >
+                <Download size={14} /> Download Aggregate &amp; CBT PDF
+              </button>
             </div>
           </div>
 
@@ -875,6 +924,13 @@ export const AdmissionReportView: React.FC<AdmissionReportViewProps> = ({
             className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl flex items-center gap-2 transition-all cursor-pointer"
           >
             <FileText size={15} /> Export PDF / Result Slip
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadCombinedReport}
+            className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl flex items-center gap-2 transition-all cursor-pointer"
+          >
+            <Download size={15} /> Combined CBT &amp; Aggregate PDF
           </button>
           <button
             type="button"
