@@ -10,7 +10,7 @@ interface ShareModalProps {
 const ShareModal: React.FC<ShareModalProps> = ({ isOpen, onClose }) => {
   const [isCopied, setIsCopied] = useState(false);
   const shareUrl = window.location.origin;
-  const shareText = "Campusai.com.ng - The 2026 Nigerian Admission Intelligence companion. Get real-time JAMB updates, university aggregate calculators, and AI-powered guidance. Don't fall behind!";
+  const shareText = "Campusai.com.ng - Nigeria's 2027 UTME Prep & 2026 Admission Intelligence companion. Get live weekly CBT mocks, university aggregate calculators, and AI guidance!";
 
   const handleCopy = () => {
     navigator.clipboard.writeText(`${shareText} \n\nCheck it out here: ${shareUrl}`);
@@ -66,7 +66,7 @@ const ShareModal: React.FC<ShareModalProps> = ({ isOpen, onClose }) => {
 
             <h3 className="text-2xl font-black text-gray-900 dark:text-white mb-2">Share CampusAI</h3>
             <p className="text-gray-500 dark:text-slate-300 font-medium mb-8 leading-relaxed text-sm">
-              Help your fellow scholars stay ahead of the 2026 admission curve.
+              Help your fellow scholars stay ahead of the 2026/2027 admission curve.
             </p>
 
             <div className="bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 p-6 rounded-3xl mb-8 text-left">

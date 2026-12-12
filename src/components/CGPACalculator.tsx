@@ -473,7 +473,7 @@ export const CGPACalculator: React.FC<CGPACalculatorProps> = ({ user, isPremium,
   const activeStats = calculateSemesterStats(activeSemester?.courses || []);
 
   return (
-    <section id="cgpa" className="py-16 bg-gray-50 dark:bg-gray-950 transition-colors relative overflow-hidden min-h-[85vh]">
+    <section id="cgpa" className="pt-6 pb-16 bg-gray-50 dark:bg-gray-950 transition-colors relative overflow-hidden min-h-[85vh]">
       <div className="absolute top-0 left-0 w-full h-px bg-gradient-to-r from-transparent via-purple-500/20 to-transparent"></div>
       <div className="absolute top-12 left-1/2 -translate-x-1/2 w-96 h-96 bg-purple-500/5 rounded-full blur-3xl pointer-events-none"></div>
 
@@ -485,7 +485,7 @@ export const CGPACalculator: React.FC<CGPACalculatorProps> = ({ user, isPremium,
             <div className="space-y-3">
               <div className="inline-flex items-center gap-2 px-3.5 py-1.5 bg-purple-50 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400 rounded-full text-[10px] font-black uppercase tracking-widest border border-purple-100 dark:border-purple-800">
                 <Calculator size={12} />
-                Live Academic Studio Active
+                🎄 2026/2027 Academic Studio Active
               </div>
 
               <h2 className="text-3xl md:text-5xl font-black text-gray-900 dark:text-white tracking-tight leading-tight">

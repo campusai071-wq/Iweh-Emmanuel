@@ -11,7 +11,7 @@ export default function Jamb2027HomeNotice() {
 
         <div className="relative z-10 space-y-5">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-black text-xs uppercase tracking-wider">
                 <Sparkles size={14} className="text-emerald-400 animate-pulse" /> JAMB 2027 Portal Update
               </span>
@@ -19,8 +19,8 @@ export default function Jamb2027HomeNotice() {
                 <Globe size={13} /> Home Pre-Registration Active
               </span>
             </div>
-            <span className="text-xs text-slate-400 font-semibold">
-              Official Guideline • 2027/2028 Academic Session
+            <span className="text-xs text-rose-300/90 font-semibold">
+              🎄 Holiday Early Prep • 2026/2027 Session
             </span>
           </div>
 

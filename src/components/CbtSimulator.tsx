@@ -82,7 +82,9 @@ import {
   Play,
   ShieldCheck,
   History,
-  X
+  X,
+  Calendar,
+  Gauge
 } from 'lucide-react';
 
 import institutionsTree from '../data/institutionsTree.json';
@@ -92,6 +94,14 @@ import { logUserActivity, saveCalculationAttempt, saveGlobalCbtRecord } from '..
 import { getLocalProfile, updateUserProfile, incrementCbtUsage } from '../services/userService';
 import AdUnit from './AdUnit';
 import SideNewsWidget from './SideNewsWidget';
+import WeeklyMockScheduler from './WeeklyMockScheduler';
+import {
+  computeInstantScoreAnalytics,
+  InstantScoreAnalyticsReport,
+  recordWeeklyScheduleCompletion,
+  saveWeeklyMockAttempt,
+  WeeklyMockSchedule
+} from '../services/weeklyMockService';
 
 /**
  * ---------------------------------------------------------------------------
@@ -314,7 +324,7 @@ interface CbtSimulatorProps {
   setPaymentConfig?: (config: { type: 'pack' | 'refill' | 'tool'; amount: number; label: string; toolId?: string }) => void;
   onLoginRequest?: () => void;
   onSignUpRequest?: () => void;
-  initialTab?: 'cbt' | 'history' | 'study' | 'target-system' | 'ai-advisor' | 'discussions';
+  initialTab?: 'cbt' | 'weekly-mock' | 'history' | 'study' | 'target-system' | 'ai-advisor' | 'discussions';
   initialStudyTab?: 'practice' | 'formulas' | 'novels' | 'discussions';
 }
 
@@ -323,8 +333,8 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
   const [searchParams] = useSearchParams();
   const [isGuestTrialActive, setIsGuestTrialActive] = useState(false);
 
-  // Navigation tabs: 'cbt' | 'history' | 'study' | 'target-system' | 'ai-advisor'
-  const [activeTab, setActiveTab] = useState<'cbt' | 'history' | 'study' | 'target-system' | 'ai-advisor' | 'discussions'>(initialTab);
+  // Navigation tabs: 'cbt' | 'weekly-mock' | 'history' | 'study' | 'target-system' | 'ai-advisor' | 'discussions'
+  const [activeTab, setActiveTab] = useState<'cbt' | 'weekly-mock' | 'history' | 'study' | 'target-system' | 'ai-advisor' | 'discussions'>(initialTab);
 
   useEffect(() => {
     if (initialTab) {
@@ -575,10 +585,12 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
   const [loadingExplain, setLoadingExplain] = useState<Record<string | number, boolean>>({});
   const [reviewFilter, setReviewFilter] = useState<'all' | 'incorrect' | 'correct' | 'flagged'>('all');
 
-  // ----- AI Score Analysis & Batch Verification -----
+  // ----- AI Score Analysis & Instant Analytics -----
   const [aiAnalysis, setAiAnalysis] = useState<AIScoreAnalysis | null>(null);
   const [loadingAiAnalysis, setLoadingAiAnalysis] = useState(false);
   const [batchVerifying, setBatchVerifying] = useState(false);
+  const [activeWeeklySchedule, setActiveWeeklySchedule] = useState<WeeklyMockSchedule | null>(null);
+  const [instantScoreReport, setInstantScoreReport] = useState<InstantScoreAnalyticsReport | null>(null);
 
   // ----- Question Issue Reporting -----
   const [reportingQuestion, setReportingQuestion] = useState<Question | null>(null);
@@ -1242,14 +1254,42 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
     }
   };
 
-  // Start CBT test
-  const fetchAllSubjects = async () => {
+  // Start CBT test (accepts optional overrides so scheduled weekly mocks launch without stale state)
+  const fetchAllSubjects = async (override?: {
+    subjects?: string[];
+    examType?: string;
+    testMode?: 'practice' | 'full';
+    questionsPerSubject?: number;
+    isTimed?: boolean;
+    customMinutes?: number | '';
+    schedule?: WeeklyMockSchedule | null;
+  }) => {
     if (!user) {
       if (onSignUpRequest) onSignUpRequest();
       else if (onLoginRequest) onLoginRequest();
       else navigate('/signup');
       return;
     }
+
+    const effectiveSubjects = override?.subjects && override.subjects.length > 0 ? override.subjects : selectedSubjects;
+    const effectiveExamType = override?.examType || examType;
+    const effectiveTestMode = override?.testMode || testMode;
+    const effectiveQuestionsPerSubject = override?.questionsPerSubject ?? questionsPerSubject;
+    const effectiveIsTimed = override?.isTimed !== undefined ? override.isTimed : isTimed;
+    const effectiveCustomMinutes = override?.customMinutes !== undefined ? override.customMinutes : customMinutes;
+    const effectiveSchedule = override?.schedule !== undefined ? override.schedule : null;
+
+    if (override) {
+      if (override.subjects) setSelectedSubjects(effectiveSubjects);
+      if (override.examType) setExamType(effectiveExamType);
+      if (override.testMode) setTestMode(effectiveTestMode);
+      if (override.questionsPerSubject !== undefined) setQuestionsPerSubject(effectiveQuestionsPerSubject);
+      if (override.isTimed !== undefined) setIsTimed(effectiveIsTimed);
+      if (override.customMinutes !== undefined) setCustomMinutes(effectiveCustomMinutes);
+    }
+    setActiveWeeklySchedule(effectiveSchedule);
+    setInstantScoreReport(null);
+
     isSubmittingExamRef.current = false;
     setLoading(true);
     setError('');
@@ -1269,11 +1309,11 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
       const currentExcludedIds = Array.from(sessionSeenQuestionIdsRef.current);
       const activeSessionKey = `cbt_exam_${user?.uid || 'scholar'}_${requestTimestamp}`;
 
-      for (const subjectKey of selectedSubjects) {
+      for (const subjectKey of effectiveSubjects) {
         // Respect questionsPerSubject selected by user, unless testMode is full and official standard is active
-        const limit = (testMode === 'full' && examType === 'jamb' && questionsPerSubject >= 40)
+        const limit = (effectiveTestMode === 'full' && effectiveExamType === 'jamb' && effectiveQuestionsPerSubject >= 40)
            ? (subjectKey === 'english-language' ? 60 : 40)
-           : questionsPerSubject;
+           : effectiveQuestionsPerSubject;
 
         let questionsArray: Question[] = [];
 
@@ -1283,7 +1323,7 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               subject: subjectKey,
-              examType,
+              examType: effectiveExamType,
               limit,
               fresh: true,
               timestamp: requestTimestamp,
@@ -1331,23 +1371,23 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
       }
 
       setQuestionsBySubject(results);
-      setActiveSubjectKey(selectedSubjects[0]);
+      setActiveSubjectKey(effectiveSubjects[0]);
 
       const calculatedTotalQuestions = Object.values(results).reduce((sum, arr) => sum + (arr?.length || 0), 0);
 
       let minutes = 0;
-      if (typeof customMinutes === 'number' && customMinutes > 0) {
-        minutes = customMinutes;
-      } else if (!isTimed) {
+      if (typeof effectiveCustomMinutes === 'number' && effectiveCustomMinutes > 0) {
+        minutes = effectiveCustomMinutes;
+      } else if (!effectiveIsTimed) {
         minutes = 0;
       } else {
         // Set minutes according to authentic official standards or calculated questions pacing (0.75 min/q)
-        if (testMode === 'full') {
-          if (examType === 'jamb') {
+        if (effectiveTestMode === 'full') {
+          if (effectiveExamType === 'jamb') {
             minutes = 120;
-          } else if (examType === 'waec') {
-            minutes = Math.max(60, selectedSubjects.length * 50);
-          } else if (examType === 'post_utme') {
+          } else if (effectiveExamType === 'waec') {
+            minutes = Math.max(60, effectiveSubjects.length * 50);
+          } else if (effectiveExamType === 'post_utme') {
             minutes = 45;
           } else {
             minutes = Math.max(5, Math.round(calculatedTotalQuestions * 0.75));
@@ -1357,18 +1397,18 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
         }
       }
 
-      const endTimeValue = isTimed ? Date.now() + minutes * 60 * 1000 : Date.now() + 999 * 60 * 1000;
+      const endTimeValue = effectiveIsTimed ? Date.now() + minutes * 60 * 1000 : Date.now() + 999 * 60 * 1000;
       setEndTime(endTimeValue);
-      setTimeLeft(isTimed ? minutes * 60 : 999 * 60);
+      setTimeLeft(effectiveIsTimed ? minutes * 60 : 999 * 60);
       setIsTimerRunning(true);
       setStarted(true);
 
       trackCbtInteraction({
         action: 'start',
-        exam_type: examType,
-        test_mode: testMode,
-        subject_count: selectedSubjects.length,
-        selected_subjects: selectedSubjects,
+        exam_type: effectiveExamType,
+        test_mode: effectiveTestMode,
+        subject_count: effectiveSubjects.length,
+        selected_subjects: effectiveSubjects,
         total_questions: calculatedTotalQuestions,
         user_id: user?.uid,
         user_email: user?.email,
@@ -1376,11 +1416,11 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
       });
 
       trackCbtSessionStarted({
-        exam_type: examType,
-        test_mode: testMode,
-        subject_count: selectedSubjects.length,
+        exam_type: effectiveExamType,
+        test_mode: effectiveTestMode,
+        subject_count: effectiveSubjects.length,
         total_questions: calculatedTotalQuestions,
-        timed: isTimed
+        timed: effectiveIsTimed
       });
 
       // Save shuffled question IDs and temporary session state to Firestore
@@ -1391,6 +1431,20 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleLaunchScheduledMock = async (schedule: WeeklyMockSchedule) => {
+    setActiveTab('cbt');
+    navigate('/cbt-simulator');
+    await fetchAllSubjects({
+      subjects: schedule.subjects,
+      examType: 'jamb',
+      testMode: schedule.format === 'full_utme' ? 'full' : 'practice',
+      questionsPerSubject: schedule.questionsPerSubject,
+      isTimed: true,
+      customMinutes: schedule.durationMinutes,
+      schedule
+    });
   };
 
   // Coarse 5-second interval — only updates timeLeft for submit guard / pace.
@@ -1671,7 +1725,41 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
       createdAt: new Date().toISOString(),
     };
 
+    const subjectLabelsMap: Record<string, string> = {};
+    SUBJECT_OPTIONS.forEach((s) => { subjectLabelsMap[s.key] = s.label; });
+    const verifiedAnswersMap: Record<string | number, string> = {};
+    Object.entries(explanations).forEach(([qid, exp]) => {
+      if (exp?.verifiedAnswer) verifiedAnswersMap[qid] = exp.verifiedAnswer;
+    });
+
+    const computedInstantReport = computeInstantScoreAnalytics({
+      subjects: selectedSubjects,
+      subjectLabels: subjectLabelsMap,
+      questionsBySubject,
+      answersBySubject,
+      verifiedAnswers: verifiedAnswersMap,
+      timeElapsedSeconds,
+      targetScore: activeWeeklySchedule?.targetScore || (typeof targetScore === 'number' ? targetScore : 260),
+      previousScores: progressHistory.map((p) => p.score)
+    });
+    setInstantScoreReport(computedInstantReport);
+
     await saveGlobalCbtRecord(newRecord);
+    if (activeWeeklySchedule || examType === 'jamb') {
+      try {
+        await saveWeeklyMockAttempt({
+          scheduleId: activeWeeklySchedule?.id,
+          scheduleTitle: activeWeeklySchedule?.title || (examType === 'jamb' ? '2027 UTME CBT Mock' : undefined),
+          report: computedInstantReport,
+          completedAt: newRecord.createdAt
+        }, user?.uid || null);
+        if (activeWeeklySchedule) {
+          await recordWeeklyScheduleCompletion(activeWeeklySchedule.id, computedInstantReport.utmeScaledScore, user?.uid || null);
+        }
+      } catch (weeklyErr) {
+        console.warn('[Weekly Mock] Error recording weekly attempt analytics:', weeklyErr);
+      }
+    }
     try {
       const p = getLocalProfile();
       if (p?.uid) {
@@ -2184,7 +2272,7 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
   const activeSubjectLabel = SUBJECT_OPTIONS.find((s) => s.key === activeSubjectKey)?.label || activeSubjectKey;
 
   // If user is not logged in, show Auth Guard requiring Sign Up / Login before starting exams, using study hub, AI coach, or history
-  if (!user) {
+  if (!user && activeTab !== 'weekly-mock') {
     return (
       <div className="min-h-[85vh] flex items-center justify-center bg-slate-950 px-4 py-12 relative overflow-hidden">
         {/* Background ambient glows */}
@@ -2308,6 +2396,18 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
         </button>
         <button
           onClick={() => {
+            setActiveTab('weekly-mock');
+            navigate('/weekly-mock');
+          }}
+          className={`w-16 flex flex-col items-center gap-1.5 py-3 rounded-2xl transition-all ${
+            activeTab === 'weekly-mock' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-bold' : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Calendar size={20} />
+          <span className="text-[10px] text-center leading-tight">Weekly</span>
+        </button>
+        <button
+          onClick={() => {
             setActiveTab('history');
             navigate('/cbt-history');
           }}
@@ -2370,29 +2470,38 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
 
       <div className="flex-1 flex flex-col min-w-0">
         {/* Mobile Navigation Header */}
-        <div className="sm:hidden bg-slate-900 text-white p-3 flex items-center justify-between border-b border-slate-800">
-          <div className="flex items-center gap-2">
+        <div className="sm:hidden bg-slate-900 text-white p-3 flex items-center justify-between border-b border-slate-800 gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <div className="w-8 h-8 rounded-xl bg-emerald-500 text-slate-950 font-black flex items-center justify-center text-xs">
               CBT
             </div>
-            <span className="font-extrabold text-sm tracking-tight">JAMB & WAEC Hub</span>
+            <span className="font-extrabold text-sm tracking-tight hidden xs:inline">2027 UTME Hub</span>
           </div>
-          <div className="flex bg-slate-800 p-1 rounded-xl text-xs font-bold gap-1">
+          <div className="flex bg-slate-800 p-1 rounded-xl text-[11px] font-bold gap-1 overflow-x-auto no-scrollbar">
             <button
               onClick={() => {
                 setActiveTab('cbt');
                 navigate('/cbt-simulator');
               }}
-              className={`px-2.5 py-1 rounded-lg ${activeTab === 'cbt' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap ${activeTab === 'cbt' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
             >
               Test
+            </button>
+            <button
+              onClick={() => {
+                setActiveTab('weekly-mock');
+                navigate('/weekly-mock');
+              }}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap ${activeTab === 'weekly-mock' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
+            >
+              Weekly
             </button>
             <button
               onClick={() => {
                 setActiveTab('history');
                 navigate('/cbt-history');
               }}
-              className={`px-2.5 py-1 rounded-lg ${activeTab === 'history' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap ${activeTab === 'history' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
             >
               History
             </button>
@@ -2401,7 +2510,7 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                 setActiveTab('study');
                 navigate('/study-hub');
               }}
-              className={`px-2.5 py-1 rounded-lg ${activeTab === 'study' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap ${activeTab === 'study' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
             >
               Study
             </button>
@@ -2410,7 +2519,7 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                 setActiveTab('target-system');
                 navigate('/target');
               }}
-              className={`px-2.5 py-1 rounded-lg ${activeTab === 'target-system' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap ${activeTab === 'target-system' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
             >
               Target
             </button>
@@ -2419,7 +2528,7 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                 setActiveTab('ai-advisor');
                 navigate('/ai-coach');
               }}
-              className={`px-2.5 py-1 rounded-lg ${activeTab === 'ai-advisor' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap ${activeTab === 'ai-advisor' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
             >
               AI Coach
             </button>
@@ -2428,12 +2537,30 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                 setActiveTab('discussions');
                 navigate('/discussions');
               }}
-              className={`px-2.5 py-1 rounded-lg ${activeTab === 'discussions' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
+              className={`px-2.5 py-1 rounded-lg whitespace-nowrap ${activeTab === 'discussions' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}
             >
               Discuss
             </button>
           </div>
         </div>
+
+        {/* -------------------------------------------------------------------
+            TAB: WEEKLY LIVE 2027 UTME MOCK SCHEDULER & INSTANT ANALYTICS
+           ------------------------------------------------------------------- */}
+        {activeTab === 'weekly-mock' && (
+          <WeeklyMockScheduler
+            user={user}
+            subjectOptions={SUBJECT_OPTIONS}
+            defaultTargetScore={typeof targetScore === 'number' && targetScore > 0 ? targetScore : 260}
+            onLaunchMock={handleLaunchScheduledMock}
+            onPracticeTopic={(subjectKey, topic) => {
+              setStudySubject(subjectKey);
+              setStudyTopic(topic);
+              setActiveTab('study');
+              navigate('/study-hub');
+            }}
+          />
+        )}
 
         {/* -------------------------------------------------------------------
             TAB: JAMB TARGET SYSTEM
@@ -2881,14 +3008,26 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                 )}
 
                 <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-emerald-950 text-white p-6 sm:p-8 rounded-3xl shadow-xl border border-slate-800 relative overflow-hidden">
-                  <div className="relative z-10">
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-400 text-xs font-bold uppercase tracking-wider mb-3 border border-emerald-500/30">
-                      <Sparkles size={14} /> 2027 JAMB UTME & WAEC Standard
-                    </span>
-                    <h1 className="text-2xl sm:text-3xl font-black tracking-tight">CBT Speed & Accuracy Simulator</h1>
-                    <p className="text-slate-300 text-xs sm:text-sm mt-2 max-w-xl leading-relaxed">
-                      Practice real past questions from 2000 to 2026 with authentic CBT layout, timing, calculators, and instant AI step-by-step working.
-                    </p>
+                  <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div>
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-400 text-xs font-bold uppercase tracking-wider mb-3 border border-emerald-500/30">
+                        <Sparkles size={14} /> 🎄 2027 JAMB UTME &amp; WAEC Standard
+                      </span>
+                      <h1 className="text-2xl sm:text-3xl font-black tracking-tight">CBT Speed &amp; Accuracy Simulator</h1>
+                      <p className="text-slate-300 text-xs sm:text-sm mt-2 max-w-xl leading-relaxed">
+                        Practice real past questions from 2000 to 2026 with authentic CBT layout, timing, calculators, and instant `/400` analytics.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('weekly-mock');
+                        navigate('/weekly-mock');
+                      }}
+                      className="shrink-0 px-4 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs uppercase tracking-wider shadow-lg shadow-emerald-500/20 flex items-center gap-2 cursor-pointer transition-all"
+                    >
+                      <Calendar size={15} /> Schedule Weekly Live Mock
+                    </button>
                   </div>
                 </div>
 
@@ -3135,7 +3274,7 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                   )}
 
                   <button
-                    onClick={fetchAllSubjects}
+                    onClick={() => fetchAllSubjects()}
                     disabled={loading || selectedSubjects.length === 0}
                     className="w-full py-4 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-50 text-white font-extrabold text-sm sm:text-base transition-all shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-2"
                   >
@@ -3232,6 +3371,116 @@ export default function CbtSimulator({ user, setIsScholarPackOpen, setPaymentCon
                     </div>
                   </div>
                 </div>
+
+                {/* Instant Score Analytics Panel (Computed deterministically at submission) */}
+                {instantScoreReport && (
+                  <div className="bg-white rounded-3xl border border-emerald-200 shadow-sm p-6 space-y-5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                      <div>
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-black uppercase tracking-wider">
+                          <Gauge size={12} /> Instant Score Analytics
+                        </span>
+                        <h3 className="text-lg font-black text-slate-900 mt-1">
+                          2027 UTME Readiness &amp; Subject Breakdown
+                        </h3>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStarted(false);
+                          setShowResults(false);
+                          setActiveTab('weekly-mock');
+                          navigate('/weekly-mock');
+                        }}
+                        className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+                      >
+                        <Calendar size={14} className="text-emerald-400" /> Weekly Mock Analytics
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                      <div className="p-3.5 rounded-2xl bg-slate-900 text-white">
+                        <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">UTME Projected</div>
+                        <div className="text-2xl font-black text-emerald-400 mt-0.5">
+                          {instantScoreReport.utmeScaledScore}
+                          <span className="text-xs text-slate-400 font-bold"> / 400</span>
+                        </div>
+                        <div className="text-[10px] text-slate-300 mt-0.5">{instantScoreReport.readinessTier}</div>
+                      </div>
+                      <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                        <div className="text-[10px] font-black uppercase tracking-wider text-slate-500">Target Gap</div>
+                        <div className={`text-xl font-black mt-0.5 ${instantScoreReport.targetGap >= 0 ? 'text-emerald-600' : 'text-amber-600'}`}>
+                          {instantScoreReport.targetGap >= 0 ? `+${instantScoreReport.targetGap}` : instantScoreReport.targetGap} pts
+                        </div>
+                        <div className="text-[10px] text-slate-500">Target: {instantScoreReport.targetScore}/400</div>
+                      </div>
+                      <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                        <div className="text-[10px] font-black uppercase tracking-wider text-slate-500">Question Pace</div>
+                        <div className="text-xl font-black text-slate-900 mt-0.5">{instantScoreReport.secondsPerQuestion}s / q</div>
+                        <div className={`text-[10px] font-bold ${instantScoreReport.paceVerdict === 'Needs Speed' ? 'text-rose-600' : 'text-emerald-600'}`}>
+                          {instantScoreReport.paceVerdict} vs 40s target
+                        </div>
+                      </div>
+                      <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                        <div className="text-[10px] font-black uppercase tracking-wider text-slate-500">Weekly Trend</div>
+                        <div className="text-xl font-black text-slate-900 mt-0.5">
+                          {instantScoreReport.trendDeltaFromPrevious === null
+                            ? 'First Run'
+                            : instantScoreReport.trendDeltaFromPrevious >= 0
+                            ? `+${instantScoreReport.trendDeltaFromPrevious} pts`
+                            : `${instantScoreReport.trendDeltaFromPrevious} pts`}
+                        </div>
+                        <div className="text-[10px] text-slate-500">vs prior CBT score</div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {instantScoreReport.subjectBreakdown.map((sub) => (
+                        <div key={sub.subjectKey} className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5">
+                          <div className="flex items-center justify-between text-xs font-extrabold text-slate-900">
+                            <span>{sub.subjectLabel}</span>
+                            <span>{sub.scaledScore}/100 ({sub.rawScore}/{sub.totalQuestions})</span>
+                          </div>
+                          <div className="h-2 rounded-full bg-slate-200 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                sub.scaledScore >= 70 ? 'bg-emerald-500' : sub.scaledScore >= 50 ? 'bg-amber-500' : 'bg-rose-500'
+                              }`}
+                              style={{ width: `${sub.scaledScore}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {instantScoreReport.weakestTopics.length > 0 && (
+                      <div className="p-4 rounded-2xl bg-rose-50/70 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="text-xs text-rose-900">
+                          <strong className="font-black">Top Revision Priority:</strong>{' '}
+                          {instantScoreReport.weakestTopics
+                            .slice(0, 2)
+                            .map((t) => `${t.topic} (${t.accuracy}%)`)
+                            .join(' • ')}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const topWeak = instantScoreReport.weakestTopics[0];
+                            setStudySubject(topWeak.subjectKey);
+                            setStudyTopic(topWeak.topic);
+                            setShowResults(false);
+                            setStarted(false);
+                            setActiveTab('study');
+                            navigate('/study-hub');
+                          }}
+                          className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-black uppercase tracking-wider shrink-0 cursor-pointer"
+                        >
+                          Drill Weakest Topic →
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Non-intrusive Save Results and Admission Checklist Prompt */}
                 <div className="bg-gradient-to-r from-emerald-950/60 via-slate-900/80 to-teal-950/60 p-5 sm:p-6 rounded-3xl border border-emerald-500/30 shadow-xl flex flex-col sm:flex-row items-center justify-between gap-4">

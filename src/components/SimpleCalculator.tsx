@@ -41,7 +41,7 @@ const SimpleCalculator: React.FC = () => {
   };
 
   return (
-    <div className="pt-24 min-h-screen bg-gray-50 dark:bg-gray-950 p-6">
+    <div className="pt-4 min-h-screen bg-gray-50 dark:bg-gray-950 p-6">
       <SEO title="Simple Calculator" description="Simple aggregate calculator" canonical="/calculator-simple" />
       <div className="max-w-2xl mx-auto bg-white dark:bg-gray-900 p-8 rounded-3xl shadow-xl border border-gray-100 dark:border-gray-800">
         <div className="mb-8">

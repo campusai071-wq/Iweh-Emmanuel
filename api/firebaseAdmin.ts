@@ -255,6 +255,23 @@ export function createFirebaseAdminManager(deps: FirebaseAdminManagerDeps = {}) 
       env.FIREBASE_SERVICE_ACCOUNT_KEY || env.FIREBASE_SERVICE_ACCOUNT_JSON || "";
 
     if (rawJson.trim()) {
+      const trimmedLower = rawJson.trim().toLowerCase();
+      const isPlaceholder =
+        trimmedLower === "{}" ||
+        trimmedLower.includes("your-") ||
+        trimmedLower.includes("placeholder") ||
+        trimmedLower.includes("paste_") ||
+        trimmedLower.includes("replace_") ||
+        trimmedLower.includes("service-account-key");
+
+      if (isPlaceholder) {
+        return {
+          ok: false,
+          reason: "missing_credentials",
+          error: "No Firebase Admin credentials configured in environment.",
+        };
+      }
+
       const parsed = parseServiceAccountJson(rawJson);
       if (!parsed) {
         return {

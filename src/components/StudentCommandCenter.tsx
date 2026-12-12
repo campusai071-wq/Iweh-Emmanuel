@@ -475,7 +475,7 @@ export const StudentCommandCenter: React.FC<StudentCommandCenterProps> = ({
           <div className="space-y-2.5 sm:space-y-3 max-w-2xl">
             <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 sm:px-3 sm:py-1 bg-blue-500/15 border border-blue-400/30 text-cyan-300 font-bold text-[10px] sm:text-[11px] uppercase tracking-wider rounded-full">
-                <ShieldCheck size={12} className="text-cyan-400 shrink-0" /> Admission Command Center
+                <ShieldCheck size={12} className="text-cyan-400 shrink-0" /> 2027 Cycle &amp; 2026 Intel Hub
               </span>
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 sm:px-3 sm:py-1 bg-slate-800/90 border border-slate-700 text-slate-300 font-semibold text-[10px] sm:text-[11px] rounded-full">
                 <MapPin size={11} className="text-blue-400 shrink-0" /> {stateOfOrigin}

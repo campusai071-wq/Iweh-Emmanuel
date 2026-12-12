@@ -11,6 +11,7 @@ import { truncateCleanPlainText } from '../utils/seoSanitizer';
 import Sidebar from './Sidebar';
 import ToolsGrid from './ToolsGrid';
 import Jamb2027HomeNotice from './Jamb2027HomeNotice';
+import ChristmasDecorations, { HolidayLightGarland } from './ChristmasDecorations';
 
 // Code-split heavy secondary views & modals for faster initial load
 const NewsGrid = lazyWithRetry(() => import('./NewsGrid'));
@@ -190,8 +191,8 @@ const SchoolCalculatorWrapper = ({ user, setIsAuthModalOpen, setAuthModalMode, s
   return (
     <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-950">
       <SEO 
-        title={`${computedSchoolName} 2026 Aggregate Calculator`}
-        description={`Calculate your ${computedSchoolName} aggregate score for the 2026 admission cycle. Accurate results based on official departmental cut-off marks and merit guidelines.`}
+        title={`${computedSchoolName} 2026/2027 Aggregate Calculator`}
+        description={`Calculate your ${computedSchoolName} aggregate score for the 2026/2027 admission cycle. Accurate results based on official departmental cut-off marks and merit guidelines.`}
         canonical={rawPath}
       />
       <Suspense fallback={<CalculatorSkeleton />}>
@@ -737,6 +738,10 @@ const AppContent: React.FC = () => {
       setCurrentPage('jamb-caps');
     } else if (path.startsWith('/chat') || path.startsWith('/advisor')) {
       setCurrentPage('chat');
+    } else if (path.startsWith('/weekly-mock')) {
+      setCurrentPage('weekly-mock');
+    } else if (path.startsWith('/cbt-simulator')) {
+      setCurrentPage('cbt-simulator');
     } else if (path.startsWith('/contact') || path.startsWith('/support')) {
       setCurrentPage('contact');
     } else if (path.startsWith('/admin')) {
@@ -827,6 +832,10 @@ const AppContent: React.FC = () => {
     } else if (p === 'cbt-simulator') {
       setCurrentPage('cbt-simulator');
       navigate('/cbt-simulator');
+      window.scrollTo(0, 0);
+    } else if (p === 'weekly-mock' || p === 'weekly-mocks') {
+      setCurrentPage('weekly-mock');
+      navigate('/weekly-mock');
       window.scrollTo(0, 0);
     } else if (p === 'study-hub') {
       setCurrentPage('study-hub');
@@ -956,6 +965,7 @@ const AppContent: React.FC = () => {
 
   return (
     <div className={`min-h-screen transition-colors duration-500 ${theme === 'dark' ? 'bg-gray-950 text-white' : 'bg-gray-50 text-gray-900'}`}>
+      {!isAdminPage && <ChristmasDecorations />}
       <AnimatePresence>
         {!isOnline && (
           <motion.div initial={{ y: -100 }} animate={{ y: 0 }} exit={{ y: -100 }} className="fixed top-0 left-0 right-0 z-[1000] bg-orange-600 text-white px-4 py-2.5 flex items-center justify-center gap-3">
@@ -1000,6 +1010,7 @@ const AppContent: React.FC = () => {
       )}
 
       <main className={isAdminPage ? "min-h-screen" : "pb-40"} style={{ paddingTop: isAdminPage ? '0px' : 'var(--app-header-height, 166px)' }}>
+        {!isAdminPage && <HolidayLightGarland className="relative z-20" />}
         <Suspense fallback={
           <div className="min-h-[40vh] bg-gray-950 flex flex-col items-center justify-center p-6 gap-3">
             <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
@@ -1020,10 +1031,10 @@ const AppContent: React.FC = () => {
           } />
 
           <Route path="/dashboard" element={
-            <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-50 dark:bg-gray-950">
+            <div className="min-h-screen bg-gray-50 dark:bg-gray-950">
               <SEO 
-                title="Student Dashboard | 2026 Admission Progress" 
-                description="Monitor your JAMB scores, university merit chances, and academic progress in real-time. Personalized AI insights for the 2026 Nigerian admission cycle."
+                title="Student Dashboard | 2027 Prep & 2026 Admission Progress" 
+                description="Prepare for 2027 JAMB, monitor your scores, university merit chances, and 2026 institutional benchmarks in real-time on CampusAI."
                 canonical="/dashboard"
               />
               <Dashboard 
@@ -1067,6 +1078,23 @@ const AppContent: React.FC = () => {
                 onLoginRequest={() => { setAuthModalMode('login'); setIsAuthModalOpen(true); }}
                 onSignUpRequest={() => { setAuthModalMode('signup'); setIsAuthModalOpen(true); }}
                 initialTab="cbt"
+              />
+            </div>
+          } />
+          <Route path="/weekly-mock" element={
+            <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-50 dark:bg-gray-950">
+              <SEO
+                title="Weekly Live 2027 UTME CBT Mock Scheduler & Instant Analytics | CampusAI"
+                description="Schedule recurring weekly live 2027 JAMB UTME CBT mock examinations with live exam windows, calendar reminders, and instant /400 score analytics."
+                canonical="/weekly-mock"
+              />
+              <CbtSimulator 
+                user={user} 
+                setIsScholarPackOpen={setIsScholarPackOpen} 
+                setPaymentConfig={setPaymentConfig} 
+                onLoginRequest={() => { setAuthModalMode('login'); setIsAuthModalOpen(true); }}
+                onSignUpRequest={() => { setAuthModalMode('signup'); setIsAuthModalOpen(true); }}
+                initialTab="weekly-mock"
               />
             </div>
           } />
@@ -1122,8 +1150,8 @@ const AppContent: React.FC = () => {
           <Route path="/calculator" element={
             <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-950">
               <SEO 
-                title="Official 2026 University Aggregate Calculator" 
-                description="Universal 2026 admission aggregate calculator for all Nigerian Universities, Polytechnics, and Colleges of Education. Features official institutional formula compliance."
+                title="Official 2026/2027 University Aggregate Calculator" 
+                description="Universal 2026/2027 admission aggregate calculator for all Nigerian Universities, Polytechnics, and Colleges of Education. Features official institutional formula compliance."
                 canonical="/calculator"
               />
               <Suspense fallback={<CalculatorSkeleton />}>
@@ -1158,8 +1186,8 @@ const AppContent: React.FC = () => {
           <Route path="/admissions" element={
             <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-950">
               <SEO 
-                title="2026 Admissions Knowledge Base | Course Requirements"
-                description="Explore official JAMB 2026 course requirements, UTME subject combinations, O'Level credits, and institution-specific special considerations."
+                title="2026/2027 Admissions Knowledge Base | Course Requirements"
+                description="Explore official JAMB 2026/2027 course requirements, UTME subject combinations, O'Level credits, and institution-specific special considerations."
                 canonical="/admissions"
               />
               <AdmissionsExplorer />
@@ -1169,7 +1197,7 @@ const AppContent: React.FC = () => {
           <Route path="/universities" element={
             <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-white dark:bg-gray-950">
               <SEO 
-                title="2026 Institutional Gateways & Portal Directory"
+                title="2026/2027 Institutional Gateways & Portal Directory"
                 description="Secure, direct access to verified admission portals, Post-UTME trackers, and academic profiles for over 150 Nigerian universities, polytechnics, and colleges."
                 canonical="/universities"
               />
@@ -1258,7 +1286,7 @@ const AppContent: React.FC = () => {
           <Route path="/syllabus" element={
             <div className="pt-4 sm:pt-6 md:pt-8 min-h-screen bg-gray-950 px-4 md:px-8">
               <SEO 
-                title="UTME Master Syllabus Explorer - JAMB 2025/2026"
+                title="UTME Master Syllabus Explorer - JAMB 2026/2027"
                 description="Browse official UTME examination syllabuses for Chemistry, Biology, Physics, Mathematics, English, Commerce, Economics, Government, CRS, French, Art, Arabic, and Computer Studies."
               />
               <SyllabusExplorer 
@@ -1310,9 +1338,9 @@ const AppContent: React.FC = () => {
                 <>
                   <HeroSection 
                     user={user} 
-                    badgeText={user ? `Welcome back, ${user?.displayName?.split(' ')[0] || 'Scholar'}` : undefined}
-                    title={user ? <>Your <span className="text-blue-500">Admission</span> Dashboard</> : undefined}
-                    subtitle={user ? "Your AI admission strategist is active. Use the tools below to calculate your aggregate and track your chances." : undefined}
+                    badgeText={user ? `🎄 Merry Christmas, ${user?.displayName?.split(' ')[0] || 'Scholar'} • 2027 Cycle & 2026 Intel` : undefined}
+                    title={user ? <>2027 <span className="text-emerald-400">Admission</span> Hub &amp; <span className="text-cyan-400">2026</span> Intelligence</> : undefined}
+                    subtitle={user ? "Your AI admission strategist is active for the 2027 JAMB cycle alongside verified 2026 institutional cutoffs. Use the tools below to practice CBT, calculate aggregates, and track your chances." : undefined}
                     onSignUpRequest={() => navigate('/signup')}
                     onLaunchCalculator={() => {
                       setCurrentPage('calculator');
@@ -1358,8 +1386,8 @@ const AppContent: React.FC = () => {
           <Route path="/admission-checklist" element={
             <>
               <SEO 
-                title="2026 Admission Document Checklist | CampusAI" 
-                description="The complete list of required documents for Nigerian university registration. Don't miss a deadline with our comprehensive 2026 checklist."
+                title="2026/2027 Admission Document Checklist | CampusAI" 
+                description="The complete list of required documents for Nigerian university registration. Don't miss a deadline with our comprehensive 2026/2027 checklist."
                 canonical="/admission-checklist"
               />
               <AdmissionChecklistPage />
@@ -1499,7 +1527,7 @@ const AppContent: React.FC = () => {
         <SupportModal 
           isOpen={isSupportOpen} 
           onClose={() => setIsSupportOpen(false)} 
-          onNavigateAI={() => window.dispatchEvent(new CustomEvent('campusai_open_ai', { detail: 'Hello CampusAI, I have some questions about the 2026 admission cycle requirements.' }))} 
+          onNavigateAI={() => window.dispatchEvent(new CustomEvent('campusai_open_ai', { detail: 'Hello CampusAI, I have some questions about the 2027 JAMB preparation and 2026 admission cycle requirements.' }))} 
         />
         
         <AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} onSuccess={handleAuthSuccess} initialMode={authModalMode} />

@@ -172,7 +172,7 @@ const FAQSection: React.FC = () => {
           <h2 className="text-4xl md:text-6xl font-black tracking-tighter text-gray-900 dark:text-white">
             Frequently Asked <br /><span className="text-blue-600 dark:text-cyan-400">Questions</span>
           </h2>
-          <p className="text-gray-500 dark:text-slate-300 font-medium text-lg">Everything you need to know about the 2026 academic cycle.</p>
+          <p className="text-gray-500 dark:text-slate-300 font-medium text-lg">Everything you need to know about 2027 UTME prep and the 2026 academic cycle.</p>
         </div>
 
         <div className="space-y-4">
@@ -250,7 +250,7 @@ const FAQSection: React.FC = () => {
           <p className="text-gray-400 font-medium">Our AI Strategist is available 24/7 to help you navigate your academic journey.</p>
           <button 
             onClick={() => {
-              window.dispatchEvent(new CustomEvent('campusai_open_ai', { detail: 'I have some questions about the 2026 admission cycle.' }));
+              window.dispatchEvent(new CustomEvent('campusai_open_ai', { detail: 'I have some questions about the 2027 UTME prep and 2026 admission cycle.' }));
             }}
             className="px-8 py-4 bg-white text-black rounded-2xl font-black uppercase text-xs tracking-widest hover:bg-blue-50 transition-all"
           >

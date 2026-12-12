@@ -50,7 +50,7 @@ const Sidebar: React.FC<SidebarProps> = ({
       id: 'chat',
       name: 'AI Chat Advisor',
       icon: <Brain size={18} />,
-      badge: '2026 AI',
+      badge: '2027 AI',
       badgeBg: 'bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 border border-cyan-500/20'
     },
     {
@@ -78,7 +78,7 @@ const Sidebar: React.FC<SidebarProps> = ({
       id: 'calculator',
       name: 'JAMB Aggregate Calculator',
       icon: <Zap size={18} />,
-      badge: '2026 Engine',
+      badge: '26/27 Engine',
       badgeBg: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20'
     },
     {
@@ -86,6 +86,13 @@ const Sidebar: React.FC<SidebarProps> = ({
       name: 'CBT Exam Hub',
       icon: <Activity size={18} />,
       badge: 'Live',
+      badgeBg: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
+    },
+    {
+      id: 'weekly-mock',
+      name: 'Weekly UTME Mocks',
+      icon: <Calendar size={18} />,
+      badge: '2027 Live',
       badgeBg: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
     },
     {
@@ -217,7 +224,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                     Campus<span className="text-cyan-500">AI</span>
                   </h2>
                   <p className="text-[9px] font-black uppercase tracking-widest text-gray-400">
-                    2026 Admission Intelligence
+                    2027 Cycle &amp; 2026 Intelligence
                   </p>
                 </div>
               </div>

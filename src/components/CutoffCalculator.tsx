@@ -3405,7 +3405,7 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
                   🔥 Official University Hubs
                 </span>
                 <h3 className="text-sm font-black text-white uppercase tracking-tight mt-2 flex items-center gap-1.5">
-                  <GraduationCap size={15} className="text-cyan-400" /> Dedicated 2026 Admission Portals
+                  <GraduationCap size={15} className="text-cyan-400" /> Dedicated 2026/2027 Admission Portals
                 </h3>
                 <p className="text-[9.5px] text-gray-400 font-bold uppercase mt-1 tracking-wider leading-relaxed">
                   Select a featured institution below to access its official aggregate formula, verified estimated competitive benchmarks, and real student preparation forums.
@@ -5112,7 +5112,7 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
                     <Brain size={28} />
                   </div>
                   <h3 className="text-base font-black uppercase tracking-tight mb-1 text-white">Awaiting Parameters</h3>
-                  <p className="text-gray-400 text-[10px] font-medium max-w-[260px]">Enter your JAMB score & subjects to calculate your aggregate and 2026 admission matrix.</p>
+                  <p className="text-gray-400 text-[10px] font-medium max-w-[260px]">Enter your JAMB score &amp; subjects to calculate your aggregate and 2026/2027 admission matrix.</p>
                 </div>
 
                 {/* Relevant live news bulletins while student is working */}

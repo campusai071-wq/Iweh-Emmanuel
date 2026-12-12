@@ -108,7 +108,7 @@ const Footer: React.FC<FooterProps> = ({ onNavigate, onOpenLegal, onOpenSupport,
                 )}
               </div>
               <p className="text-gray-400 text-sm mt-6 leading-relaxed font-medium">
-                The premiere high-intelligence companion for the Nigerian student journey. Empowering the 2026 academic cycle with real-time data and neural logic.
+                The premiere high-intelligence companion for the Nigerian student journey. Empowering the 2027 admission cycle and 2026 institutional intelligence with real-time data and neural logic.
               </p>
             </div>
             <div className="flex flex-wrap gap-4">

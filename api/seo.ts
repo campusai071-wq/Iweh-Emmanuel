@@ -220,9 +220,9 @@ export function generateFastSEOFallback(html: string, reqPath: string): string {
   const cleanPath = rawPath === '/' ? '' : rawPath.replace(/\/+$/, '');
   const canonical = `${siteDomain}${cleanPath || '/'}`;
 
-  let title = "JAMB 2026 Aggregate Calculator & Admission Portal | CampusAI";
-  let description = "Nigeria's premier academic platform: JAMB CBT exam simulator, 2026 university aggregate calculators, cutoff marks, syllabus explorer, and admission studio.";
-  let h1Text = "JAMB 2026 Aggregate Calculator & Admission Portal";
+  let title = "2027 JAMB & 2026/2027 Aggregate Calculator | CampusAI";
+  let description = "Nigeria's premier academic platform: 2027 JAMB CBT simulator, 2026/2027 university aggregate calculators, cutoff marks, syllabus explorer, and admission studio.";
+  let h1Text = "2027 JAMB Prep & 2026/2027 Admission Intelligence Portal";
   let imageUrl = getCustomImageUrlForPath(cleanPath, siteDomain);
   let isArticle = false;
 
@@ -249,9 +249,9 @@ export function generateFastSEOFallback(html: string, reqPath: string): string {
     h1Text = formattedTitle;
     imageUrl = `${siteDomain}/api/article-image?slug=${encodeURIComponent(slug)}`;
   } else if (cleanPath === '/calculator') {
-    title = "Official 2026 JAMB & University Aggregate Calculator | CampusAI";
-    description = "Calculate your 2026 university aggregate score automatically. Supports UNILAG, LASU, UI, OAU, UNIBEN, FUTA, and all accredited Nigerian institutions.";
-    h1Text = "Official 2026 JAMB & University Aggregate Calculator";
+    title = "Official 2026/2027 JAMB & University Aggregate Calculator | CampusAI";
+    description = "Calculate your 2026/2027 university aggregate score automatically. Supports UNILAG, LASU, UI, OAU, UNIBEN, FUTA, and all accredited Nigerian institutions.";
+    h1Text = "Official 2026/2027 JAMB & University Aggregate Calculator";
     imageUrl = getCustomImageUrlForPath(cleanPath, siteDomain);
   } else if (cleanPath === '/admission-2026-summary' || cleanPath === '/admission-summary' || cleanPath === '/admission-report') {
     title = "2026/2027 Admission Cycle Review & 2027 Forecast Blueprint | CampusAI";
@@ -261,9 +261,9 @@ export function generateFastSEOFallback(html: string, reqPath: string): string {
     isArticle = true;
   } else if (cleanPath.endsWith('-aggregate-calculator')) {
     const schoolSlug = cleanPath.replace(/^\//, '').replace(/-aggregate-calculator$/, '').toUpperCase();
-    title = `${schoolSlug} Aggregate Score Calculator 2026 | CampusAI`;
-    description = `Calculate your 2026 ${schoolSlug} post-UTME screening aggregate score automatically using verified institutional admission weighting formulas.`;
-    h1Text = `${schoolSlug} Aggregate Score Calculator 2026`;
+    title = `${schoolSlug} Aggregate Calculator 2026/2027 | CampusAI`;
+    description = `Calculate your 2026/2027 ${schoolSlug} post-UTME screening aggregate score automatically using verified institutional admission weighting formulas.`;
+    h1Text = `${schoolSlug} Aggregate Score Calculator 2026/2027`;
     imageUrl = getCustomImageUrlForPath(cleanPath, siteDomain);
   }
 
@@ -308,7 +308,7 @@ export function generateFastSEOFallback(html: string, reqPath: string): string {
         <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; margin-bottom: 24px;">
           <p style="color: #334155; line-height: 1.7;">Official institutional update. Verified by CampusAI Nigeria Academic Intelligence Desk. Practice CBT past questions, check cut-off marks, and verify screening requirements.</p>
         </div>
-        <p><a href="${siteDomain}/calculator" style="color: #2563eb; font-weight: 700; text-decoration: none;">Calculate Your 2026 Aggregate Score →</a></p>
+        <p><a href="${siteDomain}/calculator" style="color: #2563eb; font-weight: 700; text-decoration: none;">Calculate Your 2026/2027 Aggregate Score →</a></p>
       </article>
     `;
     output = output.replace(/<div id="root">[\s\S]*<\/div>(?=\s*<script)/i, `<div id="root">\n${fallbackArticleHtml}\n</div>`);
@@ -323,8 +323,8 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
   const cleanPath = rawPath === '/' ? '' : rawPath.replace(/\/+$/, '');
   const canonical = `${siteDomain}${cleanPath || '/'}`;
 
-  let title = "JAMB 2026 Aggregate Calculator & Admission Portal | CampusAI";
-  let description = "Calculate your 2026 university aggregate score, check departmental cut-off marks, and verify admission requirements across Nigerian institutions.";
+  let title = "2027 JAMB & 2026/2027 Aggregate Calculator | CampusAI";
+  let description = "Prepare for JAMB 2027, calculate your 2026/2027 university aggregate score, check departmental cut-off marks, and verify Nigerian admission requirements.";
   let imageUrl = getCustomImageUrlForPath(cleanPath, siteDomain);
   let isArticle = false;
   let articleAuthor = "Emmanuel Iweh";
@@ -524,7 +524,7 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
               ` : ''}
 
               <div style="margin-top: 48px; padding: 28px; background: linear-gradient(135deg, #eff6ff 0%, #f0fdf4 100%); border: 2px solid #bfdbfe; border-radius: 24px; text-align: center;">
-                <h3 style="font-size: 1.35rem; font-weight: 900; color: #1e3a8a; margin: 0 0 8px 0; text-transform: uppercase;">Calculate Your 2026 University Aggregate Score</h3>
+                <h3 style="font-size: 1.35rem; font-weight: 900; color: #1e3a8a; margin: 0 0 8px 0; text-transform: uppercase;">Calculate Your 2026/2027 University Aggregate Score</h3>
                 <p style="font-size: 0.95rem; font-weight: 600; color: #475569; margin: 0 0 20px 0; line-height: 1.5;">Check your admission chances across UNILAG, LASU, UI, OAU, FUTA, UNIBEN, and accredited Nigerian institutions with CampusAI's official formula engine.</p>
                 <a href="${siteDomain}/calculator" style="display: inline-block; background-color: #2563eb; color: #ffffff; font-weight: 800; padding: 14px 28px; border-radius: 14px; text-decoration: none; font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; box-shadow: 0 4px 14px rgba(37,99,235,0.3);">
                   Calculate Aggregate Score Now →
@@ -563,7 +563,7 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
               </p>
 
               <div style="margin-top: 48px; padding: 28px; background: linear-gradient(135deg, #eff6ff 0%, #f0fdf4 100%); border: 2px solid #bfdbfe; border-radius: 24px; text-align: center;">
-                <h3 style="font-size: 1.35rem; font-weight: 900; color: #1e3a8a; margin: 0 0 8px 0; text-transform: uppercase;">Calculate Your 2026 University Aggregate Score</h3>
+                <h3 style="font-size: 1.35rem; font-weight: 900; color: #1e3a8a; margin: 0 0 8px 0; text-transform: uppercase;">Calculate Your 2026/2027 University Aggregate Score</h3>
                 <p style="font-size: 0.95rem; font-weight: 600; color: #475569; margin: 0 0 20px 0; line-height: 1.5;">Check your admission chances across UNILAG, LASU, UI, OAU, FUTA, UNIBEN, and accredited Nigerian institutions with CampusAI's official formula engine.</p>
                 <a href="${siteDomain}/calculator" style="display: inline-block; background-color: #2563eb; color: #ffffff; font-weight: 800; padding: 14px 28px; border-radius: 14px; text-decoration: none; font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; box-shadow: 0 4px 14px rgba(37,99,235,0.3);">
                   Calculate Aggregate Score Now →
@@ -577,13 +577,13 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       }
     }
   } else if (cleanPath === '/cbt-simulator' || cleanPath === '/cbt' || cleanPath === '/study-hub' || cleanPath === '/target' || cleanPath === '/ai-coach') {
-    title = "2026 JAMB CBT Exam Simulator & Study Hub | CampusAI";
-    description = "Practice real JAMB CBT past questions, test time management, review AI answer explanations, and track your target admission score on CampusAI Nigeria.";
+    title = "2027 JAMB CBT Exam Simulator & Study Hub | CampusAI";
+    description = "Practice real JAMB CBT past questions for 2027, test time management, review AI answer explanations, and track your target admission score on CampusAI Nigeria.";
     imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("JAMB CBT Simulator")}&category=${encodeURIComponent("CBT Practice")}`;
     jsonLd = {
       "@context": "https://schema.org",
       "@type": "WebApplication",
-      "name": "JAMB CBT Exam Simulator 2026",
+      "name": "JAMB CBT Exam Simulator 2027",
       "url": canonical,
       "description": description,
       "applicationCategory": "EducationalApplication",
@@ -603,39 +603,39 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       "operatingSystem": "All"
     };
   } else if (cleanPath === '/jamb-caps' || cleanPath === '/caps' || cleanPath === '/caps-portal') {
-    title = "JAMB CAPS 2026 Admission Status Tracker | CampusAI";
-    description = "Check your 2026 JAMB CAPS admission status, transfer approvals, O'Level upload verification, and marketplace offers across Nigerian tertiary institutions.";
+    title = "JAMB CAPS 2026/2027 Admission Status Tracker | CampusAI";
+    description = "Check your 2026/2027 JAMB CAPS admission status, transfer approvals, O'Level upload verification, and marketplace offers across Nigerian tertiary institutions.";
     imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("JAMB CAPS Tracker")}&category=${encodeURIComponent("Admission Portal")}`;
     jsonLd = {
       "@context": "https://schema.org",
       "@type": "WebApplication",
-      "name": "JAMB CAPS 2026 Admission Status Tracker",
+      "name": "JAMB CAPS 2026/2027 Admission Status Tracker",
       "url": canonical,
       "description": description,
       "applicationCategory": "EducationalApplication",
       "operatingSystem": "All"
     };
   } else if (cleanPath === '/admission-checklist' || cleanPath === '/checklist') {
-    title = "2026 University Admission Document Checklist | CampusAI";
+    title = "2026/2027 University Admission Document Checklist | CampusAI";
     description = "The complete list of required registration documents for Nigerian university clearance. Track O'Level results, birth certificates, and JAMB admission letters.";
     imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("Admission Checklist")}&category=${encodeURIComponent("Admissions")}`;
     jsonLd = {
       "@context": "https://schema.org",
       "@type": "WebApplication",
-      "name": "2026 Admission Document Checklist",
+      "name": "2026/2027 Admission Document Checklist",
       "url": canonical,
       "description": description,
       "applicationCategory": "EducationalApplication",
       "operatingSystem": "All"
     };
   } else if (cleanPath === '/admissions') {
-    title = "2026 Admissions Knowledge Base & Requirements | CampusAI";
-    description = "Explore official JAMB 2026 course requirements, UTME subject combinations, O'Level credits, and institution-specific special admission considerations.";
+    title = "2026/2027 Admissions Knowledge Base & Requirements | CampusAI";
+    description = "Explore official JAMB 2026/2027 course requirements, UTME subject combinations, O'Level credits, and institution-specific special admission considerations.";
     imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("Admissions Explorer")}&category=${encodeURIComponent("Course Requirements")}`;
     jsonLd = {
       "@context": "https://schema.org",
       "@type": "WebApplication",
-      "name": "2026 Admissions Knowledge Base",
+      "name": "2026/2027 Admissions Knowledge Base",
       "url": canonical,
       "description": description,
       "applicationCategory": "EducationalApplication",
@@ -653,7 +653,7 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       "description": description
     };
   } else if (cleanPath === '/universities' || cleanPath === '/directory') {
-    title = "2026 Institutional Gateways & Portal Directory | CampusAI";
+    title = "2026/2027 Institutional Gateways & Portal Directory | CampusAI";
     description = "Direct access to verified admission portals, screening dates, cutoffs, and departmental academic profiles for over 150 Nigerian higher institutions.";
     imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("University Directory")}&category=${encodeURIComponent("Portals")}`;
     jsonLd = {
@@ -675,13 +675,13 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       "description": description
     };
   } else if (cleanPath === '/syllabus' || cleanPath.startsWith('/syllabus/')) {
-    title = "Official 2026 JAMB Syllabus & Subject Outlines | CampusAI";
-    description = "Access the complete, updated 2026 JAMB syllabus for all subjects. Get detailed topics, recommended texts, and admission insights from CampusAI.";
+    title = "Official 2026/2027 JAMB Syllabus & Outlines | CampusAI";
+    description = "Access the complete, updated 2026/2027 JAMB syllabus for all subjects. Get detailed topics, recommended texts, and admission insights from CampusAI.";
     imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("Syllabus Finder")}&category=${encodeURIComponent("CampusAI Tools")}`;
     jsonLd = {
       "@context": "https://schema.org",
       "@type": "WebApplication",
-      "name": "JAMB Syllabus Finder 2026",
+      "name": "JAMB Syllabus Finder 2026/2027",
       "url": canonical,
       "description": description,
       "applicationCategory": "EducationalApplication",
@@ -710,13 +710,13 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       "description": description
     };
   } else if (cleanPath === '/dashboard') {
-    title = "Student Admission Dashboard & Tracker 2026 | CampusAI";
-    description = "Monitor your JAMB scores, university merit chances, and academic progress in real-time with personalized AI insights on CampusAI.";
+    title = "Student Admission Dashboard & 2027 Tracker | CampusAI";
+    description = "Prepare for 2027 JAMB, monitor scores, university merit chances, and 2026 institutional benchmarks in real-time with AI insights on CampusAI.";
     imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent("Student Dashboard")}&category=${encodeURIComponent("Admission Tracker")}`;
     jsonLd = {
       "@context": "https://schema.org",
       "@type": "WebApplication",
-      "name": "Student Admission Dashboard 2026",
+      "name": "Student Admission Dashboard 2026/2027",
       "url": canonical,
       "description": description
     };
@@ -782,8 +782,8 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
 
         serverBodyHtml = `
           <section style="max-width: 820px; margin: 0 auto; padding: 32px 20px; font-family: 'Inter', system-ui, sans-serif;">
-            <h1 style="font-size: 2rem; font-weight: 900; color: #0f172a; margin-bottom: 8px;">2026 Admissions News & Updates</h1>
-            <p style="font-size: 1rem; color: #64748b; margin-bottom: 32px;">Verified news, cut-off marks, and Post-UTME screening forms for Nigerian Universities, Polytechnics, and Colleges.</p>
+            <h1 style="font-size: 2rem; font-weight: 900; color: #0f172a; margin-bottom: 8px;">2026/2027 Admissions News &amp; Updates</h1>
+            <p style="font-size: 1rem; color: #64748b; margin-bottom: 32px;">Verified news, cut-off marks, and Post-UTME screening updates for Nigerian Universities, Polytechnics, and Colleges.</p>
             ${listHtml}
           </section>
         `;
@@ -792,13 +792,13 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       console.warn("[SEO] Failed to pre-render news list:", e);
     }
   } else if (cleanPath === '/calculator') {
-    title = "Official 2026 JAMB & University Aggregate Calculator | CampusAI";
-    description = "Calculate your 2026 university aggregate score automatically. Supports UNILAG, LASU, UI, OAU, UNIBEN, FUTA, and all accredited Nigerian institutions.";
+    title = "Official 2026/2027 JAMB & Aggregate Calculator | CampusAI";
+    description = "Calculate your 2026/2027 university aggregate score automatically. Supports UNILAG, LASU, UI, OAU, UNIBEN, FUTA, and all accredited Nigerian institutions.";
     imageUrl = getCustomImageUrlForPath(cleanPath, siteDomain);
     jsonLd = {
       "@context": "https://schema.org",
       "@type": "WebApplication",
-      "name": "JAMB & University Aggregate Calculator 2026",
+      "name": "JAMB & University Aggregate Calculator 2026/2027",
       "url": canonical,
       "description": description,
       "applicationCategory": "EducationalApplication",
@@ -807,7 +807,7 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
 
     serverBodyHtml = `
       <section style="max-width: 820px; margin: 0 auto; padding: 32px 20px; font-family: 'Inter', system-ui, sans-serif; text-align: center;">
-        <h1 style="font-size: 2.25rem; font-weight: 900; color: #0f172a; margin-bottom: 12px;">2026 JAMB & University Aggregate Calculator</h1>
+        <h1 style="font-size: 2.25rem; font-weight: 900; color: #0f172a; margin-bottom: 12px;">2026/2027 JAMB &amp; University Aggregate Calculator</h1>
         <p style="font-size: 1.1rem; color: #475569; max-width: 600px; margin: 0 auto 32px auto; line-height: 1.6;">Calculate your admission chances for UNILAG, LASU, UI, OAU, FUTA, UNIBEN, and accredited Nigerian higher institutions instantly.</p>
         <div style="padding: 24px; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 20px; text-align: left;">
           <h3 style="font-size: 1.2rem; font-weight: 800; color: #0f172a; margin-bottom: 12px;">Supported Institutional Formulas:</h3>
@@ -867,13 +867,13 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
   } else if (cleanPath.endsWith('-aggregate-calculator')) {
     const schoolSlug = cleanPath.split('/').pop()?.replace("-aggregate-calculator", "").toUpperCase();
     if (schoolSlug) {
-      title = `${schoolSlug} 2026 Aggregate Calculator | CampusAI`;
-      description = `Calculate your 2026 ${schoolSlug} aggregate score and check your admission chances instantly. Use the official formula, cutoff marks, and catchment area rules for ${schoolSlug}.`;
+      title = `${schoolSlug} 2026/2027 Aggregate Calculator | CampusAI`;
+      description = `Calculate your 2026/2027 ${schoolSlug} aggregate score and check your admission chances instantly. Use the official formula, cutoff marks, and catchment area rules for ${schoolSlug}.`;
       imageUrl = getCustomImageUrlForPath(cleanPath, siteDomain);
       jsonLd = {
         "@context": "https://schema.org",
         "@type": "WebApplication",
-        "name": `${schoolSlug} Aggregate Calculator 2026`,
+        "name": `${schoolSlug} Aggregate Calculator 2026/2027`,
         "url": canonical,
         "description": description,
         "applicationCategory": "EducationalApplication",
@@ -887,8 +887,8 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
 
       serverBodyHtml = `
         <section style="max-width: 820px; margin: 0 auto; padding: 32px 20px; font-family: 'Inter', system-ui, sans-serif; text-align: center;">
-          <h1 style="font-size: 2.25rem; font-weight: 900; color: #0f172a; margin-bottom: 12px;">${schoolSlug} Aggregate Calculator 2026</h1>
-          <p style="font-size: 1.1rem; color: #475569; max-width: 600px; margin: 0 auto 32px auto; line-height: 1.6;">Calculate your official 2026 ${schoolSlug} aggregate score using JAMB UTME, Post-UTME screening, and O'Level subject points.</p>
+          <h1 style="font-size: 2.25rem; font-weight: 900; color: #0f172a; margin-bottom: 12px;">${schoolSlug} Aggregate Calculator 2026/2027</h1>
+          <p style="font-size: 1.1rem; color: #475569; max-width: 600px; margin: 0 auto 32px auto; line-height: 1.6;">Calculate your official 2026/2027 ${schoolSlug} aggregate score using JAMB UTME, Post-UTME screening, and O'Level subject points.</p>
         </section>
       `;
     }
@@ -935,7 +935,7 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
     <!-- Primary Page Metadata -->
     <title data-rh="true">${cleanTitle}</title>
     <meta data-rh="true" name="description" content="${cleanDescription}">
-    <meta data-rh="true" name="keywords" content="JAMB 2026, aggregate calculator, cutoff marks 2026, Nigerian university admission, Post-UTME updates, UNILAG, LASU, UI, OAU, FUTA, UNIBEN">
+    <meta data-rh="true" name="keywords" content="JAMB 2027, JAMB 2026, aggregate calculator, cutoff marks 2026/2027, Nigerian university admission, Post-UTME updates, UNILAG, LASU, UI, OAU, FUTA, UNIBEN">
     <meta data-rh="true" name="author" content="${articleAuthor}">
     <link data-rh="true" rel="canonical" href="${canonical}">
 

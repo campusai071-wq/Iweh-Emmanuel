@@ -52,7 +52,7 @@ export const ContactPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-gray-50 dark:bg-gray-950 py-24 transition-colors">
+    <div className="min-h-screen bg-gray-50 dark:bg-gray-950 pt-6 pb-20 transition-colors">
       <SEO 
         title="Contact Us | CampusAI Command Desk & Support" 
         description="Get in touch with CampusAI Nigeria support, admission strategists, and technical command desk for assistance." 
@@ -64,7 +64,7 @@ export const ContactPage: React.FC = () => {
         <div className="max-w-3xl mx-auto text-center space-y-4 mb-16">
           <div className="inline-flex items-center gap-2 px-3.5 py-1.5 bg-purple-50 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400 rounded-full text-[10px] font-black uppercase tracking-widest border border-purple-100 dark:border-purple-800">
             <Headphones size={12} />
-            Command Desk & Support Center
+            🎄 Command Desk & Support Center (2026/2027)
           </div>
           <h1 className="text-4xl md:text-5xl font-black text-gray-900 dark:text-white tracking-tight">
             Get in Touch With <span className="text-purple-600 dark:text-purple-400">CampusAI</span>
@@ -141,7 +141,7 @@ export const ContactPage: React.FC = () => {
               <Sparkles className="text-purple-300 mb-4" size={24} />
               <h4 className="font-black text-lg uppercase tracking-tight mb-2">Need Instant Answers?</h4>
               <p className="text-xs text-purple-200 font-medium leading-relaxed mb-6">
-                Our AI Admission Strategist is trained on 2026 JAMB guidelines, cutoffs, and university requirements. Open the AI Chat drawer anytime for instant answers.
+                Our AI Admission Strategist is trained on 2027 UTME prep and 2026/2027 JAMB guidelines, cutoffs, and university requirements. Open the AI Chat drawer anytime for instant answers.
               </p>
               <button 
                 onClick={() => window.dispatchEvent(new CustomEvent('campusai_open_chat'))}

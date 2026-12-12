@@ -70,7 +70,7 @@ export const TopHeaderBanner: React.FC<TopHeaderBannerProps> = ({
   }, [adsList]);
 
   const announcementItems = useMemo(() => {
-    const message = "Official Post-UTME screening forms, cut-off marks, CAPS updates and aggregate tools are now active across all Nigerian universities.";
+    const message = "🎄 Merry Christmas & Happy 2027 Admission Prep Season! Start 2027 JAMB online pre-registration (prereg.jamb.gov.ng), practice CBT drills, and benchmark with verified 2026 institutional cutoffs.";
     return [message, message, message, message];
   }, []);
 

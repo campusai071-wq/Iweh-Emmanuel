@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Calculator, BookOpen, Newspaper, GraduationCap, CheckSquare, Search, Award, Users } from 'lucide-react';
+import { Calculator, BookOpen, Newspaper, GraduationCap, CheckSquare, Search, Award, Users, Calendar } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { getStoredLinkPreviews, fetchLinkPreviewsFromCloud, LinkPreviewMap } from '../services/linkPreviewService';
 
@@ -72,6 +72,7 @@ const ToolsGrid: React.FC = () => {
   const tools = [
     { title: "Aggregate Calculator", subtitle: "Official 2026/2027 Formulas", icon: Calculator, path: "/calculator" },
     { title: "JAMB CBT Simulator", subtitle: "Live Mock Exams & AI", icon: Award, path: "/cbt-simulator" },
+    { title: "Weekly UTME Mocks", subtitle: "Live Schedule & Analytics", icon: Calendar, path: "/weekly-mock" },
     { title: "CGPA Analytics Studio", subtitle: "Semester GPA & Target", icon: GraduationCap, path: "/cgpa-calculator" },
     { title: "Topic Study Hub", subtitle: "Drills, Novels & Formulas", icon: BookOpen, path: "/study-hub" },
     { title: "Institutional Portals", subtitle: "283+ Universities & Poly", icon: BookOpen, path: "/universities" },

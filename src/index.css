@@ -42,11 +42,52 @@
   animation-play-state: paused;
 }
 
+/* Seasonal Snowfall & Fairy Lights Keyframes (GPU-composited) */
+@keyframes campusai-snowfall {
+  0% {
+    transform: translate3d(0, -5vh, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(var(--snow-drift, 16px), 52vh, 0) rotate(180deg);
+  }
+  100% {
+    transform: translate3d(0, 108vh, 0) rotate(360deg);
+  }
+}
+
+@keyframes campusai-twinkle {
+  0%, 100% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.88);
+  }
+}
+
+.campusai-snowflake {
+  animation-name: campusai-snowfall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  will-change: transform;
+}
+
+.campusai-twinkle {
+  animation: campusai-twinkle 2.6s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-marquee {
     animation: none !important;
     transform: none !important;
     overflow-x: auto;
+  }
+  .campusai-snowflake,
+  .campusai-twinkle {
+    animation: none !important;
   }
 }
 * {

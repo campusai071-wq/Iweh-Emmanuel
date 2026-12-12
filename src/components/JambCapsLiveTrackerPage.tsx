@@ -258,9 +258,9 @@ export const JambCapsLiveTrackerPage: React.FC = () => {
   });
 
   return (
-    <div className="min-h-screen bg-gray-50 dark:bg-gray-950 pt-24 md:pt-32 pb-24 text-gray-900 dark:text-white">
+    <div className="min-h-screen bg-gray-50 dark:bg-gray-950 pt-4 sm:pt-6 pb-24 text-gray-900 dark:text-white">
       <SEO 
-        title="JAMB CAPS Live Admission Statistics & Telemetry Portal 2025/2026" 
+        title="JAMB CAPS Live Admission Statistics & Telemetry Portal 2026/2027" 
         description="Real-time official JAMB Central Admissions Processing System (CAPS) telemetry dashboard. Track candidate pools, O'Level verification metrics, institutional quotas, and live admission approvals." 
         canonical="/jamb-caps"
       />
@@ -352,7 +352,7 @@ export const JambCapsLiveTrackerPage: React.FC = () => {
                   : 'bg-amber-500/10 border-amber-500/30 text-amber-600 dark:text-amber-400'
               }`}>
                 <span className={`w-2 h-2 rounded-full ${isFreshData ? 'bg-emerald-500 animate-pulse' : syncError ? 'bg-red-500' : 'bg-amber-500'}`} />
-                {isFreshData ? 'Live Official JAMB Feed' : syncError ? 'Sync Failed (Using Cached Mirror)' : 'Cached Official Telemetry'}
+                {isFreshData ? '🎄 Live 2026/2027 CAPS Feed' : syncError ? 'Sync Failed (Using Cached Mirror)' : '🎄 2026/2027 CAPS Telemetry Snapshot'}
               </span>
               <span className="text-[11px] font-medium text-gray-500 dark:text-gray-400">
                 Last Successful Sync: <strong className="text-gray-800 dark:text-gray-200 font-mono">{lastSuccessfulTime || 'Today'}</strong>

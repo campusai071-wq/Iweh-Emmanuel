@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Home, School, Building2, Brain, Newspaper, Info, Settings, Menu, X, ShieldCheck, LogIn, ChevronDown, Share2, Moon, Sun, User, ShieldAlert, Zap, Gift, Search, Loader2, FileCheck, BookOpen, GraduationCap, Calculator, Landmark, Crown, BarChart3, Activity, UserPlus, Sparkles, ExternalLink, Globe, ArrowRight, MessageSquare } from 'lucide-react';
+import { Home, School, Building2, Brain, Newspaper, Info, Settings, Menu, X, ShieldCheck, LogIn, ChevronDown, Share2, Moon, Sun, User, ShieldAlert, Zap, Gift, Search, Loader2, FileCheck, BookOpen, GraduationCap, Calculator, Landmark, Crown, BarChart3, Activity, UserPlus, Sparkles, ExternalLink, Globe, ArrowRight, MessageSquare, Calendar } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { getAsuuStrikeStatus } from '../services/geminiService';
 import { searchUnified, searchInternalCampusAI, SearchResultItem } from '../services/searchService';
@@ -11,6 +11,7 @@ import { updateUserProfile } from '../services/userService';
 import TopHeaderBanner from './TopHeaderBanner';
 import TopNewsTickerBar from './TopNewsTickerBar';
 import AdmissionCountdown from './AdmissionCountdown';
+import { HolidayLogoHat, HolidayNavbarLights } from './ChristmasDecorations';
 
 interface NavbarProps {
   onNavigate: (page: string) => void;
@@ -261,6 +262,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
     { name: 'Chat Advisor', icon: <Brain size={16} />, id: 'chat' },
     { name: 'Contact Us', icon: <MessageSquare size={16} />, id: 'contact' },
     { name: 'CAPS Portal', icon: <BarChart3 size={16} />, id: 'jamb-caps' },
+    { name: 'Weekly Mocks', icon: <Calendar size={16} />, id: 'weekly-mock' },
     { name: 'CGPA Studio', icon: <Calculator size={16} />, id: 'cgpa-calculator' },
     { name: 'Syllabus', icon: <BookOpen size={16} />, id: 'syllabus' },
     { name: 'Result Slip', icon: <ShieldCheck size={16} />, id: 'result-slip' },
@@ -281,6 +283,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
     { name: 'CAPS Portal', icon: <BarChart3 size={18} />, id: 'jamb-caps' },
     { name: 'Syllabus', icon: <BookOpen size={18} />, id: 'syllabus' },
     { name: 'CBT Simulator', icon: <Activity size={18} />, id: 'cbt-simulator' },
+    { name: 'Weekly Mocks', icon: <Calendar size={18} />, id: 'weekly-mock' },
     { name: 'CGPA Studio', icon: <Calculator size={18} />, id: 'cgpa-calculator' },
     { name: 'Result Slip', icon: <ShieldCheck size={18} />, id: 'result-slip' },
     { name: 'Checklist', icon: <FileCheck size={18} />, id: 'checklist' },
@@ -330,8 +333,9 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
           <div className="flex flex-col items-start cursor-pointer group" onClick={() => { onNavigate('home'); setIsMobileMenuOpen(false); }}>
             <span className="text-lg sm:text-xl md:text-2xl font-black tracking-tighter flex items-center gap-0.5 text-gray-950 dark:text-white transition-colors">
               Campus
-              <span className="inline-flex items-center justify-center mx-0.5 text-cyan-500 dark:text-cyan-400 group-hover:scale-110 group-hover:rotate-6 transition-transform duration-300">
+              <span className="relative inline-flex items-center justify-center mx-0.5 text-cyan-500 dark:text-cyan-400 group-hover:scale-110 group-hover:rotate-6 transition-transform duration-300">
                 <Brain size={20} className="fill-cyan-500/20 text-cyan-500 dark:text-cyan-400 stroke-[2.5]" />
+                <HolidayLogoHat />
               </span>
               AI<span className="text-cyan-600 dark:text-cyan-400 font-extrabold">.ng</span>
             </span>
@@ -339,7 +343,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
               <div className="flex items-center gap-1">
                 <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></div>
                 <span className="text-[7px] font-black uppercase tracking-widest text-gray-500 dark:text-slate-300">
-                  {asuuStatus || 'Active Session'}
+                  {asuuStatus || '2027 Cycle Active'}
                 </span>
               </div>
               <span className="text-[7px] font-black uppercase tracking-widest text-gray-300 dark:text-gray-600">•</span>
@@ -895,7 +899,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
                     {user?.is_premium ? <Zap size={16} className="fill-white" /> : <Crown size={16} className="fill-amber-200 text-amber-100" />}
                     <span>{user?.is_premium ? "Scholar Pack Active" : "Activate Scholar Pack"}</span>
                   </div>
-                  <span className="text-[10px] bg-white/20 px-2 py-1 rounded-lg">⚡ 2026 Access</span>
+                  <span className="text-[10px] bg-white/20 px-2 py-1 rounded-lg">⚡ 2026/2027 Access</span>
                 </button>
               </div>
             )}
@@ -1137,6 +1141,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
           </motion.div>
         )}
       </AnimatePresence>
+      <HolidayNavbarLights />
     </nav>
   );
 };

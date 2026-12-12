@@ -35,7 +35,7 @@ const SEO: React.FC<SEOProps> = ({
   section = "JAMB News"
 }) => {
   const siteName = "CampusAI Nigeria";
-  const defaultDescription = "Nigeria's premier academic and admission platform: JAMB CBT exam simulator, university aggregate calculators, cutoff marks, and higher education portals.";
+  const defaultDescription = "Nigeria's premier 2027 JAMB prep & 2026 admission intelligence platform: CBT simulator, university aggregate calculators, cutoff marks, and school portals.";
   
   const siteDomain = "https://campusai.com.ng";
   const rawPath = typeof window !== 'undefined' ? window.location.pathname : "";
@@ -45,14 +45,14 @@ const SEO: React.FC<SEOProps> = ({
   let baseDesc = cleanPlainText(description || defaultDescription);
   if (baseDesc.length < 130) {
     if (baseDesc.endsWith('.')) {
-      baseDesc = `${baseDesc} Practice CBT past questions, calculate aggregate scores, and check 2026 cutoffs on CampusAI.`;
+      baseDesc = `${baseDesc} Prep for 2027 CBT, calculate aggregates, and check 2026/2027 cutoffs on CampusAI.`;
     } else {
-      baseDesc = `${baseDesc}. Practice CBT past questions, calculate aggregate scores, and check 2026 cutoffs on CampusAI.`;
+      baseDesc = `${baseDesc}. Prep for 2027 CBT, calculate aggregates, and check 2026/2027 cutoffs on CampusAI.`;
     }
   }
   const cleanDescription = truncateCleanPlainText(baseDesc, 160);
 
-  let formattedTitle = "CampusAI.ng | Nigeria's Academic & Admission Intelligence Platform";
+  let formattedTitle = "CampusAI.ng | 2027 JAMB Prep & 2026 Admission Intelligence";
   if (title) {
     const cleanRawTitle = cleanPlainText(title);
     if (cleanRawTitle.toLowerCase().includes('campusai')) {
@@ -191,7 +191,7 @@ const SEO: React.FC<SEOProps> = ({
       {/* Primary Meta Tags */}
       <title>{cleanTitle}</title>
       <meta name="description" content={cleanDescription} />
-      <meta name="keywords" content={keywords || "JAMB 2026, aggregate calculator, cutoff marks 2026, Nigerian university admission, admission chances, UNILAG, LASU, UI, OAU"} />
+      <meta name="keywords" content={keywords || "JAMB 2027, JAMB 2026, aggregate calculator, cutoff marks 2026/2027, Nigerian university admission, admission chances, UNILAG, LASU, UI, OAU"} />
       <meta name="author" content={author} />
       <link rel="canonical" href={fullUrl} />
 

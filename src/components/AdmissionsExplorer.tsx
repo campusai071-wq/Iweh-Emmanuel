@@ -106,7 +106,7 @@ const AdmissionsExplorer: React.FC<AdmissionsExplorerProps> = ({ initialArticleI
           Admissions <span className="text-blue-500">Knowledge Base</span>
         </h1>
         <p className="text-gray-400 text-sm md:text-base max-w-2xl mx-auto">
-          Official JAMB-compliant requirements, subject combinations, and institution-specific special considerations for the 2026 cycle.
+          Official JAMB-compliant requirements, subject combinations, and institution-specific special considerations for the 2026/2027 admission cycles.
         </p>
       </div>
 

@@ -31,7 +31,7 @@ type GroundingChunk = any;
 
 const WELCOME_MESSAGE: ChatMessage = {
   role: 'model',
-  text: "Hello! I am **CampusAI**, your official 2026 Academic Strategist & Admissions Advisor. I am grounded in live Nigerian university portals, JAMB CAPS telemetry, departmental cutoffs, and post-UTME screening requirements.\n\nHow can I guide your admission strategy today? Ask me about specific schools, courses, aggregate calculations, or CAPS status updates!"
+  text: "🎄 Merry Christmas! I am **CampusAI**, your **2027 Academic Strategist & 2026 Admissions Advisor**. I am grounded in live Nigerian university portals, JAMB CAPS telemetry, verified 2026 departmental cutoffs, and 2027 UTME prep workflows.\n\nHow can I guide your admission strategy today? Ask me about specific schools, courses, aggregate calculations, or CAPS status updates!"
 };
 
 const getChatStorageKey = (uid?: string) => {
@@ -419,10 +419,10 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   const { maxChats, remainingChats } = getChatLimits(profile);
 
   return (
-    <div className="min-h-screen bg-gray-50 dark:bg-gray-950 pt-20 pb-16 transition-colors">
+    <div className="min-h-screen bg-gray-50 dark:bg-gray-950 pt-4 sm:pt-6 pb-16 transition-colors">
       <SEO
-        title="AI Admissions Chat Advisor | 2026 Strategy Desk"
-        description="Consult the CampusAI Strategy Advisor for instant, grounded answers on 2026 Nigerian university cutoffs, JAMB CAPS status, and post-UTME screening requirements."
+        title="AI Admissions Chat Advisor | 2027 Prep & 2026 Strategy Desk"
+        description="Consult the CampusAI Strategy Advisor for instant, grounded answers on 2027 JAMB UTME prep, 2026 Nigerian university cutoffs, JAMB CAPS status, and post-UTME screening."
         canonical="/chat"
       />
 
@@ -455,8 +455,8 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                   CampusAI Strategy Advisor
                   <Sparkles size={16} className="text-cyan-500" />
                 </h1>
-                <span className="hidden sm:inline-block px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-cyan-50 dark:bg-cyan-950/60 text-cyan-600 dark:text-cyan-400 border border-cyan-200 dark:border-cyan-800">
-                  2026 Engine
+                <span className="hidden sm:inline-block px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                  🎄 2027 Cycle &amp; 2026 Engine
                 </span>
               </div>
               <p className="text-xs text-gray-500 dark:text-slate-400 font-medium mt-0.5 flex items-center gap-2">

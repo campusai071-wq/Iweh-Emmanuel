@@ -292,7 +292,7 @@ const UniversityDirectory: React.FC<UniversityDirectoryProps> = ({ externalHighl
                                  <span className="text-[10px] font-black uppercase text-gray-400 tracking-widest">Faculty-Student Ratio</span>
                                </div>
                                <p className="text-lg font-black dark:text-white">{uniBio.facultyStudentRatio}</p>
-                               <p className="text-[10px] font-medium text-gray-500 mt-1">2026 Academic Estimate</p>
+                               <p className="text-[10px] font-medium text-gray-500 mt-1">2026/2027 Academic Estimate</p>
                              </div>
                              
                              <div className="p-5 bg-emerald-50/50 dark:bg-emerald-900/20 rounded-[24px] border border-emerald-100/50 dark:border-emerald-800/30">
@@ -336,7 +336,7 @@ const UniversityDirectory: React.FC<UniversityDirectoryProps> = ({ externalHighl
                              </div>
 
                              {isPostUtmeLoading ? (
-                                <div className="py-4 text-center text-xs font-bold text-gray-500 italic">Syncing with 2026 admission cycle...</div>
+                                <div className="py-4 text-center text-xs font-bold text-gray-500 italic">Syncing with 2026/2027 admission cycle...</div>
                              ) : postUtmeInfo ? (
                                 <div className="space-y-6">
                                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">

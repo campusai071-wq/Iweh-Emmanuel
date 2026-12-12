@@ -29,7 +29,7 @@ const HeroSection: React.FC<HeroSectionProps> = ({
   onSignUpRequest,
   title, 
   subtitle,
-  badgeText = "Nigeria's Admission & Academic Intelligence"
+  badgeText = "🎄 Season's Greetings • 2027 Admission Cycle & 2026 Intelligence"
 }) => {
   const navigate = useNavigate();
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
@@ -107,11 +107,13 @@ const HeroSection: React.FC<HeroSectionProps> = ({
   ];
 
   return (
-    <div className="relative pt-6 sm:pt-8 md:pt-10 pb-16 overflow-visible bg-gray-950">
-      {/* Abstract Background Elements */}
+    <div className="relative pt-4 sm:pt-6 md:pt-8 pb-16 overflow-visible bg-gray-950">
+
+      {/* Abstract Background Elements with subtle festive emerald & crimson warmth */}
       <div className="absolute inset-0 z-0 overflow-hidden pointer-events-none">
         <div className="absolute -top-24 -left-24 w-96 h-96 bg-blue-900/30 rounded-full blur-[128px]"></div>
-        <div className="absolute top-1/2 left-1/2 w-96 h-96 bg-cyan-900/20 rounded-full blur-[128px] transform -translate-x-1/2 -translate-y-1/2"></div>
+        <div className="absolute top-12 right-10 w-72 h-72 bg-rose-900/15 rounded-full blur-[120px]"></div>
+        <div className="absolute top-1/2 left-1/2 w-96 h-96 bg-emerald-900/20 rounded-full blur-[128px] transform -translate-x-1/2 -translate-y-1/2"></div>
       </div>
       
       {/* Hero Content */}
@@ -123,11 +125,11 @@ const HeroSection: React.FC<HeroSectionProps> = ({
             </p>
             <h1 className="text-4xl md:text-6xl font-black mb-6 tracking-tighter leading-[1.1] text-white">
               {title || (
-                <>Master Your <span className="text-emerald-400">CBT, Aggregate</span><br/>& CGPA Success</>
+                <>2027 Admission <span className="text-emerald-400">Prep</span> &amp; <br/>2026 <span className="text-cyan-400">Intelligence</span> Hub</>
               )}
             </h1>
             <p className="text-base md:text-xl text-gray-400 mb-10 leading-relaxed max-w-xl">
-              {subtitle || "Nigeria's ultimate AI admission and academic powerhouse. Practice live CBT exams with step-by-step AI solutions, calculate post-UTME aggregates instantly, and track your university CGPA."}
+              {subtitle || "Prepare for the 2027 JAMB UTME cycle with verified 2026 institutional intelligence. Practice live CBT exams with step-by-step AI solutions, calculate Post-UTME aggregates, and track your university CGPA."}
             </p>
             
             {/* Action Buttons Row */}

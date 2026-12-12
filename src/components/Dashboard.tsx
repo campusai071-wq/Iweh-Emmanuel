@@ -10,7 +10,7 @@ import Jamb2027Tracker from './Jamb2027Tracker';
 import AdUnit from './AdUnit';
 import NewsGrid from './NewsGrid';
 import StudentCommandCenter from './StudentCommandCenter';
-import { FileCheck, ArrowRight, Sparkles, Download, Crown, Settings } from 'lucide-react';
+import { FileCheck, ArrowRight, Sparkles, Download, Crown, Settings, Calculator, Activity, Calendar } from 'lucide-react';
 import { NewsItem, UserProfile } from '../types';
 import { useNavigate } from 'react-router-dom';
 import { useStandalone } from '../hooks/useStandalone';
@@ -66,12 +66,75 @@ const Dashboard: React.FC<DashboardProps> = ({
     }
   };
 
+  const firstName = (user?.displayName || profile?.displayName || 'Scholar').trim().split(/\s+/)[0] || 'Scholar';
+
   return (
-    <div className="pb-16 space-y-12">
+    <div className="pb-16 space-y-10 sm:space-y-12 relative">
       <SEO />
 
+      {/* ── Festive 2027/2026 Welcome Banner ── */}
+      <div className="relative pt-3 sm:pt-5">
+        <div className="container mx-auto px-2.5 sm:px-4 md:px-8 max-w-7xl">
+          <div className="relative overflow-hidden rounded-3xl border border-emerald-500/30 bg-gradient-to-br from-slate-950 via-emerald-950 to-slate-900 p-5 sm:p-7 shadow-xl">
+            <div className="pointer-events-none absolute -top-16 -right-16 w-56 h-56 rounded-full bg-rose-500/15 blur-3xl" />
+            <div className="pointer-events-none absolute -bottom-16 -left-16 w-56 h-56 rounded-full bg-emerald-500/15 blur-3xl" />
+
+            <div className="relative z-10 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5">
+              <div className="space-y-2.5 max-w-2xl">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-[10px] sm:text-[11px] font-black uppercase tracking-widest">
+                  <span>🎄 Merry Christmas, {firstName} • 2027 Cycle &amp; 2026 Intelligence</span>
+                </div>
+                <h1 className="text-2xl sm:text-3xl md:text-4xl font-black tracking-tight text-white">
+                  2027 <span className="text-emerald-400">Admission</span> Dashboard &amp; <span className="text-cyan-400">2026</span> Intelligence
+                </h1>
+                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                  Prepare for the 2027 JAMB UTME cycle alongside verified 2026 institutional cutoffs, aggregate forecasting, and live CBT drills.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onNavigateToCalculator) {
+                      onNavigateToCalculator();
+                    } else {
+                      navigate('/calculator');
+                      window.scrollTo(0, 0);
+                    }
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs uppercase tracking-wider transition-all shadow-lg shadow-emerald-500/20 flex items-center gap-2 cursor-pointer active:scale-95"
+                >
+                  <Calculator size={15} /> Aggregate Calculator
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigate('/cbt-simulator');
+                    window.scrollTo(0, 0);
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white border border-white/15 font-black text-xs uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer active:scale-95"
+                >
+                  <Activity size={15} className="text-cyan-400" /> 2027 CBT Practice
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigate('/weekly-mock');
+                    window.scrollTo(0, 0);
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 border border-rose-400/30 font-black text-xs uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer active:scale-95"
+                >
+                  <Calendar size={15} className="text-rose-300" /> Weekly Live Mock
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* ── Top News Spotlight Carousel (5 Most Recent Briefings) ── */}
-      <div className="container mx-auto px-2.5 sm:px-4 md:px-8 pt-3 sm:pt-6 max-w-7xl">
+      <div className="container mx-auto px-2.5 sm:px-4 md:px-8 max-w-7xl">
         <TopNewsCarousel onReadArticle={onReadArticle} />
       </div>
 
@@ -90,13 +153,13 @@ const Dashboard: React.FC<DashboardProps> = ({
             
             <div className="space-y-4 max-w-2xl relative z-10">
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-500/20 border border-blue-400/30 text-cyan-300 font-bold text-[10px] uppercase tracking-wider">
-                <Settings size={14} /> Action Required
+                <Settings size={14} /> 🎄 2027 Cycle &amp; 2026 Intel Setup
               </div>
               <h2 className="text-2xl md:text-3xl font-black tracking-tight text-white">
-                Configure Your Academic Profile
+                Configure Your 2027 Admission Profile
               </h2>
               <p className="text-blue-100 text-sm md:text-base leading-relaxed max-w-xl">
-                Unlock your personalized Student Command Center. Set your target institution, course, and UTME goals to track your admission readiness in real-time.
+                Unlock your personalized Student Command Center. Set your target institution, course, and 2027 UTME goals alongside verified 2026 cutoff intelligence to track your readiness in real-time.
               </p>
             </div>
             
@@ -180,7 +243,7 @@ const Dashboard: React.FC<DashboardProps> = ({
         <div className="bg-gradient-to-r from-blue-900/40 via-indigo-950/40 to-gray-900/40 border border-blue-500/20 rounded-[28px] p-6 md:p-8 text-left relative overflow-hidden shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
           <div className="space-y-2 max-w-2xl">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-500/10 border border-blue-500/30 text-blue-400 font-bold text-[10px] uppercase tracking-wider">
-              <FileCheck size={14} /> 2025/2026 Clearance Hub
+              <FileCheck size={14} /> 2026/2027 Clearance Hub
             </div>
             <h3 className="text-xl md:text-2xl font-black text-white tracking-tight">
               Post-Admission Clearance & Document Checklist
@@ -208,7 +271,7 @@ const Dashboard: React.FC<DashboardProps> = ({
             💡 How does the Student Command Center calculate admission readiness?
           </h2>
           <p className="text-xs md:text-sm text-gray-600 dark:text-gray-300 font-medium leading-relaxed">
-            The CampusAI Student Command Center synchronizes four core telemetry pillars: your UTME target score gap, your calculated institutional aggregate against official departmental cutoffs, your CBT weak-topic drill accuracy, and your real-time JAMB CAPS verification status. All calculations adhere to the 2026 JAMB guidelines, O&apos;Level grade conversions, and state catchment quotas.
+            The CampusAI Student Command Center synchronizes four core telemetry pillars: your 2027 UTME target score gap, your calculated institutional aggregate against verified 2026 departmental cutoffs, your CBT weak-topic drill accuracy, and your real-time JAMB CAPS verification status. All calculations adhere to the 2026/2027 JAMB guidelines, O&apos;Level grade conversions, and state catchment quotas.
           </p>
         </div>
       </div>

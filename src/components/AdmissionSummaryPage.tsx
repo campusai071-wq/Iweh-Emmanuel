@@ -105,7 +105,7 @@ export const AdmissionSummaryPage: React.FC = () => {
   const progressPercent = Math.round((completedCount / checklist.length) * 100);
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 pt-24 pb-24 selection:bg-cyan-500 selection:text-black">
+    <div className="min-h-screen bg-slate-950 text-slate-100 pt-6 pb-24 selection:bg-cyan-500 selection:text-black">
       <SEO 
         title="Nigeria's Admission Year in Review (2026/2027 Edition) | CampusAI" 
         description="Official annual admission intelligence report documenting Nigeria's 2026/2027 admission cycle, visual graphs, verified timeline, institution cutoffs, and 2027 outlook."

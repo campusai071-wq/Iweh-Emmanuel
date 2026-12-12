@@ -64,7 +64,7 @@ const NotFound: React.FC<NotFoundProps> = ({ onGoHome }) => {
               E be like say you enter wrong lecture room! 
             </p>
             <p className="text-gray-500 dark:text-slate-300 font-medium text-sm md:text-base px-6">
-              Looks like this campus doesn’t exist in our 2026 directory. 
+              Looks like this campus doesn’t exist in our 2026/2027 directory. 
               Maybe the school has relocated to the clouds? ☁️
             </p>
           </div>

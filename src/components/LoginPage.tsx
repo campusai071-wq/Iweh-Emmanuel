@@ -243,7 +243,7 @@ const LoginPage: React.FC<LoginPageProps> = ({ user, onSuccess }) => {
     <div className="min-h-screen bg-gray-950 text-white flex flex-col justify-between pt-20 pb-12 px-4 sm:px-6 lg:px-8 relative overflow-hidden font-sans">
       <SEO 
         title={mode === 'signup' ? 'Create Scholar Account | CampusAI' : mode === 'reset' ? 'Reset Password | CampusAI' : 'Sign In | CampusAI Scholar Portal'}
-        description="Authenticate your CampusAI account to save university aggregate calculations, access real-time 2025/2026 Post-UTME screening alerts, and track your admission chances."
+        description="Authenticate your CampusAI account to prepare for 2027 JAMB, save university aggregate calculations, and access verified 2026/2027 Post-UTME cutoff alerts."
         canonical={mode === 'signup' ? '/signup' : '/login'}
       />
 
@@ -263,7 +263,7 @@ const LoginPage: React.FC<LoginPageProps> = ({ user, onSuccess }) => {
 
         <div className="flex items-center gap-2">
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-          <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400">2026 Active Cycle</span>
+          <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400">2027 Cycle &amp; 2026 Intel Active</span>
         </div>
       </div>
 
@@ -273,15 +273,15 @@ const LoginPage: React.FC<LoginPageProps> = ({ user, onSuccess }) => {
         {/* Left Side: Value Props Banner (Desktop) */}
         <div className="lg:col-span-5 space-y-6 text-left hidden lg:block pr-4">
           <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-blue-500/10 border border-blue-500/20 text-blue-400 text-xs font-black uppercase tracking-wider">
-            <Sparkles size={14} /> Scholar Access Protocol
+            <Sparkles size={14} /> 🎄 2027 Admission Protocol
           </div>
 
           <h1 className="text-3xl md:text-4xl font-black text-white leading-tight tracking-tight">
-            Nigeria's Premier <span className="bg-gradient-to-r from-blue-400 via-cyan-400 to-emerald-400 bg-clip-text text-transparent">Admission Intelligence</span> Engine
+            2027 UTME Prep &amp; <span className="bg-gradient-to-r from-blue-400 via-cyan-400 to-emerald-400 bg-clip-text text-transparent">2026 Intelligence</span> Engine
           </h1>
 
           <p className="text-sm text-gray-400 leading-relaxed">
-            Synchronize your scores, monitor university cutoffs, and get personalized AI recommendations for the 2025/2026 admission cycle.
+            Synchronize your CBT mock scores, benchmark against verified 2026 university cutoffs, and get personalized AI recommendations for the 2026/2027 admission cycles.
           </p>
 
           <div className="space-y-4 pt-2">
@@ -439,7 +439,7 @@ const LoginPage: React.FC<LoginPageProps> = ({ user, onSuccess }) => {
                         onChange={(e) => setRole(e.target.value as UserRole)}
                         className="w-full pl-12 pr-4 py-3.5 bg-gray-950 border border-gray-800 focus:border-emerald-500 rounded-2xl outline-none font-bold text-xs text-white transition-colors appearance-none"
                       >
-                        <option value="Pre-Admission">Pre-Admission Student (2026 Candidate)</option>
+                        <option value="Pre-Admission">Pre-Admission Student (2026/2027 Candidate)</option>
                         <option value="In-Campus">In-Campus Student</option>
                         <option value="Graduate/Alumni">Graduate / Alumni</option>
                         <option value="School/Institution">School / Institution</option>
@@ -599,7 +599,7 @@ const LoginPage: React.FC<LoginPageProps> = ({ user, onSuccess }) => {
 
       {/* Page Footer */}
       <div className="max-w-6xl w-full mx-auto text-center py-4 text-xs text-gray-500 relative z-10 flex flex-col sm:flex-row items-center justify-between gap-2 border-t border-gray-900 mt-auto">
-        <p>© 2026 CampusAI.ng — Empowering Nigerian Scholars</p>
+        <p>© 2026–2027 CampusAI.ng — Empowering Nigerian Scholars</p>
         <div className="flex items-center gap-4 text-[11px]">
           <button onClick={() => window.dispatchEvent(new CustomEvent('campusai_open_legal', { detail: 'terms' }))} className="hover:text-gray-300">Terms</button>
           <button onClick={() => window.dispatchEvent(new CustomEvent('campusai_open_legal', { detail: 'privacy' }))} className="hover:text-gray-300">Privacy</button>

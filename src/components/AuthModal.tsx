@@ -281,7 +281,7 @@ const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onSuccess, initi
               {mode === 'login' ? 'Scholar Portal' : mode === 'signup' ? 'Join the Fleet' : 'Reset Access'}
             </h3>
             <p className="text-gray-500 dark:text-slate-300 font-medium mb-8 leading-relaxed text-xs md:text-sm px-4 font-sans">
-              {mode === 'login' ? 'Authenticate to unlock the 2026 Decision Engine.' : mode === 'signup' ? 'Create your profile to synchronize your journey.' : 'We will dispatch a secure recovery signal to your email.'}
+              {mode === 'login' ? 'Authenticate to unlock the 2027 Cycle & 2026 Decision Engine.' : mode === 'signup' ? 'Create your profile to synchronize your 2027 admission journey.' : 'We will dispatch a secure recovery signal to your email.'}
             </p>
 
             {error && (

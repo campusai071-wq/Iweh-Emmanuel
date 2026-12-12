@@ -111,8 +111,8 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
     return (
       <div className="container mx-auto px-4 md:px-8 pt-4 sm:pt-6 md:pt-8 pb-20 min-h-screen">
         <SEO 
-          title="2025/2026 JAMB & Admission News Hub | CampusAI" 
-          description="Stay updated with official admission guidelines, Post-UTME registration dates, and university screening schedules for the 2026 Nigerian academic cycle."
+          title="2026/2027 JAMB & Admission News Hub | CampusAI" 
+          description="Stay updated with official 2027 UTME prep alerts, Post-UTME guidelines, and university screening schedules for the 2026/2027 Nigerian academic cycle."
           canonical="/news"
         />
         <NewsGrid user={user} onReadArticle={openArticle} onLoginRequest={() => navigate('/login')} />
