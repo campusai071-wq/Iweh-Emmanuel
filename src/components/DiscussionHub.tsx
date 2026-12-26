@@ -9,7 +9,8 @@ import SEO from './SEO';
 import { db, auth } from '../services/firebaseConfig';
 import {
   collection, doc, setDoc, addDoc, updateDoc, deleteDoc,
-  onSnapshot, serverTimestamp, arrayUnion, arrayRemove
+  onSnapshot, serverTimestamp, arrayUnion, arrayRemove,
+  query, where, limit
 } from 'firebase/firestore';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { generateContent } from '../services/aiService';
@@ -62,6 +63,7 @@ const LOCAL_STORAGE_NOTIFS_KEY = 'campusai_user_notifications_v2';
 
 export const DiscussionHub: React.FC<DiscussionHubProps> = ({ user: propUser, onLoginRequest, embedded = false }) => {
   const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
 
   // Discussion Hub States
   const [discussions, setDiscussions] = useState<DiscussionPost[]>([]);
@@ -101,6 +103,7 @@ export const DiscussionHub: React.FC<DiscussionHubProps> = ({ user: propUser, on
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (usr) => {
       setAuthUser(usr);
+      setAuthReady(true);
     });
     return () => unsubscribe();
   }, []);
@@ -139,7 +142,7 @@ export const DiscussionHub: React.FC<DiscussionHubProps> = ({ user: propUser, on
     let unsubscribeFirestore: (() => void) | null = null;
 
     try {
-      const q = collection(db, 'discussions');
+      const q = query(collection(db, 'discussions'), limit(50));
       unsubscribeFirestore = onSnapshot(q, (snapshot) => {
         if (!snapshot.empty) {
           const loadedPosts: DiscussionPost[] = snapshot.docs
@@ -202,11 +205,20 @@ export const DiscussionHub: React.FC<DiscussionHubProps> = ({ user: propUser, on
     }
   };
 
-  // Sync Notifications from Firestore + LocalStorage fallback
+  // Sync Notifications from Firestore (authenticated users only) + LocalStorage fallback
   useEffect(() => {
+    if (!authReady || !authUser?.uid) {
+      loadStoredNotifications();
+      return;
+    }
+
     let unsubscribeNotif: (() => void) | null = null;
     try {
-      const q = collection(db, 'notifications');
+      const q = query(
+        collection(db, 'notifications'),
+        where('recipientUid', 'in', [authUser.uid, 'all']),
+        limit(50)
+      );
       unsubscribeNotif = onSnapshot(q, (snapshot) => {
         if (!snapshot.empty) {
           const loaded: DiscussionNotification[] = snapshot.docs
@@ -227,7 +239,7 @@ export const DiscussionHub: React.FC<DiscussionHubProps> = ({ user: propUser, on
     return () => {
       if (unsubscribeNotif) unsubscribeNotif();
     };
-  }, [loggedInUid, defaultDisplayName]);
+  }, [authReady, authUser?.uid, loggedInUid, defaultDisplayName]);
 
   const saveNotification = async (notif: DiscussionNotification) => {
     try {

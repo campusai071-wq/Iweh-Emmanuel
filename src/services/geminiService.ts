@@ -135,91 +135,9 @@ const getNigerianDateShort = (): string => {
  * Robustly extracts keys that might be merged together in environment variables.
  * Handles cases like "KEY1=VAL1VITE_KEY2=VAL2" or "VAL1VAL2"
  */
-export const robustKeyExtract = (prefix?: string): string[] => {
-  const keys: string[] = [];
-  
-  // Use import.meta.env for client-side
-  const env = (import.meta as any).env || {};
-  const envValues = Object.values(env).filter(v => v && typeof v === 'string') as string[];
-  
-  envValues.forEach(raw => {
-    // 1. Try to split by common environment variable assignment patterns if it looks like a merged string
-    if (raw.includes('=') && (raw.includes('VITE_') || raw.includes('GEMINI_') || raw.includes('TAVILY_') || raw.includes('SERPER_') || raw.includes('API_'))) {
-      const parts = raw.split(/[A-Z0-9_]+=/);
-      parts.forEach(p => {
-        const cleaned = p.trim();
-        if (cleaned) {
-          if (!prefix) {
-            keys.push(cleaned);
-          } else if (prefix === 'AIzaSy' && (cleaned.startsWith('AIzaSy') || cleaned.startsWith('AQ.'))) {
-            keys.push(cleaned);
-          } else if (cleaned.startsWith(prefix)) {
-            keys.push(cleaned);
-          }
-        }
-      });
-    } else {
-      const trimmed = raw.trim();
-      if (trimmed) {
-        if (!prefix) {
-          keys.push(trimmed);
-        } else if (prefix === 'AIzaSy' && (trimmed.startsWith('AIzaSy') || trimmed.startsWith('AQ.'))) {
-          keys.push(trimmed);
-        } else if (trimmed.startsWith(prefix)) {
-          keys.push(trimmed);
-        }
-      }
-    }
-  });
-
-  // 2. Split keys that are stuck together without "KEY=" using known prefixes safely without lookaround regex
-  const finalKeys: string[] = [];
-  keys.forEach(val => {
-    if (val.includes('AIzaSy') || val.includes('AQ.')) {
-      // Safely split on known prefixes without regex lookahead
-      const markers = ['AIzaSy', 'AQ.'];
-      let remaining = val;
-      const chunks: string[] = [];
-      while (remaining.length > 0) {
-        let nextIdx = -1;
-        let nextMarker = '';
-        for (const m of markers) {
-          const idx = remaining.indexOf(m, 1); // search from index 1 to not match at 0
-          if (idx !== -1 && (nextIdx === -1 || idx < nextIdx)) {
-            nextIdx = idx;
-            nextMarker = m;
-          }
-        }
-        if (nextIdx !== -1) {
-          chunks.push(remaining.substring(0, nextIdx));
-          remaining = remaining.substring(nextIdx);
-        } else {
-          chunks.push(remaining);
-          break;
-        }
-      }
-      chunks.forEach(sp => {
-        const s = sp.trim();
-        if ((s.startsWith('AIzaSy') || s.startsWith('AQ.')) && s.length >= 10) finalKeys.push(s);
-      });
-    } else if (val.includes('tvly-')) {
-      const parts = val.split('tvly-');
-      parts.forEach((p, idx) => {
-        if (idx === 0 && !val.startsWith('tvly-')) return;
-        const candidate = (idx === 0 && val.startsWith('tvly-') ? '' : 'tvly-') + p.trim();
-        if (candidate.startsWith('tvly-') && candidate.length >= 10) finalKeys.push(candidate);
-      });
-    } else {
-      finalKeys.push(val);
-    }
-  });
-
-  const deduplicated = [...new Set(finalKeys)];
-  return deduplicated.filter(k => {
-    if (prefix === 'AIzaSy') return k.startsWith('AIzaSy') || k.startsWith('AQ.');
-    if (prefix) return k.startsWith(prefix);
-    return true;
-  });
+export const robustKeyExtract = (_prefix?: string): string[] => {
+  // Private AI and search keys are managed exclusively on the server.
+  return [];
 };
 
 export interface APIKeySummaryItem {
@@ -240,38 +158,18 @@ export const maskKey = (key: string): string => {
 };
 
 export const getKnownKeyMapping = (): { [val: string]: { name: string; source: string } } => {
-  const mapping: { [val: string]: { name: string; source: string } } = {};
-
-  const allGeminiKeys = robustKeyExtract('AIzaSy');
-  allGeminiKeys.forEach((key, index) => {
-    mapping[key] = { name: `GEMINI_KEY_${index + 1}`, source: "Auto-extracted" };
-  });
-
-  if (typeof window !== 'undefined') {
-    [
-      { key: 'campusai_gemini_key',   label: 'Primary Config key' },
-      { key: 'campusai_gemini_key_2', label: 'Backup Config key 2' },
-      { key: 'campusai_gemini_key_3', label: 'Backup Config key 3' },
-    ].forEach(p => {
-      const val = localStorage.getItem(p.key);
-      if (val && typeof val === 'string' && (val.startsWith('AIzaSy') || val.startsWith('AQ.'))) {
-        mapping[val.trim()] = { name: p.label, source: "Browser Setting" };
-      }
-    });
-  }
-
-  return mapping;
+  return {};
 };
 
 export const recordKeyActivity = (key: string, isSuccess: boolean, isQuotaError = false) => {
   if (!key || typeof window === 'undefined') return;
   const today = new Date().toISOString().split('T')[0];
-  const masked = maskKey(key);
+  const trackerKey = key === 'server-proxy' ? 'server-proxy' : maskKey(key);
 
   try {
     const raw = localStorage.getItem('campusai_key_usage_tracker');
     const tracker: { [masked: string]: any } = raw ? JSON.parse(raw) : {};
-    const record = tracker[masked] || { lastUsedDate: today, successCount: 0, failureCount: 0, lastUsedTime: '', status: 'Active' };
+    const record = tracker[trackerKey] || { lastUsedDate: today, successCount: 0, failureCount: 0, lastUsedTime: '', status: 'Active' };
 
     if (record.lastUsedDate !== today) {
       record.lastUsedDate = today;
@@ -288,7 +186,7 @@ export const recordKeyActivity = (key: string, isSuccess: boolean, isQuotaError 
       record.status = isQuotaError ? 'Quota Exhausted' : 'Failed';
     }
 
-    tracker[masked] = record;
+    tracker[trackerKey] = record;
     localStorage.setItem('campusai_key_usage_tracker', JSON.stringify(tracker));
   } catch (err) {
     console.warn("Key activity tracking storage blocked:", err);
@@ -296,7 +194,6 @@ export const recordKeyActivity = (key: string, isSuccess: boolean, isQuotaError 
 };
 
 export const getAPIKeysSummary = (): APIKeySummaryItem[] => {
-  const mapping = getKnownKeyMapping();
   const today = new Date().toISOString().split('T')[0];
 
   let tracker: { [masked: string]: any } = {};
@@ -307,171 +204,28 @@ export const getAPIKeysSummary = (): APIKeySummaryItem[] => {
     } catch {}
   }
 
-  const items: APIKeySummaryItem[] = [];
+  const trace = tracker['server-proxy'] || {};
+  const isUsedToday = trace.lastUsedDate === today;
 
-  Object.entries(mapping).forEach(([rawKey, meta]) => {
-    const masked = maskKey(rawKey);
-    const trace = tracker[masked] || {};
-    const isUsedToday = trace.lastUsedDate === today;
-
-    items.push({
-      id: meta.name,
-      name: meta.name,
-      source: meta.source,
-      maskedKey: masked,
+  return [
+    {
+      id: 'server-proxy',
+      name: 'Server AI Proxy (/api/gemini)',
+      source: 'Server Environment Only',
+      maskedKey: 'Server Managed',
       isConfigured: true,
       successCount: isUsedToday ? (trace.successCount || 0) : 0,
       failureCount: isUsedToday ? (trace.failureCount || 0) : 0,
       lastUsedTime: isUsedToday ? (trace.lastUsedTime || '') : '',
-      status: isUsedToday ? (trace.status || 'Active') : 'Unused'
-      });
-  });
-
-  const potentialEnvKeys = [
-    { name: "GEMINI_API_KEY",         source: "Env Server-side",    value: process.env.GEMINI_API_KEY },
-    { name: "VITE_GEMINI_API_KEY",    source: "Env Client-side",    value: (import.meta as any).env?.VITE_GEMINI_API_KEY },
-    { name: "VITE_GEMINI_KEY_1",      source: "Env Backups",        value: (import.meta as any).env?.VITE_GEMINI_KEY_1 },
-    { name: "VITE_GEMINI_KEY_2",      source: "Env Backups",        value: (import.meta as any).env?.VITE_GEMINI_KEY_2 },
-    { name: "VITE_GEMINI_KEY_3",      source: "Env Backups",        value: (import.meta as any).env?.VITE_GEMINI_KEY_3 },
-    { name: "VITE_GEMINI_KEY_4",      source: "Env Backups",        value: (import.meta as any).env?.VITE_GEMINI_KEY_4 },
-    { name: "VITE_GEMINI_KEY_5",      source: "Env Backups",        value: (import.meta as any).env?.VITE_GEMINI_KEY_5 },
-    { name: "VITE_GEMINI_KEY_6",      source: "Env Backups",        value: (import.meta as any).env?.VITE_GEMINI_KEY_6 },
-    { name: "VITE_NEWS_GEMINI_KEY",   source: "Env News Selector",  value: (import.meta as any).env?.VITE_NEWS_GEMINI_KEY },
-    { name: "VITE_CHAT_GEMINI_KEY_1", source: "Env Chat Backups",   value: (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_1 },
-    { name: "VITE_CHAT_GEMINI_KEY_2", source: "Env Chat Backups",   value: (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_2 },
-    { name: "VITE_CHAT_GEMINI_KEY_3", source: "Env Chat Backups",   value: (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_3 },
-    { name: "VITE_CHAT_GEMINI_KEY_4", source: "Env Chat Backups",   value: (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_4 },
-    { name: "VITE_CHAT_GEMINI_KEY_5", source: "Env Chat Backups",   value: (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_5 },
-    { name: "VITE_CHAT_GEMINI_KEY_6", source: "Env Chat Backups",   value: (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_6 },
+      status: isUsedToday ? (trace.status || 'Active') : 'Active'
+    }
   ];
-
-  for (let i = 1; i <= 11; i++) {
-    potentialEnvKeys.push({
-      name: `VITE_GEMINI_API_KEY_${i}`,
-      source: "Env Backups",
-      value: (import.meta as any).env?.[`VITE_GEMINI_API_KEY_${i}`]
-    });
-  }
-
-  for (let i = 1; i <= 6; i++) {
-    potentialEnvKeys.push({
-      name: `VITE_CHAT_GEMINI_API_KEY_${i}`,
-      source: "Env Chat Backups",
-      value: (import.meta as any).env?.[`VITE_CHAT_GEMINI_API_KEY_${i}`]
-    });
-  }
-
-  potentialEnvKeys.forEach(p => {
-    if (items.some(it => it.name === p.name)) return;
-    items.push({ id: p.name, name: p.name, source: p.source, maskedKey: "---", isConfigured: false, successCount: 0, failureCount: 0, lastUsedTime: '', status: 'Unused' });
-  });
-
-  return items;
 };
 
 // ─── Key Pools ─────────────────────────────────────────────────────────────────
 
-export const resolvePrefKey = (prefSetting: string | null): string | null => {
-  if (!prefSetting || prefSetting === 'auto') return null;
-  if (typeof window !== 'undefined') {
-    if (prefSetting === 'primary') return localStorage.getItem('campusai_gemini_key');
-    if (prefSetting === 'backup2') return localStorage.getItem('campusai_gemini_key_2');
-    if (prefSetting === 'backup3') return localStorage.getItem('campusai_gemini_key_3');
-  }
+export const resolvePrefKey = (_prefSetting: string | null): string | null => {
   return null;
-};
-
-const getActiveKeys = (dedicatedKey?: string | null) => {
-  const rawKeys = [
-    dedicatedKey,
-    typeof window !== 'undefined' ? localStorage.getItem('campusai_gemini_key') : null,
-    typeof window !== 'undefined' ? localStorage.getItem('campusai_gemini_key_2') : null,
-    typeof window !== 'undefined' ? localStorage.getItem('campusai_gemini_key_3') : null,
-    process.env.GEMINI_API_KEY || (import.meta as any).env?.VITE_GEMINI_API_KEY,
-    (import.meta as any).env?.VITE_GEMINI_KEY_1,
-    (import.meta as any).env?.VITE_GEMINI_KEY_2,
-    (import.meta as any).env?.VITE_GEMINI_KEY_3,
-    (import.meta as any).env?.VITE_GEMINI_KEY_4,
-    (import.meta as any).env?.VITE_GEMINI_KEY_5,
-    (import.meta as any).env?.VITE_GEMINI_KEY_6,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_1,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_2,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_3,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_4,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_5,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_6,
-  ];
-
-  // Dynamically load VITE_GEMINI_API_KEY_1 through VITE_GEMINI_API_KEY_11
-  for (let i = 1; i <= 11; i++) {
-    rawKeys.push((import.meta as any).env?.[`VITE_GEMINI_API_KEY_${i}`]);
-  }
-  for (let i = 1; i <= 6; i++) {
-    rawKeys.push((import.meta as any).env?.[`VITE_CHAT_GEMINI_API_KEY_${i}`]);
-  }
-
-  const keys = rawKeys.filter(k => {
-    if (!k || k === "undefined" || k === "null" || k.trim() === "" || k === "AI Studio Free Tier") {
-      return false;
-    }
-    const trimmed = k.trim();
-    // Keep Gemini Keys Pure: Must start with AIzaSy or AQ.
-    return trimmed.startsWith('AIzaSy') || trimmed.startsWith('AQ.');
-  });
-
-  if (keys.length === 0) {
-    console.error("Critical: No Gemini API Keys found in the environment.");
-    throw new Error("CampusAI Search Engine: API Key configuration required.");
-  }
-  return keys;
-};
-
-const getChatKeys = () => {
-  const rawKeys = [
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_1,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_2,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_3,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_4,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_5,
-    (import.meta as any).env?.VITE_CHAT_GEMINI_KEY_6,
-  ];
-
-  for (let i = 1; i <= 6; i++) {
-    rawKeys.push((import.meta as any).env?.[`VITE_CHAT_GEMINI_API_KEY_${i}`]);
-  }
-
-  const keys = rawKeys.filter(k => {
-    if (!k || k === "undefined" || k === "null" || k.trim() === "" || k === "AI Studio Free Tier") {
-      return false;
-    }
-    const trimmed = k.trim();
-    return trimmed.startsWith('AIzaSy') || trimmed.startsWith('AQ.');
-  });
-
-  if (keys.length === 0) {
-    const backupRawKeys = [
-      process.env.GEMINI_API_KEY || (import.meta as any).env?.VITE_GEMINI_API_KEY,
-      (import.meta as any).env?.VITE_GEMINI_KEY_1,
-      (import.meta as any).env?.VITE_GEMINI_KEY_2,
-      (import.meta as any).env?.VITE_GEMINI_KEY_3,
-      (import.meta as any).env?.VITE_GEMINI_KEY_4,
-      (import.meta as any).env?.VITE_GEMINI_KEY_5,
-      (import.meta as any).env?.VITE_GEMINI_KEY_6,
-    ];
-
-    for (let i = 1; i <= 11; i++) {
-      backupRawKeys.push((import.meta as any).env?.[`VITE_GEMINI_API_KEY_${i}`]);
-    }
-
-    return backupRawKeys.filter(k => {
-      if (!k || k === "undefined" || k === "null" || k.trim() === "" || k === "AI Studio Free Tier") {
-        return false;
-      }
-      const trimmed = k.trim();
-      return trimmed.startsWith('AIzaSy') || trimmed.startsWith('AQ.');
-    });
-  }
-  return keys;
 };
 
 // ─── System Prompt ─────────────────────────────────────────────────────────────
@@ -642,11 +396,8 @@ You are ready. Answer using the hierarchy above.
 
 // ─── AI Fallback Runner ────────────────────────────────────────────────────────
 
-let currentKeyIndex = 0;
-let currentChatKeyIndex = 0;
-
-// ─── FIX: Support both AIza (standard) and AQ. (auth) key formats ─────────────
-const createGeminiClient = (apiKey: string) => {
+// Server-proxied AI client (API keys never touch the browser)
+const createGeminiClient = (_proxyToken = 'server-proxy') => {
   return {
     models: {
       generateContent: async (params: any) => {
@@ -671,7 +422,6 @@ const createGeminiClient = (apiKey: string) => {
       create: (chatParams: any) => {
         return {
           sendMessage: async (msgParams: any) => {
-            // Convert sendMessage call to generateContent for the proxy
             const prompt = msgParams.message;
             const params = {
               model: chatParams.model || DEFAULT_GEMINI_MODEL,
@@ -691,67 +441,30 @@ const createGeminiClient = (apiKey: string) => {
 
 export const runAIWithFallback = async (
   operation: (ai: any) => Promise<any>,
-  dedicatedKey?: string,
-  customKeys?: string[]
+  _dedicatedKey?: string,
+  _customKeys?: string[]
 ): Promise<any> => {
-  const keys = customKeys || getActiveKeys(dedicatedKey);
-  let lastError: any = null;
-  const isChat = !!customKeys;
-  const startIndex = isChat ? currentChatKeyIndex : currentKeyIndex;
-
-  for (let i = 0; i < keys.length; i++) {
-    const attemptIndex = (startIndex + i) % keys.length;
-    const apiKey = keys[attemptIndex];
-
-    try {
-      const ai = createGeminiClient(apiKey);
-      const result = await operation(ai);
-      if (isChat) currentChatKeyIndex = attemptIndex;
-      else currentKeyIndex = attemptIndex;
-      recordKeyActivity(apiKey, true);
-      return result;
-    } catch (error: any) {
-      lastError = error;
-      
-      let errorDetail = error.message || '';
-      if (error.response?.data?.error) {
-        if (typeof error.response.data.error === 'object') {
-          errorDetail = error.response.data.error.message || JSON.stringify(error.response.data.error);
-        } else {
-          errorDetail = error.response.data.error;
-        }
+  try {
+    const ai = createGeminiClient('server-proxy');
+    const result = await operation(ai);
+    recordKeyActivity('server-proxy', true);
+    return result;
+  } catch (error: any) {
+    let errorDetail = error.message || '';
+    if (error.response?.data?.error) {
+      if (typeof error.response.data.error === 'object') {
+        errorDetail = error.response.data.error.message || JSON.stringify(error.response.data.error);
+      } else {
+        errorDetail = error.response.data.error;
       }
-      
-      const status = error?.response?.status;
-      const msg = errorDetail.toLowerCase();
-      const isNetwork = msg.includes('network error') || msg.includes('econrefused') || msg.includes('failed to fetch') || msg.includes('net::err') || msg.includes('err_connection');
-      if (isNetwork) {
-        console.warn(`Network error connecting to API server. Stopping key rotation.`);
-        break;
-      }
-
-      if (status === 500 || status === 502 || status === 403) {
-        console.error(`Backend AI proxy returned HTTP ${status}. Stopping redundant retries.`);
-        break;
-      }
-
-      const isQuota = msg.includes('quota') || msg.includes('429') || msg.includes('limit') || msg.includes('exhausted');
-      const isInvalid = msg.includes('invalid') || msg.includes('400') || msg.includes('not valid');
-      const isBlocked = msg.includes('403') || msg.includes('permission') || msg.includes('blocked');
-      const isTimeout = msg.includes('timeout') || msg.includes('timed out');
-      const isUnavailable = msg.includes('503') || msg.includes('unavailable') || msg.includes('high demand') || msg.includes('overloaded');
-      recordKeyActivity(apiKey, false, isQuota || isBlocked);
-      
-      if (isQuota || isInvalid || isBlocked || isTimeout || isUnavailable) {
-        console.warn(`API Key ${attemptIndex + 1} ${isTimeout ? 'timed out' : isQuota ? 'exhausted' : isBlocked ? 'blocked' : isUnavailable ? 'unavailable / 503' : 'invalid'}, rotating...`);
-        continue;
-      }
-      
-      console.error(`Error with key ${attemptIndex + 1}:`, errorDetail, error);
     }
+    const msg = errorDetail.toLowerCase();
+    const isQuota = msg.includes('quota') || msg.includes('429') || msg.includes('limit') || msg.includes('exhausted');
+    const isBlocked = msg.includes('403') || msg.includes('permission') || msg.includes('blocked');
+    recordKeyActivity('server-proxy', false, isQuota || isBlocked);
+    console.error("Backend AI proxy request failed:", errorDetail, error);
+    throw error;
   }
-
-  throw lastError || new Error("All AI keys exhausted or failed.");
 };
 
 // ─── JSON Parser ───────────────────────────────────────────────────────────────
@@ -886,19 +599,9 @@ const safeJsonParse = (text: string | undefined | null, fallback: any = {}) => {
 
 export const fetchLiveNews = async (_adminEmail?: string): Promise<NewsItem[]> => {
   try {
-    console.log("[News Sync] Initiating server-side optimized sync...");
-    let clientKeys: string[] = [];
-    try { clientKeys = getActiveKeys(); } catch(e) {}
-    
-    let dedicatedKey = null;
-    try {
-      const pref = localStorage.getItem('campusai_news_key_pref');
-      dedicatedKey = resolvePrefKey(pref);
-    } catch(e) {}
-    
     try {
       const headers = await getAuthHeaders();
-      const response = await axios.post(getApiUrl('/api/news/sync'), { clientKeys, dedicatedKey }, {
+      const response = await axios.post(getApiUrl('/api/news/sync'), {}, {
         headers
       });
       console.log("DEBUG fetchLiveNews response data:", response.data);
@@ -1010,7 +713,6 @@ export const smartSearchAndVerifyNews = async (userQuery: string): Promise<Smart
          As an elite educational journalist, use your search tool to find CURRENT data for the 2026/2027 session regarding "${userQuery}". 
          Focus on identifying the university, event (Post-UTME, Admission List), and official guidelines.`;
 
-    const newsKey = (import.meta as any).env?.VITE_NEWS_GEMINI_KEY;
     const response = await runAIWithFallback(async (ai) => {
       return await ai.models.generateContent({
         model: DEFAULT_GEMINI_MODEL,
@@ -1087,7 +789,7 @@ export const smartSearchAndVerifyNews = async (userQuery: string): Promise<Smart
           responseMimeType: "application/json",
           thinkingConfig: { thinkingLevel: "HIGH" } }
       });
-    }, newsKey);
+    });
 
     const parsed = safeJsonParse(response.text, { verified: false, reason: "Could not parse verification report." });
     // If we've successfully generated a fallback article when search was unavailable, mark verified as true
@@ -1111,7 +813,6 @@ export const smartSearchAndVerifyNews = async (userQuery: string): Promise<Smart
 
 export const expandNewsArticle = async (newsItem: NewsItem): Promise<string | null> => {
   try {
-    const newsKey = (import.meta as any).env?.VITE_NEWS_GEMINI_KEY;
     const response = await runAIWithFallback(async (ai) => {
       return await ai.models.generateContent({
         model: DEFAULT_GEMINI_MODEL,
@@ -1171,7 +872,7 @@ export const expandNewsArticle = async (newsItem: NewsItem): Promise<string | nu
           temperature: 0.7
         }
       });
-    }, newsKey);
+    });
     return response.text?.trim() || null;
   } catch (e) {
     console.error("Article Expansion Failure:", e);
@@ -2604,16 +2305,6 @@ Search results containing official or historical departmental cutoff data for "$
       usesPostUtme = false;
     }
 
-    let calcDedicatedKey: string | null = null;
-    if (typeof window !== 'undefined') {
-      try {
-        const pref = localStorage.getItem('campusai_calc_key_pref');
-        calcDedicatedKey = resolvePrefKey(pref);
-      } catch (e) {
-        console.error("Error reading calc key pref:", e);
-      }
-    }
-
     const response = await runAIWithFallback(async (ai) => {
       return await ai.models.generateContent({
         model: DEFAULT_GEMINI_MODEL,
@@ -2709,7 +2400,7 @@ Return JSON:
           thinkingConfig: { thinkingLevel: "HIGH" }
         }
       });
-    }, calcDedicatedKey || undefined);
+    });
 
     const parsed = safeJsonParse(response.text, {});
     if (parsed) {
@@ -3117,16 +2808,6 @@ export const generateAiAdmissionAnalysis = async (
     // Continue cleanly without knowledge fragments
   }
 
-  let calcDedicatedKey: string | null = null;
-  if (typeof window !== 'undefined') {
-    try {
-      const pref = localStorage.getItem('campusai_calc_key_pref');
-      calcDedicatedKey = resolvePrefKey(pref);
-    } catch {
-      calcDedicatedKey = null;
-    }
-  }
-
   const prompt = `
 You are CampusAI's Lead Nigerian University Admissions Strategist.
 A candidate has already completed verified mathematical scoring. Your job is to provide ONE comprehensive, accurate, personalised admission analysis covering all sections without changing or contradicting the locked numbers below.
@@ -3189,7 +2870,7 @@ Return strictly valid JSON:
         thinkingConfig: { thinkingLevel: 'HIGH' },
       },
     });
-  }, calcDedicatedKey || undefined);
+  });
 
   const parsed = safeJsonParse(response?.text, {});
   if (!parsed || typeof parsed !== 'object' || Object.keys(parsed).length === 0) {
@@ -3497,13 +3178,6 @@ export const getUniversityScoringSystem = async (institution: string) => {
 
       if (searchResult && !searchResult.includes("Search unavailable")) {
         console.log(`[Dynamic Scoring System] Web search completed. Analyzing with Gemini...`);
-        let calcDedicatedKey = null;
-        if (typeof window !== 'undefined') {
-          try {
-            const pref = localStorage.getItem('campusai_calc_key_pref');
-            calcDedicatedKey = resolvePrefKey(pref);
-          } catch (e) {}
-        }
         const response = await runAIWithFallback(async (ai) => {
           return await ai.models.generateContent({
             model: DEFAULT_GEMINI_MODEL,
@@ -3542,7 +3216,7 @@ JSON Schema:
 }`,
             config: { responseMimeType: "application/json" }
           });
-        }, calcDedicatedKey || undefined);
+        });
 
         if (response?.text) {
           const parsed = safeJsonParse(response.text, null);
@@ -3897,7 +3571,6 @@ export const executeAiChat = async (
       sanitizedMessage = sanitizedMessage.substring(0, 25000) + "\n\n[Message truncated to prevent payload size limits]";
     }
 
-    const chatKeys = getChatKeys();
     const todayStr = getNigerianDate();
 
     const { searchResults, verifiedNewsStr, liveIntelStr } = await prepareChatContext(sanitizedMessage, todayStr);
@@ -3966,7 +3639,7 @@ export const executeAiChat = async (
         config: { 
           systemInstruction
         } });
-    }, undefined, chatKeys);
+    });
 
     // Extract native Google Search grounding chunks if available
     const nativeChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
@@ -4021,7 +3694,6 @@ export const executeAiChatStream = async (
       sanitizedMessage = sanitizedMessage.substring(0, 25000) + "\n\n[Message truncated to prevent payload size limits]";
     }
 
-    const chatKeys = getChatKeys();
     const todayStr = getNigerianDate();
 
     const { searchResults, verifiedNewsStr, liveIntelStr } = await prepareChatContext(sanitizedMessage, todayStr);
@@ -4137,7 +3809,7 @@ export const executeAiChatStream = async (
       }
 
       return { text: fullText };
-    }, undefined, chatKeys);
+    });
 
     const finalGroundingChunks = sanitizeGroundingChunks(Array.from(uniqueChunksMap.values()));
     return {
@@ -4179,7 +3851,6 @@ export const searchPostUtmeFormReleases = async (): Promise<SyncedPostUtmeForm[]
 
     if (!searchResults || searchResults.includes("Search unavailable") || searchResults.length < 50) return [];
 
-    const newsKey = (import.meta as any).env?.VITE_NEWS_GEMINI_KEY;
     const response = await runAIWithFallback(async (ai) => {
       return await ai.models.generateContent({
         model: DEFAULT_GEMINI_MODEL,
@@ -4241,7 +3912,7 @@ JSON SCHEMA:
           }
         }
       });
-    }, newsKey);
+    });
 
     const data = safeJsonParse(response.text, { releases: [] });
     return data.releases || [];
@@ -4278,7 +3949,6 @@ export const verifySingleSchoolPostUtme = async (schoolName: string): Promise<Sy
 
     if (!searchResults || searchResults.includes("Search unavailable") || searchResults.length < 50) return null;
 
-    const newsKey = (import.meta as any).env?.VITE_NEWS_GEMINI_KEY;
     const response = await runAIWithFallback(async (ai) => {
       return await ai.models.generateContent({
         model: DEFAULT_GEMINI_MODEL,
@@ -4326,7 +3996,7 @@ JSON SCHEMA:
           }
         }
       });
-    }, newsKey);
+    });
 
     return safeJsonParse(response.text, null);
   } catch (e) {

@@ -1419,7 +1419,7 @@ async function generateGeminiContentWithModelFallback(
 // Fallback: Generate high quality past questions with Gemini
 async function generateMockQuestions(subject: string, examType = 'JAMB') {
   try {
-    const apiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
+    const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       throw new Error("GEMINI_API_KEY is not configured");
     }
@@ -1488,12 +1488,12 @@ Each question object MUST follow this exact schema:
 }
 
 // Helpers to cleanly parse ALOC API key & Base URL (even if copied from MCP or portal configs)
-function getAlocApiKey(): string {
+export function getAlocApiKey(): string {
   const raw = process.env.ALOC_API_KEY || "";
   const match = raw.match(/aloc_[a-zA-Z0-9_-]+/);
   if (match) return match[0];
   if (raw && raw.length < 100 && !raw.includes(" ")) return raw.trim();
-  return "aloc_8AEgkpFC6LYcBCBRFpIPDLxBqKYRUFSTzHVNvxuK";
+  return "";
 }
 
 function getAlocBaseUrl(): string {
@@ -1962,6 +1962,7 @@ async function persistAlocQuestionsToFirestore(subject: string, questions: any[]
 // Multi-Endpoint ALOC Live Upstream Fetcher
 async function fetchFromAlocUpstream(subject: string, examType?: string, year?: string | number, limit = 15): Promise<any[]> {
   const apiKey = getAlocApiKey();
+  if (!apiKey) return [];
   const configuredBaseUrl = getAlocBaseUrl();
   const baseUrls = Array.from(new Set([
     configuredBaseUrl,
@@ -2198,7 +2199,7 @@ app.post("/api/aloc/explain", async (req: any, res: any) => {
       ? Object.entries(options).map(([k, v]) => `${k.toUpperCase()}. ${v}`).join('\n')
       : '';
 
-    const geminiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
+    const geminiKey = process.env.GEMINI_API_KEY;
     let aiData: any = null;
     let source = "gemini_verified";
 
@@ -2272,7 +2273,7 @@ CRITICAL INSTRUCTIONS:
 app.post("/api/cbt/chat-advisor", async (req: any, res: any) => {
   try {
     const { message, subjects, currentContext } = req.body;
-    const geminiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
+    const geminiKey = process.env.GEMINI_API_KEY;
     if (!geminiKey) {
       return res.json({
         success: true,
@@ -2509,6 +2510,9 @@ Provide a structured, encouraging JSON output adhering strictly to this schema:
 app.get("/api/aloc/subjects", async (req: any, res: any) => {
   try {
     const apiKey = getAlocApiKey();
+    if (!apiKey) {
+      throw new Error("ALOC_API_KEY is not configured");
+    }
     const baseUrl = getAlocBaseUrl();
 
     const response = await axios.get(`${baseUrl}/subjects`, {
@@ -2546,6 +2550,9 @@ app.get("/api/aloc/similar/:questionId", async (req: any, res: any) => {
     const { questionId } = req.params;
     const limit = req.query.limit || 3;
     const apiKey = getAlocApiKey();
+    if (!apiKey) {
+      return res.status(503).json({ success: false, error: "ALOC_API_KEY is not configured" });
+    }
     const baseUrl = getAlocBaseUrl();
 
     const response = await axios.get(`${baseUrl}/questions/${encodeURIComponent(questionId)}/similar`, {
@@ -2825,6 +2832,7 @@ const robustKeyExtract = (prefix?: string): string[] => {
   const envEntries = Object.entries(process.env);
 
   envEntries.forEach(([envKey, envValue]) => {
+    if (envKey.startsWith('VITE_')) return;
     if (!envValue || typeof envValue !== 'string') return;
     const raw = envValue;
 
@@ -2875,6 +2883,7 @@ const robustKeyExtract = (prefix?: string): string[] => {
 const getTavilyKeys = (): string[] => {
   const keys: string[] = [];
   Object.entries(process.env).forEach(([envKey, envValue]) => {
+    if (envKey.startsWith('VITE_')) return;
     if (envValue && typeof envValue === 'string') {
       const trimmed = envValue.trim();
       if (trimmed.startsWith('tvly-')) {
@@ -2889,6 +2898,7 @@ const getTavilyKeys = (): string[] => {
 const getSerperKeys = (): string[] => {
   const explicitKeys: string[] = [];
   Object.entries(process.env).forEach(([envKey, envValue]) => {
+    if (envKey.startsWith('VITE_')) return;
     if (envValue && typeof envValue === 'string') {
       const trimmed = envValue.trim();
       const lowerKey = envKey.toLowerCase();
@@ -2909,12 +2919,13 @@ const getSerperKeys = (): string[] => {
 // Memory map to track exhausted/rate-limited/invalid Firecrawl API keys with 30-minute cooldown
 const exhaustedFirecrawlKeys = new Map<string, number>();
 
-const getFirecrawlKeys = (): string[] => {
+export const getFirecrawlKeys = (): string[] => {
   const keys: string[] = [];
   const now = Date.now();
 
   // Load from environment variables first
   Object.entries(process.env).forEach(([envKey, envValue]) => {
+    if (envKey.startsWith('VITE_')) return;
     if (envValue && typeof envValue === 'string') {
       const trimmed = envValue.trim();
       if (trimmed.startsWith('fc-')) {
@@ -2935,7 +2946,7 @@ const getFirecrawlKeys = (): string[] => {
     return true;
   });
 };
-const getGeminiKeys = (): string[] => {
+export const getGeminiKeys = (): string[] => {
   const extracted = robustKeyExtract('AIzaSy');
   if (process.env.GEMINI_API_KEY && !extracted.includes(process.env.GEMINI_API_KEY)) {
     extracted.unshift(process.env.GEMINI_API_KEY);
@@ -2969,7 +2980,7 @@ const fetchWithTimeout = <T>(promise: Promise<T>, ms: number, errorMessage = 'Op
   });
 };
 
-const getActiveApiKey = (): string => {
+export const getActiveApiKey = (): string => {
   return process.env.GEMINI_API_KEY || "";
 };
 
@@ -3646,7 +3657,11 @@ app.post("/api/ai/transcribe", async (req: any, res: any) => {
 
     const apiKey = getActiveApiKey();
     if (!apiKey) {
-      return res.status(500).json({ error: "Gemini API Key is not configured" });
+      return res.status(503).json({
+        success: false,
+        code: "GEMINI_UNCONFIGURED",
+        error: "GEMINI_API_KEY is not configured in server environment variables."
+      });
     }
 
     const ai = new GoogleGenAI({
@@ -3928,7 +3943,11 @@ app.post("/api/ai/tts", async (req: any, res: any) => {
 
     const apiKey = getActiveApiKey();
     if (!apiKey) {
-      return res.status(500).json({ error: "Gemini API key not configured" });
+      return res.status(503).json({
+        success: false,
+        code: "GEMINI_UNCONFIGURED",
+        error: "GEMINI_API_KEY is not configured in server environment variables."
+      });
     }
 
     const ai = new GoogleGenAI({
@@ -3968,7 +3987,11 @@ app.post("/api/ai/voice-assistant", async (req: any, res: any) => {
 
     const apiKey = getActiveApiKey();
     if (!apiKey) {
-      return res.status(500).json({ error: "Gemini API key not configured" });
+      return res.status(503).json({
+        success: false,
+        code: "GEMINI_UNCONFIGURED",
+        error: "GEMINI_API_KEY is not configured in server environment variables."
+      });
     }
 
     const systemPrompt = `You are CampusAI Voice Assistant, an intelligent, empathetic, and encouraging admissions counselor for Nigerian tertiary education (JAMB, Post-UTME, Direct Entry, O-Level, aggregate cut-offs, host community & catchment policies). 
@@ -5411,12 +5434,13 @@ Only output the JSON object or NO_UPDATES, no other text.`;
 app.post("/api/admin/firecrawl-research", express.json(), requireAdminAuth as any, async (req: any, res: any) => {
   try {
     const { targetQuery, universityName, customPrompt, autoPublish = false } = req.body;
-    const apiKey = process.env.FIRECRAWL_API_KEY || process.env.VITE_FIRECRAWL_API_KEY;
+    const apiKey = process.env.FIRECRAWL_API_KEY;
 
     if (!apiKey) {
-      return res.status(400).json({
+      return res.status(503).json({
         success: false,
-        error: "FIRECRAWL_API_KEY is not configured in environment variables. Please add it to your server configuration."
+        code: "FIRECRAWL_UNCONFIGURED",
+        error: "FIRECRAWL_API_KEY is not configured in server environment variables."
       });
     }
 
@@ -7357,7 +7381,7 @@ app.post("/api/admin/keys/ping", requireAdminAuth as any, async (req: any, res: 
       const trimmedVal = val.trim();
       let type = '';
 
-      if (upperName === 'PORT' || upperName === 'NODE_ENV' || upperName === 'ALLOWED_ORIGINS' || upperName === 'CONTROL_PLANE_API_DIR') continue;
+      if (upperName.startsWith('VITE_') || upperName === 'PORT' || upperName === 'NODE_ENV' || upperName === 'ALLOWED_ORIGINS' || upperName === 'CONTROL_PLANE_API_DIR') continue;
 
       if (upperName.includes('GEMINI')) type = 'Gemini';
       else if (upperName.includes('GROQ')) type = 'Groq';
@@ -7452,10 +7476,14 @@ app.post("/api/admin/keys/ping", requireAdminAuth as any, async (req: any, res: 
 // Admin Send Email via Resend API
 app.post("/api/admin/send-email", requireAdminAuth as any, async (req: any, res: any) => {
   try {
-    const { recipients, subject, htmlContent, senderEmail, apiKey } = req.body;
-    const resendKey = apiKey || process.env.RESEND_API_KEY;
+    const { recipients, subject, htmlContent, senderEmail } = req.body;
+    const resendKey = process.env.RESEND_API_KEY;
     if (!resendKey) {
-      return res.status(400).json({ success: false, error: "Resend API key is missing. Please set RESEND_API_KEY in environment or provide it." });
+      return res.status(503).json({
+        success: false,
+        code: "EMAIL_PROVIDER_UNCONFIGURED",
+        error: "RESEND_API_KEY is not configured in server environment variables."
+      });
     }
     if (!recipients || !Array.isArray(recipients) || recipients.length === 0) {
       return res.status(400).json({ success: false, error: "Recipients list is empty." });
@@ -7516,7 +7544,11 @@ app.post("/api/send-calculation-email", async (req: any, res: any) => {
 
     const resendKey = process.env.RESEND_API_KEY;
     if (!resendKey) {
-      return res.status(400).json({ success: false, error: "Resend API key is missing. Please configure RESEND_API_KEY." });
+      return res.status(503).json({
+        success: false,
+        code: "EMAIL_PROVIDER_UNCONFIGURED",
+        error: "RESEND_API_KEY is not configured in server environment variables."
+      });
     }
 
     const resend = new Resend(resendKey);

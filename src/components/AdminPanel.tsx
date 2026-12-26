@@ -350,8 +350,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   const [emailSendResult, setEmailSendResult] = useState<{ success: boolean; sentCount?: number; total?: number; error?: string } | null>(null);
   const [emailPreviewMode, setEmailPreviewMode] = useState(false);
 
-  // Resend Config state
-  const [resendApiKey, setResendApiKey] = useState(() => localStorage.getItem('campusai_resend_api_key') || '');
+  // Resend Config state (API key lives strictly on the server via RESEND_API_KEY)
   const [resendFromEmail, setResendFromEmail] = useState(() => {
     const stored = localStorage.getItem('campusai_resend_from_email');
     if (stored && stored.includes('onboarding@resend.dev')) return 'CampusAI Admissions <noreply@campusai.com.ng>';
@@ -359,8 +358,10 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   });
 
   useEffect(() => {
-    localStorage.setItem('campusai_resend_api_key', resendApiKey);
-  }, [resendApiKey]);
+    try {
+      localStorage.removeItem('campusai_resend_api_key');
+    } catch {}
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('campusai_resend_from_email', resendFromEmail);
@@ -429,7 +430,6 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
         recipients: [testEmail.trim()],
         subject: `[TEST] ${emailSubject}`,
         htmlContent: emailHtmlContent,
-        apiKey: resendApiKey.trim() || undefined,
         senderEmail: resendFromEmail.trim() || undefined,
       }, { headers });
 
@@ -455,11 +455,6 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     if (!emailSubject.trim() || !emailHtmlContent.trim()) {
       alert("Please enter both subject and HTML content.");
       return;
-    }
-    if (!resendApiKey.trim()) {
-      if (!confirm("You have not entered a Resend API Key in the Resend Config section. Do you want to try sending using server environment credentials?")) {
-        return;
-      }
     }
     
     try {
@@ -500,7 +495,6 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
         recipients: recipientsList,
         subject: emailSubject,
         htmlContent: emailHtmlContent,
-        apiKey: resendApiKey.trim() || undefined,
         senderEmail: resendFromEmail.trim() || undefined,
       }, { headers });
 
@@ -577,15 +571,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   const [showPurgeConfirm, setShowPurgeConfirm] = useState(false);
 
   // ── Infrastructure ──────────────────────────────────────────────────────────
-  const [geminiKey, setGeminiKey]   = useState('');
-  const [geminiKey2, setGeminiKey2] = useState('');
-  const [geminiKey3, setGeminiKey3] = useState('');
-  const [newsKeyPref, setNewsKeyPref] = useState('auto');
-  const [calcKeyPref, setCalcKeyPref] = useState('auto');
   const [developerPhoto, setDeveloperPhoto] = useState('');
-  const [featureKeys, setFeatureKeys] = useState<Record<string, string>>({});
   const [flutterwaveKey, setFlutterwaveKey] = useState('');
-  const [firecrawlKey, setFirecrawlKey] = useState('fc-325872ba796344e3a3840f2f31090957');
   const [isChatUnderMaintenance, setIsChatUnderMaintenance] = useState<boolean>(true);
   const [showImportantBanner, setShowImportantBanner] = useState<boolean>(true);
   const [socialFacebook, setSocialFacebook]   = useState('');
@@ -1064,14 +1051,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     const config = await getGlobalConfig();
     if (config) {
       if (config.flutterwaveKey) setFlutterwaveKey(config.flutterwaveKey);
-      if (config.geminiKey)      setGeminiKey(config.geminiKey);
-      if (config.geminiKey2)     setGeminiKey2(config.geminiKey2);
-      if (config.geminiKey3)     setGeminiKey3(config.geminiKey3);
-      if (config.newsKeyPref)    setNewsKeyPref(config.newsKeyPref);
-      if (config.calcKeyPref)    setCalcKeyPref(config.calcKeyPref);
       if (config.developerPhoto) setDeveloperPhoto(config.developerPhoto);
-      if (config.featureKeys)    setFeatureKeys(config.featureKeys);
-      if (config.firecrawlKey)   setFirecrawlKey(config.firecrawlKey);
       if (config.isChatUnderMaintenance !== undefined) setIsChatUnderMaintenance(Boolean(config.isChatUnderMaintenance));
       else setIsChatUnderMaintenance(true);
       if (config.showImportantBanner !== undefined) setShowImportantBanner(Boolean(config.showImportantBanner));
@@ -1550,21 +1530,18 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       nairaland: socialNairaland, whatsapp: socialWhatsapp,
     };
     const contact = { email: contactEmail, whatsapp: contactWhatsApp, address: contactAddress, supportHours };
-    await saveGlobalConfig({ 
-      geminiKey, geminiKey2, geminiKey3, newsKeyPref, calcKeyPref, developerPhoto, flutterwaveKey, firecrawlKey, featureKeys, socialLinks, contact,
+    await saveGlobalConfig({
+      developerPhoto, flutterwaveKey, socialLinks, contact,
       isChatUnderMaintenance, showImportantBanner
     });
     try {
       localStorage.setItem('campusai_social_links', JSON.stringify(socialLinks));
-      if (geminiKey)      localStorage.setItem('campusai_gemini_key',   geminiKey);
-      if (geminiKey2)     localStorage.setItem('campusai_gemini_key_2', geminiKey2);
-      if (geminiKey3)     localStorage.setItem('campusai_gemini_key_3', geminiKey3);
-      if (firecrawlKey)   localStorage.setItem('campusai_firecrawl_key', firecrawlKey);
-      if (newsKeyPref)    localStorage.setItem('campusai_news_key_pref', newsKeyPref);
-      if (calcKeyPref)    localStorage.setItem('campusai_calc_key_pref', calcKeyPref);
       if (developerPhoto) localStorage.setItem('campusai_developer_photo', developerPhoto);
       localStorage.setItem('campusai_chat_maintenance', isChatUnderMaintenance ? 'true' : 'false');
       localStorage.setItem('campusai_show_important_banner', showImportantBanner ? 'true' : 'false');
+      ['campusai_gemini_key', 'campusai_gemini_key_2', 'campusai_gemini_key_3', 'campusai_firecrawl_key'].forEach((k) =>
+        localStorage.removeItem(k)
+      );
       window.dispatchEvent(new Event('storage'));
       window.dispatchEvent(new Event('campusai_config_updated'));
     } catch {}
@@ -3166,8 +3143,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           onClick={async () => {
                             const nextState = !isChatUnderMaintenance;
                             setIsChatUnderMaintenance(nextState);
-                            await saveGlobalConfig({ 
-                              geminiKey, geminiKey2, geminiKey3, newsKeyPref, calcKeyPref, developerPhoto, flutterwaveKey, featureKeys,
+                            await saveGlobalConfig({
+                              developerPhoto, flutterwaveKey,
                               isChatUnderMaintenance: nextState, showImportantBanner
                             });
                             localStorage.setItem('campusai_chat_maintenance', nextState ? 'true' : 'false');
@@ -3223,8 +3200,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           onClick={async () => {
                             const nextState = !showImportantBanner;
                             setShowImportantBanner(nextState);
-                            await saveGlobalConfig({ 
-                              geminiKey, geminiKey2, geminiKey3, newsKeyPref, calcKeyPref, developerPhoto, flutterwaveKey, featureKeys,
+                            await saveGlobalConfig({
+                              developerPhoto, flutterwaveKey,
                               isChatUnderMaintenance, showImportantBanner: nextState
                             });
                             localStorage.setItem('campusai_show_important_banner', nextState ? 'true' : 'false');
@@ -3305,47 +3282,18 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                     <div className="p-4 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/60 rounded-2xl text-xs text-blue-800 dark:text-blue-300 flex items-start gap-3">
                       <Info size={18} className="shrink-0 text-blue-600 dark:text-blue-400 mt-0.5" />
                       <div>
-                        <p className="font-bold">AI Model Precedence & Fallback Architecture</p>
+                        <p className="font-bold">Server-Side AI & Secret Management</p>
                         <p className="mt-1 text-[11px] text-blue-700 dark:text-blue-300/80 leading-relaxed">
-                          Primary AI inference uses Groq, OpenRouter, Nvidia, Mistral, and Cohere engines. Gemini API keys act strictly as secondary fallback options when primary providers are rate-limited or unconfigured.
+                          AI inference, Firecrawl research, Search, and ALOC question vault credentials are managed strictly through server-side environment variables (<code className="font-mono">GEMINI_API_KEY</code>, <code className="font-mono">GROQ_API_KEY</code>, <code className="font-mono">OPENROUTER_API_KEY</code>, <code className="font-mono">FIRECRAWL_API_KEY</code>, <code className="font-mono">ALOC_API_KEY</code>) and are never stored in Firestore or browser storage.
                         </p>
                       </div>
                     </div>
 
                     <div className="space-y-4">
-                      {[
-                        { label: 'Gemini API Key 1 (Fallback Provider)', val: geminiKey,      set: setGeminiKey,      ph: 'Gemini Fallback Key 1...' },
-                        { label: 'Gemini API Key 2 (Fallback Provider)', val: geminiKey2,     set: setGeminiKey2,     ph: 'Gemini Fallback Key 2...' },
-                        { label: 'Gemini API Key 3 (Fallback Provider)', val: geminiKey3,     set: setGeminiKey3,     ph: 'Gemini Fallback Key 3...' },
-                        { label: 'Firecrawl API Key (Web Scraping & Agent)', val: firecrawlKey, set: setFirecrawlKey, ph: 'fc-...' },
-                        { label: 'Flutterwave Public Key',              val: flutterwaveKey, set: setFlutterwaveKey, ph: 'FLWPUBK-...' },
-                      ].map(({ label, val, set, ph }) => (
-                        <div key={label}>
-                          <label className="text-[10px] font-black uppercase text-gray-500 ml-2">{label}</label>
-                          <input value={val} onChange={e => set(e.target.value)} placeholder={ph}
-                            className="w-full p-4 bg-white dark:bg-gray-950 rounded-2xl border-transparent focus:border-blue-500 outline-none dark:text-white font-mono mt-1 text-xs" />
-                        </div>
-                      ))}
-
-                      <div className="grid grid-cols-2 gap-4">
-                        <div>
-                          <label className="text-[10px] font-black uppercase text-gray-500 ml-2">News Generation Key</label>
-                          <select value={newsKeyPref} onChange={e => setNewsKeyPref(e.target.value)} className="w-full p-4 bg-white dark:bg-gray-950 rounded-2xl border-transparent focus:border-blue-500 outline-none dark:text-white text-xs mt-1">
-                            <option value="auto">Auto Pool</option>
-                            <option value="primary">Primary Key</option>
-                            <option value="backup2">Backup Key 2</option>
-                            <option value="backup3">Backup Key 3</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black uppercase text-gray-500 ml-2">Calculation Key</label>
-                          <select value={calcKeyPref} onChange={e => setCalcKeyPref(e.target.value)} className="w-full p-4 bg-white dark:bg-gray-950 rounded-2xl border-transparent focus:border-blue-500 outline-none dark:text-white text-xs mt-1">
-                            <option value="auto">Auto Pool</option>
-                            <option value="primary">Primary Key</option>
-                            <option value="backup2">Backup Key 2</option>
-                            <option value="backup3">Backup Key 3</option>
-                          </select>
-                        </div>
+                      <div>
+                        <label className="text-[10px] font-black uppercase text-gray-500 ml-2">Flutterwave Public Key</label>
+                        <input value={flutterwaveKey} onChange={e => setFlutterwaveKey(e.target.value)} placeholder="FLWPUBK-..."
+                          className="w-full p-4 bg-white dark:bg-gray-950 rounded-2xl border-transparent focus:border-blue-500 outline-none dark:text-white font-mono mt-1 text-xs" />
                       </div>
 
                       <div className="border border-dashed dark:border-gray-800 p-6 rounded-2xl flex flex-col items-center gap-4 bg-white dark:bg-gray-950">
@@ -4373,18 +4321,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                       )}
 
                       <div className="space-y-4 pt-2 border-t border-gray-200 dark:border-gray-800">
-                        <div className="space-y-1.5">
-                          <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest flex items-center justify-between">
-                            <span>Resend API Key</span>
-                            <a href="https://resend.com/api-keys" target="_blank" rel="noreferrer" className="text-blue-500 hover:underline lowercase font-medium">Get key</a>
-                          </label>
-                          <input
-                            type="password"
-                            value={resendApiKey}
-                            onChange={e => setResendApiKey(e.target.value)}
-                            placeholder="re_..."
-                            className="w-full px-4 py-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl text-xs font-mono text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all"
-                          />
+                        <div className="p-3 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/40 rounded-2xl text-[11px] text-blue-800 dark:text-blue-300 leading-relaxed">
+                          <span className="font-bold">Server-Side Resend Credentials:</span> Email delivery uses <code className="font-mono">RESEND_API_KEY</code> from the server environment and is never stored in or sent from the browser.
                         </div>
 
                         <div className="space-y-1.5">

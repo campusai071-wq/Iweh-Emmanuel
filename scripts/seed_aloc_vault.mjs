@@ -3,8 +3,13 @@ import fs from 'fs';
 import { initializeApp } from 'firebase/app';
 import { getFirestore, doc, setDoc } from 'firebase/firestore';
 
-const apiKey = "aloc_8AEgkpFC6LYcBCBRFpIPDLxBqKYRUFSTzHVNvxuK";
-const baseUrl = "https://dev.aloc.com.ng/api/v1";
+const apiKey = (process.env.ALOC_API_KEY || "").trim();
+const baseUrl = (process.env.ALOC_BASE_URL || "https://dev.aloc.com.ng/api/v1").replace(/\/$/, "");
+
+if (!apiKey) {
+  console.error("Missing ALOC_API_KEY environment variable. Set ALOC_API_KEY before running this script.");
+  process.exit(1);
+}
 
 const cfg = JSON.parse(fs.readFileSync('./firebase-applet-config.json', 'utf-8'));
 const app = initializeApp(cfg);

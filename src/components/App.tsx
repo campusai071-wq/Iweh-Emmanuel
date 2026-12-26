@@ -461,9 +461,11 @@ const AppContent: React.FC = () => {
         if (config.whatsapp) localStorage.setItem('campusai_whatsapp', config.whatsapp);
         if (config.supportEmail) localStorage.setItem('campusai_support_email', config.supportEmail);
         if (config.flutterwaveKey) localStorage.setItem('campusai_flutterwave_key', config.flutterwaveKey);
-        if (config.geminiKey) localStorage.setItem('campusai_gemini_key', config.geminiKey);
-        if (config.geminiKey2) localStorage.setItem('campusai_gemini_key_2', config.geminiKey2);
-        if (config.geminiKey3) localStorage.setItem('campusai_gemini_key_3', config.geminiKey3);
+        try {
+          ['campusai_gemini_key', 'campusai_gemini_key_2', 'campusai_gemini_key_3', 'campusai_firecrawl_key'].forEach((k) =>
+            localStorage.removeItem(k)
+          );
+        } catch {}
         if (config.developerPhoto) localStorage.setItem('campusai_developer_photo', config.developerPhoto);
         if (config.isChatUnderMaintenance !== undefined) {
           localStorage.setItem('campusai_chat_maintenance', config.isChatUnderMaintenance ? 'true' : 'false');

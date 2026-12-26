@@ -1,6 +1,6 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider } from "firebase/auth";
-import { getFirestore, initializeFirestore, setLogLevel } from "firebase/firestore";
+import { getFirestore, initializeFirestore, setLogLevel, doc, getDocFromServer } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 import firebaseConfig from '../../firebase-applet-config.json';
 declare var process: any;
@@ -17,28 +17,20 @@ if (typeof window !== 'undefined') {
   }
 }
 
-const env = (typeof import.meta !== 'undefined' && (import.meta as any).env) || {};
-const procEnv = (typeof process !== 'undefined' && process.env) || {};
-
-const getEnvVar = (key: string): string => {
-  return env[key] || procEnv[key] || "";
-};
-
 const resolvedFirebaseConfig = localFirebaseConfig || {
-  apiKey: getEnvVar('VITE_FIREBASE_API_KEY') || (firebaseConfig as any)?.apiKey || "",
-  authDomain: getEnvVar('VITE_FIREBASE_AUTH_DOMAIN') || (firebaseConfig as any)?.authDomain || "",
-  projectId: getEnvVar('VITE_FIREBASE_PROJECT_ID') || (firebaseConfig as any)?.projectId || "",
-  storageBucket: getEnvVar('VITE_FIREBASE_STORAGE_BUCKET') || (firebaseConfig as any)?.storageBucket || "",
-  messagingSenderId: getEnvVar('VITE_FIREBASE_MESSAGING_SENDER_ID') || (firebaseConfig as any)?.messagingSenderId || "",
-  appId: getEnvVar('VITE_FIREBASE_APP_ID') || (firebaseConfig as any)?.appId || "",
-  firestoreDatabaseId: getEnvVar('VITE_FIREBASE_DATABASE_ID') || (firebaseConfig as any)?.firestoreDatabaseId || "(default)"
+  apiKey: import.meta.env?.VITE_FIREBASE_API_KEY || (firebaseConfig as any)?.apiKey || "",
+  authDomain: import.meta.env?.VITE_FIREBASE_AUTH_DOMAIN || (firebaseConfig as any)?.authDomain || "",
+  projectId: import.meta.env?.VITE_FIREBASE_PROJECT_ID || (firebaseConfig as any)?.projectId || "",
+  storageBucket: import.meta.env?.VITE_FIREBASE_STORAGE_BUCKET || (firebaseConfig as any)?.storageBucket || "",
+  messagingSenderId: import.meta.env?.VITE_FIREBASE_MESSAGING_SENDER_ID || (firebaseConfig as any)?.messagingSenderId || "",
+  appId: import.meta.env?.VITE_FIREBASE_APP_ID || (firebaseConfig as any)?.appId || "",
+  firestoreDatabaseId: import.meta.env?.VITE_FIREBASE_DATABASE_ID || (firebaseConfig as any)?.firestoreDatabaseId || "(default)"
 };
 
-export const GOOGLE_CLIENT_ID = getEnvVar('VITE_GOOGLE_CLIENT_ID') || "839188766880-3mp5ipa6d34vl7kics86rnhgk0sg6fh1.apps.googleusercontent.com";
+export const GOOGLE_CLIENT_ID = import.meta.env?.VITE_GOOGLE_CLIENT_ID || "839188766880-3mp5ipa6d34vl7kics86rnhgk0sg6fh1.apps.googleusercontent.com";
 
 export const MASTER_CONFIG = {
-  GEMINI_API_KEY: getEnvVar('VITE_GEMINI_API_KEY') || getEnvVar('GEMINI_API_KEY') || "", 
-  FLUTTERWAVE_PUBLIC_KEY: getEnvVar('VITE_FLUTTERWAVE_PUBLIC_KEY') || "",
+  FLUTTERWAVE_PUBLIC_KEY: import.meta.env?.VITE_FLUTTERWAVE_PUBLIC_KEY || "",
   GOOGLE_CLIENT_ID,
   FIREBASE: resolvedFirebaseConfig
 };
@@ -71,3 +63,24 @@ try {
 export const db = firestoreInstance;
 export const googleProvider = new GoogleAuthProvider();
 export const storage = getStorage(app);
+
+export async function testFirestoreConnection(): Promise<void> {
+  if (!db) return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.toLowerCase().includes('permission denied on the service')) {
+      console.warn(
+        `[CampusAI Firebase] Cloud Firestore service is blocked or disabled for project "${configNode.projectId}". Enable Cloud Firestore API and check API key restrictions in Google Cloud Console.`
+      );
+    } else if (msg.includes('the client is offline')) {
+      console.error("Please check your Firebase configuration.");
+    }
+  }
+}
+
+if (typeof window !== 'undefined' && import.meta.env?.MODE !== 'test') {
+  void testFirestoreConnection();
+}
+

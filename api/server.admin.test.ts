@@ -210,7 +210,7 @@ vi.mock("firebase/firestore", () => ({
   },
 }));
 
-import { app } from "./server";
+import { app, getAlocApiKey, getFirecrawlKeys, getGeminiKeys, getActiveApiKey } from "./server";
 import { resetFirebaseAdminForTesting } from "./firebaseAdmin";
 
 const ADMIN_CRED_ENV_KEYS = [
@@ -1222,6 +1222,213 @@ describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () 
       });
       expect(envVoucherReplay.status).toBe(409);
       expect((await envVoucherReplay.json()).code).toBe("VOUCHER_ALREADY_REDEEMED");
+    });
+  });
+
+  describe("ALOC & Secret Handling Safeguards", () => {
+    it("fails closed when ALOC_API_KEY is unset and does not fall back to a hardcoded literal", async () => {
+      const prevKey = process.env.ALOC_API_KEY;
+      delete process.env.ALOC_API_KEY;
+      try {
+        expect(getAlocApiKey()).toBe("");
+
+        const similarRes = await fetch(`${baseUrl}/api/aloc/similar/q-123`);
+        expect(similarRes.status).toBe(503);
+        const similarBody = await similarRes.json();
+        expect(similarBody.success).toBe(false);
+        expect(similarBody.error).toMatch(/ALOC_API_KEY/i);
+
+        // /api/aloc/subjects serves safe fallback metadata without calling upstream when key is absent
+        const subjectsRes = await fetch(`${baseUrl}/api/aloc/subjects`);
+        expect(subjectsRes.status).toBe(200);
+        const subjectsBody = await subjectsRes.json();
+        expect(Array.isArray(subjectsBody.data)).toBe(true);
+        expect(subjectsBody.data.length).toBeGreaterThan(0);
+
+        process.env.ALOC_API_KEY = "ALOC_API_KEY=aloc_test_mock_token_12345";
+        expect(getAlocApiKey()).toBe("aloc_test_mock_token_12345");
+      } finally {
+        if (prevKey === undefined) delete process.env.ALOC_API_KEY;
+        else process.env.ALOC_API_KEY = prevKey;
+      }
+    });
+
+    const withIsolatedProviderEnv = async (fn: () => Promise<void>) => {
+      const snapshot = { ...process.env };
+      try {
+        for (const [key, value] of Object.entries(process.env)) {
+          const upperKey = key.toUpperCase();
+          const val = typeof value === "string" ? value : "";
+          if (
+            upperKey.includes("GEMINI") ||
+            upperKey.includes("FIRECRAWL") ||
+            upperKey.includes("RESEND") ||
+            upperKey.includes("GOOGLE_API") ||
+            val.includes("AIzaSy") ||
+            val.includes("AQ.") ||
+            val.startsWith("fc-") ||
+            val.startsWith("re_")
+          ) {
+            delete process.env[key];
+          }
+        }
+        await fn();
+      } finally {
+        for (const key of Object.keys(process.env)) {
+          if (!(key in snapshot)) {
+            delete process.env[key];
+          }
+        }
+        for (const [key, value] of Object.entries(snapshot)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    };
+
+    it("enforces admin auth, server-only RESEND_API_KEY, and fails closed when Resend is unconfigured", async () => {
+      await withIsolatedProviderEnv(async () => {
+        enableMockAdminCredentials();
+
+        // Unauthenticated caller -> 401
+        const unauthRes = await fetch(`${baseUrl}/api/admin/send-email`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            recipients: ["student@example.com"],
+            subject: "Test",
+            htmlContent: "<p>Hello</p>",
+          }),
+        });
+        expect(unauthRes.status).toBe(401);
+
+        // Non-admin student & unverified admin email -> 403 ADMIN_FORBIDDEN
+        for (const callerToken of [TOKENS.student1, TOKENS.unverifiedAdminEmail]) {
+          const forbiddenRes = await fetch(`${baseUrl}/api/admin/send-email`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${callerToken}`,
+            },
+            body: JSON.stringify({
+              recipients: ["student@example.com"],
+              subject: "Test",
+              htmlContent: "<p>Hello</p>",
+            }),
+          });
+          expect(forbiddenRes.status).toBe(403);
+          expect((await forbiddenRes.json()).code).toBe("ADMIN_FORBIDDEN");
+        }
+
+        // Even with a spoofed browser-supplied apiKey or VITE_RESEND_API_KEY, server must fail closed with 503
+        process.env.VITE_RESEND_API_KEY = "re_spoofed_vite_key_12345";
+        const missingResendAdmin = await fetch(`${baseUrl}/api/admin/send-email`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${TOKENS.adminEmail}`,
+          },
+          body: JSON.stringify({
+            apiKey: "re_spoofed_browser_key_99999",
+            recipients: ["student@example.com"],
+            subject: "Test",
+            htmlContent: "<p>Hello</p>",
+          }),
+        });
+        expect(missingResendAdmin.status).toBe(503);
+        const missingAdminBody = await missingResendAdmin.json();
+        expect(missingAdminBody.success).toBe(false);
+        expect(missingAdminBody.code).toBe("EMAIL_PROVIDER_UNCONFIGURED");
+        expect(missingAdminBody.error).toMatch(/RESEND_API_KEY/i);
+
+        // Public calculation email endpoint also fails closed with 503 when RESEND_API_KEY is unset
+        const missingResendCalc = await fetch(`${baseUrl}/api/send-calculation-email`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: "student@example.com",
+            university: "UNILAG",
+            course: "Computer Science",
+            aggregateScore: "74.5",
+            departmentalCutoff: "70.0",
+            verdict: "Strong Standing",
+            probability: "High",
+          }),
+        });
+        expect(missingResendCalc.status).toBe(503);
+        const missingCalcBody = await missingResendCalc.json();
+        expect(missingCalcBody.success).toBe(false);
+        expect(missingCalcBody.code).toBe("EMAIL_PROVIDER_UNCONFIGURED");
+      });
+    });
+
+    it("fails closed when FIRECRAWL_API_KEY is missing and ignores VITE_FIRECRAWL_API_KEY on the server", async () => {
+      await withIsolatedProviderEnv(async () => {
+        enableMockAdminCredentials();
+        process.env.VITE_FIRECRAWL_API_KEY = "fc-vite_leaked_key_1234567890abcdef1234567890";
+
+        expect(getFirecrawlKeys()).toEqual([]);
+
+        const res = await fetch(`${baseUrl}/api/admin/firecrawl-research`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${TOKENS.adminEmail}`,
+          },
+          body: JSON.stringify({ universityName: "FUTA" }),
+        });
+        expect(res.status).toBe(503);
+        const body = await res.json();
+        expect(body.success).toBe(false);
+        expect(body.code).toBe("FIRECRAWL_UNCONFIGURED");
+        expect(body.error).toMatch(/FIRECRAWL_API_KEY/i);
+
+        process.env.FIRECRAWL_API_KEY = "fc-server_valid_key_1234567890abcdef1234567890";
+        expect(getFirecrawlKeys()).toEqual(["fc-server_valid_key_1234567890abcdef1234567890"]);
+      });
+    });
+
+    it("fails closed when GEMINI_API_KEY is missing and ignores VITE_GEMINI_API_KEY on the server", async () => {
+      await withIsolatedProviderEnv(async () => {
+        process.env.VITE_GEMINI_API_KEY = "AIzaSyViteLeakedKey12345678901234567890123";
+
+        expect(getActiveApiKey()).toBe("");
+        expect(getGeminiKeys()).toEqual([]);
+
+        const transcribeRes = await fetch(`${baseUrl}/api/ai/transcribe`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ audioBase64: "dGVzdA==", mimeType: "audio/webm" }),
+        });
+        expect(transcribeRes.status).toBe(503);
+        const transcribeBody = await transcribeRes.json();
+        expect(transcribeBody.success).toBe(false);
+        expect(transcribeBody.code).toBe("GEMINI_UNCONFIGURED");
+
+        const ttsRes = await fetch(`${baseUrl}/api/ai/tts`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: "Hello candidate" }),
+        });
+        expect(ttsRes.status).toBe(503);
+        const ttsBody = await ttsRes.json();
+        expect(ttsBody.success).toBe(false);
+        expect(ttsBody.code).toBe("GEMINI_UNCONFIGURED");
+
+        const voiceRes = await fetch(`${baseUrl}/api/ai/voice-assistant`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ userMessage: "What is FUTA cut-off?" }),
+        });
+        expect(voiceRes.status).toBe(503);
+        const voiceBody = await voiceRes.json();
+        expect(voiceBody.success).toBe(false);
+        expect(voiceBody.code).toBe("GEMINI_UNCONFIGURED");
+
+        process.env.GEMINI_API_KEY = "AIzaSyServerValidKey1234567890123456789012";
+        expect(getActiveApiKey()).toBe("AIzaSyServerValidKey1234567890123456789012");
+        expect(getGeminiKeys()).toContain("AIzaSyServerValidKey1234567890123456789012");
+      });
     });
   });
 });
