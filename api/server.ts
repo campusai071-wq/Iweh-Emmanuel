@@ -33,6 +33,32 @@ import {
 } from "./firebaseAdmin.js";
 import { injectSEO as seoInject, clearSeoCache } from "./seo.js";
 import { handleOgImageRequest, generateOgImageSvg } from "./ogImage.js";
+import { R2ConfigurationError, runR2SmokeTest } from "./r2.js";
+import {
+  cleanupVerifyPrefix,
+  extractS3Error,
+  initPresignVerifySession,
+  runServerSidePresignVerify,
+} from "./r2PresignVerify.js";
+import {
+  cleanupExpiredUploadSessions,
+  completeDocumentUpload,
+  createR2VaultStorageAdapter,
+  getDocumentFileStream,
+  getResearchDocumentDetail,
+  getResearchVaultRegistry,
+  hardPurgeResearchDocument,
+  initiateDocumentUpload,
+  initiateNewVersionUpload,
+  listResearchDocuments,
+  loadCanonicalInstitutions,
+  negotiateDocumentAccess,
+  restoreResearchDocument,
+  sendResearchVaultError,
+  softDeleteResearchDocument,
+  updateResearchDocumentMetadata,
+  updateResearchDocumentVerification,
+} from "./researchDocuments.js";
 import { handleArticleImageRequest, clearArticleImageCache } from "./articleImage.js";
 import universityData from "../src/data/universities.js";
 import { MOCK_NEWS } from "../src/constants.js";
@@ -669,6 +695,315 @@ app.get("/api/diag/keys", requireAdminAuth as any, (req, res) => {
 
 app.get("/api/debug/caps", requireAdminAuth as any, (req, res) => {
   res.json((global as any).lastScrapedTables || { error: "No data captured yet" });
+});
+
+// Temporary admin-protected Cloudflare R2 storage smoke test (fails closed if R2 env vars are unset)
+app.post("/api/admin/r2/smoke-test", requireAdminAuth as any, async (_req: any, res: any) => {
+  try {
+    const report = await runR2SmokeTest();
+    return res.status(report.success ? 200 : 500).json(report);
+  } catch (err: any) {
+    if (err instanceof R2ConfigurationError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+        missingEnvVars: err.missingEnvVars,
+      });
+    }
+    return res.status(502).json({
+      success: false,
+      code: "R2_OPERATION_FAILED",
+      error: err?.message || "R2 smoke test operation failed.",
+    });
+  }
+});
+
+// Temporary Phase 2A R2 presign & conditional-write compatibility verification routes (admin-only, isolated prefix)
+app.post("/api/admin/r2/presign-verify/init", requireAdminAuth as any, async (_req: any, res: any) => {
+  try {
+    const result = await initPresignVerifySession();
+    return res.status(200).json(result);
+  } catch (err: any) {
+    if (err instanceof R2ConfigurationError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+        missingEnvVars: err.missingEnvVars,
+      });
+    }
+    const details = extractS3Error(err);
+    return res.status(502).json({
+      success: false,
+      code: "R2_PRESIGN_VERIFY_INIT_FAILED",
+      error: details.message,
+      details,
+    });
+  }
+});
+
+app.post("/api/admin/r2/presign-verify/run-server", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const runId = typeof req.body?.runId === "string" ? req.body.runId.trim() : "";
+    const expectedSamplePdfBase64 =
+      typeof req.body?.expectedSamplePdfBase64 === "string" ? req.body.expectedSamplePdfBase64 : undefined;
+    const performCleanup = req.body?.performCleanup !== false;
+    const report = await runServerSidePresignVerify({
+      runId,
+      expectedSamplePdfBase64,
+      performCleanup,
+    });
+    return res.status(200).json(report);
+  } catch (err: any) {
+    if (err instanceof R2ConfigurationError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+        missingEnvVars: err.missingEnvVars,
+      });
+    }
+    const details = extractS3Error(err);
+    return res.status(err?.message?.includes("Invalid Phase 2A runId") ? 400 : 502).json({
+      success: false,
+      code: "R2_PRESIGN_VERIFY_SERVER_FAILED",
+      error: details.message,
+      details,
+    });
+  }
+});
+
+app.post("/api/admin/r2/presign-verify/cleanup", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const runId = typeof req.body?.runId === "string" ? req.body.runId.trim() : "";
+    const result = await cleanupVerifyPrefix(runId);
+    return res.status(result.ok ? 200 : 500).json(result);
+  } catch (err: any) {
+    if (err instanceof R2ConfigurationError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+        missingEnvVars: err.missingEnvVars,
+      });
+    }
+    const details = extractS3Error(err);
+    return res.status(err?.message?.includes("Invalid Phase 2A runId") ? 400 : 502).json({
+      success: false,
+      code: "R2_PRESIGN_VERIFY_CLEANUP_FAILED",
+      error: details.message,
+      details,
+    });
+  }
+});
+
+// ─── Phase 2B: Historical Research Document Vault Routes (Admin-Only, Isolated) ─
+const buildResearchVaultDeps = () => ({
+  db: requireAdminDb(),
+  storage: createR2VaultStorageAdapter(),
+});
+
+app.get("/api/admin/research/documents/meta/registry", requireAdminAuth as any, async (_req: any, res: any) => {
+  try {
+    const db = requireAdminDb();
+    const instMap = await loadCanonicalInstitutions(db);
+    return res.status(200).json({
+      success: true,
+      ...getResearchVaultRegistry(),
+      institutions: Array.from(instMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+    });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.post("/api/admin/research/documents/uploads/initiate", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const result = await initiateDocumentUpload(req.body, req.authUser, buildResearchVaultDeps());
+    return res.status(201).json({ success: true, ...result });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.post("/api/admin/research/documents/:documentId/versions/initiate", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const result = await initiateNewVersionUpload(
+      String(req.params.documentId || ""),
+      req.body,
+      req.authUser,
+      buildResearchVaultDeps()
+    );
+    return res.status(201).json({ success: true, ...result });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.post("/api/admin/research/documents/uploads/:sessionId/complete", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const result = await completeDocumentUpload(
+      String(req.params.sessionId || ""),
+      req.authUser,
+      buildResearchVaultDeps()
+    );
+    return res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.post("/api/admin/research/documents/sessions/cleanup", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const result = await cleanupExpiredUploadSessions(req.authUser, buildResearchVaultDeps());
+    return res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.get("/api/admin/research/documents", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const result = await listResearchDocuments(req.query || {}, buildResearchVaultDeps());
+    return res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.get("/api/admin/research/documents/:documentId", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const result = await getResearchDocumentDetail(String(req.params.documentId || ""), buildResearchVaultDeps());
+    return res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.patch("/api/admin/research/documents/:documentId", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const document = await updateResearchDocumentMetadata(
+      String(req.params.documentId || ""),
+      req.body || {},
+      req.authUser,
+      buildResearchVaultDeps()
+    );
+    return res.status(200).json({ success: true, document });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.post("/api/admin/research/documents/:documentId/verification", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const document = await updateResearchDocumentVerification(
+      String(req.params.documentId || ""),
+      req.body || {},
+      req.authUser,
+      buildResearchVaultDeps()
+    );
+    return res.status(200).json({ success: true, document });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.get("/api/admin/research/documents/:documentId/access", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const version = req.query?.version ? Number(req.query.version) : undefined;
+    const intent = req.query?.intent === "download" ? "download" : "preview";
+    const access = await negotiateDocumentAccess(
+      String(req.params.documentId || ""),
+      { version, intent },
+      req.authUser,
+      buildResearchVaultDeps()
+    );
+    return res.status(200).json({ success: true, ...access });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.get("/api/admin/research/documents/:documentId/file", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const version = req.query?.version ? Number(req.query.version) : undefined;
+    const intent = req.query?.intent === "download" ? "download" : "preview";
+    const file = await getDocumentFileStream(
+      String(req.params.documentId || ""),
+      { version, intent },
+      req.authUser,
+      buildResearchVaultDeps()
+    );
+    res.setHeader("Content-Type", file.contentType);
+    res.setHeader("Content-Length", String(file.contentLength));
+    res.setHeader("Content-Disposition", file.disposition);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
+    file.stream.on("error", () => {
+      if (!res.headersSent) res.status(502).end();
+      else res.end();
+    });
+    file.stream.pipe(res);
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.post("/api/admin/research/documents/:documentId/soft-delete", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const document = await softDeleteResearchDocument(
+      String(req.params.documentId || ""),
+      req.body || {},
+      req.authUser,
+      buildResearchVaultDeps()
+    );
+    return res.status(200).json({ success: true, document });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.post("/api/admin/research/documents/:documentId/restore", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const document = await restoreResearchDocument(
+      String(req.params.documentId || ""),
+      req.body || {},
+      req.authUser,
+      buildResearchVaultDeps()
+    );
+    return res.status(200).json({ success: true, document });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.post("/api/admin/research/documents/:documentId/purge", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const result = await hardPurgeResearchDocument(
+      String(req.params.documentId || ""),
+      req.body || {},
+      req.authUser,
+      buildResearchVaultDeps()
+    );
+    return res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
 });
 
 app.all("/api/health", (req, res) => {

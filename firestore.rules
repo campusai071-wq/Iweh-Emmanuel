@@ -458,5 +458,48 @@ service cloud.firestore {
       allow read: if true;
       allow write: if true;
     }
+
+    // ─── Historical Admission Research Document Vault (Phase 2B) ──────────────
+    // Strictly Admin-SDK-only via authenticated Express routes.
+    // All direct browser/client reads and writes are explicitly denied.
+    match /historical_research_documents/{documentId} {
+      allow read, write: if false;
+
+      match /versions/{versionId} {
+        allow read, write: if false;
+      }
+
+      match /{nested=**} {
+        allow read, write: if false;
+      }
+    }
+
+    match /historical_research_upload_sessions/{sessionId} {
+      allow read, write: if false;
+
+      match /{nested=**} {
+        allow read, write: if false;
+      }
+    }
+
+    match /historical_research_audit_logs/{auditId} {
+      allow read, write: if false;
+
+      match /{nested=**} {
+        allow read, write: if false;
+      }
+    }
+
+    match /historical_research_checksums/{sha256} {
+      allow read, write: if false;
+
+      match /references/{refId} {
+        allow read, write: if false;
+      }
+
+      match /{nested=**} {
+        allow read, write: if false;
+      }
+    }
   }
 }

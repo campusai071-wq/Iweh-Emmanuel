@@ -6,7 +6,7 @@ import {
   Globe, Clock, Eye, Sliders, Plus, Search, FileJson, Sparkles, Info, Mail,
   Smartphone, Download, ArrowLeft, CheckCircle2, Edit, Youtube, Image as ImageIcon, FileText,
   ChevronDown, AlertTriangle, XCircle, Wrench, Megaphone, EyeOff, ToggleLeft, ToggleRight, Power, Layout, Calculator, BookOpen, GraduationCap, Copy,
-  Menu, ChevronLeft, ChevronRight, Command, Bell, Layers, ExternalLink, ChevronUp, Radio
+  Menu, ChevronLeft, ChevronRight, Command, Bell, Layers, ExternalLink, ChevronUp, Radio, Archive
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ArticleImagesUploader } from './ArticleImagesUploader';
@@ -46,6 +46,8 @@ import { AdminAdsAndPartners } from './AdminAdsAndPartners';
 import CalculationStats from './CalculationStats';
 import { FileUploadHubModal } from './FileUploadHubModal';
 import { formatNewsPostTime } from '../utils/dateUtils';
+import { TempR2PresignVerifyPanel } from './TempR2PresignVerifyPanel';
+import HistoricalResearchVaultTab from './HistoricalResearchVaultTab';
 
 // ─── Nigerian timezone helpers ────────────────────────────────────────────────
 
@@ -89,6 +91,7 @@ export type AdminTab =
   | 'link_pictures'
   | 'stats'
   | 'pdf_management'
+  | 'historical_research_vault'
   | 'news_ticker';
 
 export interface TabItemConfig {
@@ -131,6 +134,7 @@ export const ADMIN_TAB_CATEGORIES: TabCategoryConfig[] = [
       { id: 'admissions_kb', label: 'Admissions KB', icon: Sparkles, desc: 'Direct knowledge base explorer & cloud sync' },
       { id: 'intelligence', label: 'AI Intelligence', icon: Database, desc: 'Prompt rules & institutional ground truth' },
       { id: 'pdf_management', label: 'PDF & Syllabus Hub', icon: FileText, desc: 'Official syllabuses, brochures & documents' },
+      { id: 'historical_research_vault', label: 'Research Vault', icon: Archive, desc: 'Private historical admission document archive' },
     ]
   },
   {
@@ -302,7 +306,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const tabParam = params.get('tab');
-    if (tabParam && ['analytics', 'ads_partners', 'infrastructure', 'cutoffs', 'accuracy', 'content', 'users', 'notifications', 'intelligence', 'admissions_kb', 'emails', 'link_pictures', 'stats', 'pdf_management', 'tool_users'].includes(tabParam)) {
+    if (tabParam && ['analytics', 'ads_partners', 'infrastructure', 'cutoffs', 'accuracy', 'content', 'users', 'notifications', 'intelligence', 'admissions_kb', 'emails', 'link_pictures', 'stats', 'pdf_management', 'historical_research_vault', 'tool_users'].includes(tabParam)) {
       setActiveTab(tabParam as any);
     }
   }, []);
@@ -3094,6 +3098,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
               {/* ── INFRASTRUCTURE TAB ── */}
               {activeTab === 'infrastructure' && (
                 <div className="space-y-8 text-left">
+                  <TempR2PresignVerifyPanel />
                   {/* System Feature Switches & Maintenance Control */}
                   <div className="p-6 bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 rounded-3xl space-y-6 text-white border border-indigo-500/30 shadow-2xl">
                     <div className="flex items-center justify-between border-b border-indigo-500/30 pb-4">
@@ -4973,6 +4978,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                   />
                 </div>
               )}
+              {activeTab === 'historical_research_vault' && <HistoricalResearchVaultTab />}
               {activeTab === 'notifications' && (
                 <div className="space-y-8">
                   <div className="p-6 bg-gray-50 dark:bg-gray-900 rounded-3xl space-y-6">
