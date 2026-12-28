@@ -77,3 +77,35 @@ Added `scripts/check-security-rules.mjs` and the `npm run security:check` comman
 ## Release instruction
 
 Do not blindly publish the rules. First run Firestore Rules Emulator tests for anonymous, guest, owner, different-user, and verified-admin access, then run the full build and regression suite. Only after those pass should the rules and server changes be deployed together. Until that happens, the production project remains in its previously confirmed live state.
+
+
+## Post-audit corrections (28 December 2026)
+
+A follow-up audit identified gaps in the first hardening pass. The review branch was updated without changing `main` or deploying anything.
+
+- Disabled direct client creation in `global_calculations`; the calculation API writes records through the Admin SDK.
+- Restricted `calculation_stats` client writes to admins; trusted server code remains responsible for counter updates.
+- Removed lifetime calculation, CBT, and CGPA usage counters from the owner-editable profile update allowlist.
+- Added an authenticated, transaction-based server endpoint for incrementing usage counters. The client no longer writes these counters directly to Firestore.
+- Tightened prediction feedback so only the prediction owner (or an admin) can update it, with type/range checks.
+- Added a strict field allowlist, required fields, status restrictions, and size/type limits for public partner applications.
+- Fixed the Vitest mock initialization order in `userService.test.ts`.
+- Updated the security invariant script to check that usage counters are server-managed.
+- Corrected the calculation-email security test to use a signed-in test user whose email matches the request.
+
+## Baseline-versus-patch attribution
+
+The following comparison was made against the current `main` branch:
+
+- **Pre-existing on main:** `calculation_stats` allowed public writes; `partners` allowed public create/update/delete; user profile updates broadly accepted owner-supplied fields. The security patch narrowed these permissions, and the follow-up corrections close the remaining identified gaps.
+- **Introduced by the security patch:** the top-level prediction feedback update branch did not bind the update to the prediction owner. The follow-up rules now bind feedback to the owner and validate its values.
+- **Present on the review branch only:** `global_calculations` had a public create rule. Direct client creation is now denied; the server-side calculator endpoint continues to write using Admin SDK.
+- **Pre-existing dependency issue:** `package.json` on both `main` and `security-hardening-review` lists dependencies that are absent from the root dependency lists in `package-lock.json`. This mismatch is not caused by the security patch. It still needs a reproducible lockfile regeneration and clean install before release.
+
+## Validation status after follow-up corrections
+
+- The changed source and rules were inspected on the review branch, and the security invariants were checked against the fetched files.
+- The full Vitest suite, TypeScript build, production build, and Firestore Rules Emulator tests have **not** been rerun after these follow-up commits. Do not treat the static checks as substitutes for those tests.
+- No GitHub Actions workflow is configured in the repository at this time.
+- The npm lockfile mismatch remains unresolved; do not run `npm ci` or deploy until it is corrected and a clean install succeeds.
+- `main`, live Firebase rules/data, Cloudflare R2 production configuration, and deployments were not modified by this follow-up work.
