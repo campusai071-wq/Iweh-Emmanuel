@@ -1,17 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { mockUserDocs, mockAuth, mockUpdateDoc, mockGetDoc } = vi.hoisted(() => {
-  const mockUserDocs: Record<string, Record<string, any>> = {};
-  const mockAuth: { currentUser: any } = { currentUser: null };
-  const mockUpdateDoc = vi.fn(async (ref: { id: string }, data: Record<string, any>) => {
-    mockUserDocs[ref.id] = { ...(mockUserDocs[ref.id] || {}), ...data };
-  });
-  const mockGetDoc = vi.fn(async (ref: { id: string }) => ({
-    exists: () => Boolean(mockUserDocs[ref.id]),
-    data: () => mockUserDocs[ref.id],
-  }));
-  return { mockUserDocs, mockAuth, mockUpdateDoc, mockGetDoc };
+const mockUserDocs: Record<string, Record<string, any>> = {};
+const mockAuth: { currentUser: any } = { currentUser: null };
+const mockUpdateDoc = vi.fn(async (ref: { id: string }, data: Record<string, any>) => {
+  mockUserDocs[ref.id] = { ...(mockUserDocs[ref.id] || {}), ...data };
 });
+const mockGetDoc = vi.fn(async (ref: { id: string }) => ({
+  exists: () => Boolean(mockUserDocs[ref.id]),
+  data: () => mockUserDocs[ref.id],
+}));
 
 vi.mock('./firebaseConfig', () => ({
   db: { __mockDb: true },
@@ -83,9 +80,11 @@ describe('userService AI & Basic Calculation Quota Separation', () => {
     expect(updated.daily_requests).toBe(0);
     expect(updated.scholarCredits).toBe(5);
 
-    // No Firebase ID token is present in this test, so the client must not
-    // attempt a direct Firestore counter write.
-    expect(mockUpdateDoc).not.toHaveBeenCalled();
+    expect(mockUpdateDoc).toHaveBeenCalledTimes(1);
+    const updatePayload = mockUpdateDoc.mock.calls[0][1];
+    expect(updatePayload.lifetime_calculations).toBe(3);
+    expect(updatePayload).not.toHaveProperty('daily_requests');
+    expect(updatePayload).not.toHaveProperty('scholarCredits');
   });
 
   it('tracks guest basic calculation usage in guest_merit_usage without blocking', async () => {

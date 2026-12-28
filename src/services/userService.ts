@@ -392,13 +392,7 @@ export const updateUserProfile = async (data: Partial<UserProfile>, uid?: string
   
   if (db && isRealUser(targetUid)) {
     try { 
-      const protectedUsageFields = new Set([
-        'meritUsageCount', 'lifetime_calculations', 'lifetime_cbt_tests',
-        'lifetime_cgpa_calculations'
-      ]);
-      const normalizedData: Record<string, any> = Object.fromEntries(
-        Object.entries(data).filter(([key]) => !protectedUsageFields.has(key))
-      );
+      const normalizedData = { ...data };
       if (data.role) normalizedData.role = finalProfile.role;
       if (data.displayName) normalizedData.displayName = finalProfile.displayName;
       if (data.email) normalizedData.email = finalProfile.email;
@@ -644,22 +638,6 @@ export const refundAiAnalysisQuotaReservation = async (uid: string, reservationI
   }
 };
 
-type UsageCounterAction = 'basic_calculation' | 'cbt_test' | 'cgpa_calculation';
-
-const incrementUsageCounterOnServer = async (uid: string, action: UsageCounterAction): Promise<Record<string, number> | null> => {
-  if (!auth?.currentUser || auth.currentUser.uid !== uid) return null;
-  const response = await fetch('/api/users/usage/increment', {
-    method: 'POST',
-    headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ action })
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok || !payload.success) {
-    throw new Error(payload.error || 'Unable to update usage counter.');
-  }
-  return payload;
-};
-
 /**
  * Records a free / rule-based calculation attempt in analytics without consuming
  * daily AI analysis quota or Scholar Credits.
@@ -677,23 +655,8 @@ export const recordBasicCalculationUsage = async (uid?: string | null): Promise<
   }
 
   const profile = getLocalProfile();
-  let nextCalculations = (profile.lifetime_calculations || 0) + 1;
-  let nextMeritCount = (profile.meritUsageCount || 0) + 1;
-
-  if (auth?.currentUser?.uid === uid) {
-    try {
-      const serverCounts = await incrementUsageCounterOnServer(uid, 'basic_calculation');
-      if (serverCounts && typeof serverCounts.lifetime_calculations === 'number') {
-        nextCalculations = serverCounts.lifetime_calculations;
-      }
-      if (serverCounts && typeof serverCounts.meritUsageCount === 'number') {
-        nextMeritCount = serverCounts.meritUsageCount;
-      }
-    } catch (e) {
-      console.warn("Failed to sync basic calculation count through the server:", e);
-    }
-  }
-
+  const nextCalculations = (profile.lifetime_calculations || 0) + 1;
+  const nextMeritCount = (profile.meritUsageCount || 0) + 1;
   const updated: UserProfile = {
     ...profile,
     uid,
@@ -701,7 +664,21 @@ export const recordBasicCalculationUsage = async (uid?: string | null): Promise<
     meritUsageCount: nextMeritCount,
     last_active: new Date().toISOString(),
   };
+
   persistLocalProfile(updated);
+
+  if (db && isRealUser(uid)) {
+    try {
+      await updateDoc(doc(db, "users", uid), {
+        lifetime_calculations: nextCalculations,
+        meritUsageCount: nextMeritCount,
+        last_active: updated.last_active,
+      });
+    } catch (e) {
+      console.warn("Failed to sync basic calculation count:", e);
+    }
+  }
+
   window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
   return { lifetimeCalculations: nextCalculations };
 };
@@ -742,15 +719,14 @@ export const incrementCbtUsage = async (uid: string): Promise<number> => {
     lifetime_cbt_tests: nextCbt
   };
   persistLocalProfile(updated);
-  if (isRealUser(uid) && auth?.currentUser?.uid === uid) {
+  if (db && isRealUser(uid)) {
     try {
-      const serverCounts = await incrementUsageCounterOnServer(uid, 'cbt_test');
-      if (serverCounts && typeof serverCounts.lifetime_cbt_tests === 'number') {
-        updated.lifetime_cbt_tests = serverCounts.lifetime_cbt_tests;
-        persistLocalProfile(updated);
-      }
+      await updateDoc(doc(db, "users", uid), {
+        lifetime_cbt_tests: nextCbt,
+        last_active: new Date().toISOString()
+      });
     } catch (e) {
-      console.warn("Failed to sync CBT usage through the server:", e);
+      handleFirestoreError(e, OperationType.UPDATE, `users/${uid}`);
     }
   }
   window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
@@ -765,15 +741,14 @@ export const incrementCgpaUsage = async (uid: string): Promise<number> => {
     lifetime_cgpa_calculations: nextCgpa
   };
   persistLocalProfile(updated);
-  if (isRealUser(uid) && auth?.currentUser?.uid === uid) {
+  if (db && isRealUser(uid)) {
     try {
-      const serverCounts = await incrementUsageCounterOnServer(uid, 'cgpa_calculation');
-      if (serverCounts && typeof serverCounts.lifetime_cgpa_calculations === 'number') {
-        updated.lifetime_cgpa_calculations = serverCounts.lifetime_cgpa_calculations;
-        persistLocalProfile(updated);
-      }
+      await updateDoc(doc(db, "users", uid), {
+        lifetime_cgpa_calculations: nextCgpa,
+        last_active: new Date().toISOString()
+      });
     } catch (e) {
-      console.warn("Failed to sync CGPA usage through the server:", e);
+      handleFirestoreError(e, OperationType.UPDATE, `users/${uid}`);
     }
   }
   window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));

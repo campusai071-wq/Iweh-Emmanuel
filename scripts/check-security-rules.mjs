@@ -14,9 +14,9 @@ assert(!/allow\s+(?:read,\s*write|write|create,\s*update,\s*delete):\s*if\s*true
   'Unrestricted public Firestore write permission detected.');
 assert(/function\s+isAdmin\(\)[\s\S]*?email_verified\s*==\s*true/.test(firestore),
   'Firestore admin access must require a verified email claim.');
-assert(/match\s+\/users\/\{userId\}[\s\S]*?affectedKeys\(\)\.hasOnly\(\[[\s\S]*?meritUsageCount/.test(firestore)
-  && !/affectedKeys\(\)\.hasOnly\(\[[^\]]*(?:scholarCredits|is_premium|daily_requests|daily_chats|referral_count)/.test(firestore),
-  'User-owned profile updates must not include entitlement or quota fields.');
+assert(/match\s+\/users\/\{userId\}[\s\S]*?affectedKeys\(\)\.hasOnly\(/.test(firestore)
+  && !/affectedKeys\(\)\.hasOnly\(\[[^\]]*(?:scholarCredits|is_premium|daily_requests|daily_chats|referral_count|meritUsageCount|lifetime_calculations|lifetime_cbt_tests|lifetime_cgpa_calculations)/.test(firestore),
+  'User-owned profile updates must not include entitlement or usage-counter fields.');
 assert(/match\s+\/users\/\{userId\}[\s\S]*?allow\s+list:\s*if\s+isAdmin\(\)/.test(firestore),
   'User profile listing must be admin-only.');
 for (const collection of ['cgpa_history', 'cbt_history', 'predictions', 'admission_outcomes', 'exam_sessions', 'user_files']) {
@@ -30,6 +30,8 @@ assert(/allow\s+delete:\s*if\s+request\.auth\s*!=\s*null\s*&&\s*request\.auth\.u
   'Personal Storage uploads must allow owner-only deletion.');
 assert(/resolvePdfTarget\(/.test(server) && /lookup:\s*\(/.test(server) && /MAX_EXTERNAL_PDF_BYTES/.test(server),
   'External PDF fetching must validate targets, redirects and response size.');
+assert(/app\.post\("\/api\/users\/usage\/increment",\s*requireAuthenticatedUser/.test(server),
+  'Usage counters must be incremented through authenticated server endpoints.');
 assert(/app\.post\("\/api\/users\/quota\/consume-ai",\s*requireAuthenticatedUser/.test(server) && /app\.post\("\/api\/users\/quota\/consume-chat",\s*requireAuthenticatedUser/.test(server) && /app\.post\("\/api\/users\/quota\/complete-ai",\s*requireAuthenticatedUser/.test(server) && /app\.post\("\/api\/users\/quota\/refund-ai",\s*requireAuthenticatedUser/.test(server),
   'AI and chat quotas must be server-authoritative.');
 assert(/app\.post\("\/api\/referrals\/track",\s*requireAuthenticatedUser/.test(server),

@@ -712,47 +712,6 @@ app.post("/api/referrals/track", requireAuthenticatedUser as any, async (req: an
   }
 });
 
-// Server-authoritative usage counters. The browser may request one event
-// increment, but cannot choose a UID or write counter values directly.
-app.post("/api/users/usage/increment", requireAuthenticatedUser as any, async (req: any, res: any) => {
-  try {
-    const uid = String(req.authUser?.uid || "");
-    const action = String(req.body?.action || "");
-    const fieldsByAction: Record<string, string[]> = {
-      basic_calculation: ["lifetime_calculations", "meritUsageCount"],
-      cbt_test: ["lifetime_cbt_tests"],
-      cgpa_calculation: ["lifetime_cgpa_calculations"],
-    };
-    const fields = fieldsByAction[action];
-    if (!uid || !fields) {
-      return res.status(400).json({ success: false, error: "Invalid usage event." });
-    }
-
-    const adb = requireAdminDb();
-    const userRef = adb.collection("users").doc(uid);
-    const result = await adb.runTransaction(async (tx: any) => {
-      const snap = await tx.get(userRef);
-      if (!snap.exists) return null;
-      const data = snap.data() || {};
-      const update: Record<string, any> = { last_active: new Date().toISOString() };
-      for (const field of fields) {
-        update[field] = Math.max(0, Number(data[field]) || 0) + 1;
-      }
-      tx.update(userRef, update);
-      return update;
-    });
-
-    if (!result) {
-      return res.status(404).json({ success: false, error: "User profile not found." });
-    }
-    return res.json({ success: true, ...result });
-  } catch (err: any) {
-    console.error("[Usage Counter] Increment failed:", err);
-    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
-    return res.status(503).json({ success: false, error: "Usage counter service is temporarily unavailable." });
-  }
-});
-
 // Atomic server-authoritative AI analysis quota. Client-side localStorage is
 // only a display cache and is never trusted to grant paid provider access.
 app.post("/api/users/quota/consume-ai", requireAuthenticatedUser as any, async (req: any, res: any) => {
