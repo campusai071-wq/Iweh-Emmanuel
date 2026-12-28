@@ -287,6 +287,111 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["question", "options"]
+    },
+    "HistoricalResearchDocument": {
+      "title": "Historical Research Document",
+      "description": "Private admin-only metadata record for archived historical admission research documents stored in Cloudflare R2.",
+      "type": "object",
+      "properties": {
+        "documentId": { "type": "string" },
+        "institutionId": { "type": "string" },
+        "institutionName": { "type": "string" },
+        "documentScope": { "type": "string", "enum": ["INSTITUTIONAL", "NATIONAL", "MULTI_INSTITUTION"] },
+        "coveredInstitutionIds": { "type": "array", "items": { "type": "string" } },
+        "academicSession": { "type": "string" },
+        "coveredAcademicSessions": { "type": "array", "items": { "type": "string" } },
+        "documentCategory": { "type": "string" },
+        "title": { "type": "string" },
+        "originalFilename": { "type": "string" },
+        "contentType": { "type": "string" },
+        "fileSize": { "type": "integer" },
+        "sha256": { "type": "string" },
+        "storageKey": { "type": "string" },
+        "sourceTier": { "type": "string", "enum": ["OFFICIAL_INSTITUTIONAL", "OFFICIAL_NATIONAL", "CREDIBLE_SECONDARY", "RECONSTRUCTED_ESTIMATE", "PERSONAL_RECOLLECTION"] },
+        "verificationStatus": { "type": "string", "enum": ["VERIFIED", "PENDING", "DISPUTED"] },
+        "version": { "type": "integer" },
+        "isDeleted": { "type": "boolean" },
+        "purgeState": { "type": "string", "enum": ["NONE", "PURGING", "PURGED"] },
+        "checksumSyncState": { "type": "string", "enum": ["SYNCED", "PENDING_DEACTIVATE", "PENDING_RESTORE", "PENDING_PURGE"] },
+        "evidenceLinkCount": { "type": "integer" },
+        "uploadedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["documentId", "institutionId", "academicSession", "documentCategory", "title", "sha256", "storageKey", "version"]
+    },
+    "HistoricalResearchDocumentVersion": {
+      "title": "Historical Research Document Version",
+      "description": "Immutable version record nested under a historical research document.",
+      "type": "object",
+      "properties": {
+        "documentId": { "type": "string" },
+        "version": { "type": "integer" },
+        "storageKey": { "type": "string" },
+        "sha256": { "type": "string" },
+        "originalFilename": { "type": "string" },
+        "contentType": { "type": "string" },
+        "fileSize": { "type": "integer" },
+        "sourceTier": { "type": "string" },
+        "verificationStatus": { "type": "string" },
+        "uploadedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["documentId", "version", "storageKey", "sha256"]
+    },
+    "HistoricalResearchUploadSession": {
+      "title": "Historical Research Upload Session",
+      "description": "Server-managed upload lifecycle, lease fencing, promotion state, and cleanup state record.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string" },
+        "documentId": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING_UPLOAD", "VERIFYING", "COMPLETED", "EXPIRED", "FAILED"] },
+        "promotionState": { "type": "string", "enum": ["NONE", "SEALING", "SEALED_VERIFIED", "PROMOTING", "PERMANENT_VERIFIED"] },
+        "cleanupState": { "type": "string", "enum": ["PENDING_CLEANUP", "CLEANED"] },
+        "stagingKey": { "type": "string" },
+        "presignedUrlExpiresAt": { "type": "string", "format": "date-time" },
+        "sessionCompletionExpiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "documentId", "status", "stagingKey"]
+    },
+    "HistoricalResearchAuditLog": {
+      "title": "Historical Research Audit Log",
+      "description": "Immutable administrative action audit trail retained even after hard purge.",
+      "type": "object",
+      "properties": {
+        "auditId": { "type": "string" },
+        "action": { "type": "string" },
+        "documentId": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["auditId", "action", "timestamp"]
+    },
+    "HistoricalResearchChecksum": {
+      "title": "Historical Research Checksum Aggregate",
+      "description": "Bounded SHA-256 reference counter and canonical pointer.",
+      "type": "object",
+      "properties": {
+        "sha256": { "type": "string" },
+        "activeCount": { "type": "integer" },
+        "totalCount": { "type": "integer" },
+        "purgedCount": { "type": "integer" },
+        "canonicalDocumentId": { "type": "string" },
+        "canonicalVersion": { "type": "integer" }
+      },
+      "required": ["sha256", "activeCount", "totalCount", "purgedCount"]
+    },
+    "HistoricalResearchChecksumReference": {
+      "title": "Historical Research Checksum Reference",
+      "description": "Per-version idempotent reference record under a checksum aggregate.",
+      "type": "object",
+      "properties": {
+        "refId": { "type": "string" },
+        "sha256": { "type": "string" },
+        "documentId": { "type": "string" },
+        "version": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "opStatus": { "type": "string", "enum": ["ACTIVE", "DEACTIVATED", "PURGED"] }
+      },
+      "required": ["refId", "sha256", "documentId", "version", "active", "opStatus"]
     }
   },
   "firestore": {
@@ -449,6 +554,30 @@
     "platform_settings/{settingId}": {
       "schema": "object",
       "description": "Dynamic pricing, package rates, admin contact, and platform runtime configurations."
+    },
+    "historical_research_documents/{documentId}": {
+      "schema": "HistoricalResearchDocument",
+      "description": "Server-only private historical admission research document metadata (client access denied)."
+    },
+    "historical_research_documents/{documentId}/versions/{versionId}": {
+      "schema": "HistoricalResearchDocumentVersion",
+      "description": "Server-only immutable version records (client access denied)."
+    },
+    "historical_research_upload_sessions/{sessionId}": {
+      "schema": "HistoricalResearchUploadSession",
+      "description": "Server-only upload lifecycle and fencing lease records (client access denied)."
+    },
+    "historical_research_audit_logs/{auditId}": {
+      "schema": "HistoricalResearchAuditLog",
+      "description": "Server-only immutable audit logs retained after purge (client access denied)."
+    },
+    "historical_research_checksums/{sha256}": {
+      "schema": "HistoricalResearchChecksum",
+      "description": "Server-only SHA-256 aggregate counters (client access denied)."
+    },
+    "historical_research_checksums/{sha256}/references/{refId}": {
+      "schema": "HistoricalResearchChecksumReference",
+      "description": "Server-only per-version idempotent checksum references (client access denied)."
     }
   }
 }

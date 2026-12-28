@@ -18,7 +18,7 @@ service cloud.firestore {
 
     function isAdmin() {
       // Hardcoded admin for bootstrapping or check against admins collection
-      return isSignedIn() && (
+      return isSignedIn() && request.auth.token.email_verified == true && (
         request.auth.token.email == 'eiweh123@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
@@ -171,43 +171,70 @@ service cloud.firestore {
     }
 
     // --- COLLECTIONS ---
-
+    // User profile documents are private. Privileged entitlement fields are
+    // server/admin managed; browser clients cannot change entitlement or quota fields.
     match /users/{userId} {
       allow get: if isOwner(userId) || isAdmin();
-      allow list: if isSignedIn();
-      allow create: if isOwner(userId) && isValidUser(incoming()) && incoming().keys().hasAll(['uid']);
-      
-      allow update: if (isOwner(userId) && isValidUser(incoming())) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (isOwner(userId)
+        && isValidUser(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().role in ['Pre-Admission', 'In-Campus', 'Graduate/Alumni', 'School/Institution']
+        && incoming().keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL', 'role', 'createdAt',
+          'last_active', 'targetCourse', 'university', 'targetUTMEScore',
+          'jambScore', 'utmeSubjects', 'olevelGrades', 'journey_progress',
+          'academicProfile', 'admissionStatus', 'targetScore'
+        ]));
+      allow update: if isAdmin() || (
+        isOwner(userId)
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().role in ['Pre-Admission', 'In-Campus', 'Graduate/Alumni', 'School/Institution']
+        && incoming().get('is_premium', false) == existing().get('is_premium', false)
+        && incoming().get('premium_activated_at', '') == existing().get('premium_activated_at', '')
+        && incoming().get('referral_count', 0) == existing().get('referral_count', 0)
+        && incoming().get('registration_reward_granted', false) == existing().get('registration_reward_granted', false)
+        && incoming().get('scholarCredits', 0) <= existing().get('scholarCredits', 0)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'email', 'photoURL', 'role', 'targetCourse', 'university',
+          'targetUTMEScore', 'jambScore', 'utmeSubjects', 'olevelGrades',
+          'journey_progress', 'academicProfile', 'admissionStatus', 'targetScore',
+          'meritUsageCount', 'lifetime_calculations', 'lifetime_cbt_tests',
+          'lifetime_cgpa_calculations', 'last_active', 'updated_at'
+        ])
+      );
       allow delete: if isAdmin();
 
       match /profile/data {
         allow read, write: if isOwner(userId) || isAdmin();
       }
-
       match /chatHistory/data {
         allow read, write: if isOwner(userId) || isAdmin();
       }
-
       match /activities/{activityId} {
-        allow read, write: if isOwner(userId) || isAdmin();
+        allow read: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId) && incoming().uid == request.auth.uid;
+        allow update, delete: if isOwner(userId) || isAdmin();
       }
-
       match /predictions/{predictionId} {
         allow read, write: if isOwner(userId) || isAdmin();
       }
-
       match /bookmarks/{bookmarkId} {
         allow read, write: if isOwner(userId) || isAdmin();
       }
-
       match /search_history/{historyId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+      match /calculationAttempts/{attemptId} {
         allow read, write: if isOwner(userId) || isAdmin();
       }
     }
 
     match /payments/{paymentId} {
-      allow create: if isSignedIn() && incoming().uid == request.auth.uid;
       allow read: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      // Payment records are written only after server-side gateway verification.
+      allow create, update, delete: if isAdmin();
     }
 
     match /news/{newsId} {
@@ -215,7 +242,6 @@ service cloud.firestore {
       allow create, update: if isAdmin() && isValidNews(incoming());
       allow delete: if isAdmin();
     }
-
     match /news_articles/{articleId} {
       allow read: if true;
       allow create, update: if isAdmin() && isValidNews(incoming());
@@ -225,238 +251,335 @@ service cloud.firestore {
     match /comments/{commentId} {
       allow read: if true;
       allow create: if isEmailVerified() && isValidComment(incoming());
-      allow update: if (isAdmin() || (isOwner(existing().userId) && incoming().userId == existing().userId)) &&
-                       isValidComment(incoming()) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['content']);
+      allow update: if isAdmin() || (isOwner(existing().userId)
+        && incoming().userId == existing().userId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'updatedAt']));
       allow delete: if isAdmin() || isOwner(existing().userId);
     }
-
     match /school_ugc/{ugcId} {
       allow read: if true;
       allow create: if isSignedIn() && isValidSchoolUgc(incoming());
-      allow update: if (isAdmin() || isSignedIn()) &&
-                       isValidSchoolUgc(incoming()) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['content', 'rating', 'category', 'likes', 'likedBy']);
+      allow update: if isAdmin() || (isSignedIn()
+        && incoming().userId == existing().userId
+        && (
+          (existing().userId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'likedBy', 'content', 'updatedAt']))
+          || incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'likedBy', 'updatedAt'])
+        ));
       allow delete: if isAdmin() || isOwner(existing().userId);
     }
-
     match /billboard/{adId} {
       allow read: if existing().status == 'active' || isAdmin() || isOwner(existing().userId);
-      allow create: if isEmailVerified() && isValidAd(incoming()) && 
-                      incoming().status == 'pending' &&
-                      incoming().userId == request.auth.uid;
-      allow update: if isAdmin() || (isOwner(existing().userId) && 
-                      incoming().status == 'pending' &&
-                      incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'image', 'link']));
+      allow create: if isEmailVerified() && isValidAd(incoming())
+        && incoming().status == 'pending' && incoming().userId == request.auth.uid;
+      allow update: if isAdmin() || (isOwner(existing().userId)
+        && incoming().status == 'pending'
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'image', 'link']));
       allow delete: if isAdmin() || isOwner(existing().userId);
     }
-
     match /feedback/{feedbackId} {
       allow create: if isValidFeedback(incoming());
       allow read: if isAdmin();
     }
-
     match /testimonials/{testimonialId} {
       allow read: if true;
       allow write: if isAdmin();
     }
-
     match /chats/{chatId} {
       allow create: if isSignedIn() && incoming().uid == request.auth.uid;
       allow read: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow update, delete: if isAdmin();
     }
-
     match /settings/{settingId} {
       allow read: if true;
       allow write: if isAdmin();
     }
-
     match /subscribers/{email} {
       allow read: if isAdmin();
-      allow create: if true;
-      allow update: if isAdmin();
+      allow create: if incoming().keys().hasOnly(['email', 'subscribedAt', 'createdAt', 'source', 'status'])
+        && incoming().email is string && incoming().email.size() <= 254
+        && incoming().email.matches('^[^@ ]+@[^@ ]+\\.[^@ ]+$');
+      allow update: if isAdmin() || (incoming().email == existing().email
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'subscribedAt', 'createdAt', 'source', 'status']));
+      allow delete: if isAdmin();
     }
-
     match /institutional_logic/{slug} {
       allow read: if true;
       allow write: if isAdmin();
     }
-
     match /premium_subscriptions/{subId} {
       allow read: if isAdmin();
-      allow create: if true; // Verification happens on server or via Admin manually
-    }
-
-    match /user_activities/{activityId} {
-      allow create: if true;
-      allow read: if true;
-    }
-
-    match /cgpa_history/{historyId} {
-      allow read, write: if true;
-    }
-
-    match /broadcasts/{broadcastId} {
-      allow read: if isAdmin();
+      // Server-side payment verification writes subscription records.
       allow write: if isAdmin();
     }
-
-    match /mail/{mailId} {
-      allow read: if isAdmin();
-      allow create: if isAdmin(); // Only admins or specific triggers should create mail queue
+    match /user_activities/{activityId} {
+      allow create: if isSignedIn() && incoming().userId == request.auth.uid;
+      allow read: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow update, delete: if isAdmin();
     }
-
+    match /cgpa_history/{historyId} {
+      allow read: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && incoming().userId == request.auth.uid;
+      allow update, delete: if isAdmin() || (isSignedIn() && (existing().uid == request.auth.uid || existing().userId == request.auth.uid));
+    }
+    match /admin_notifications/{notificationId} {
+      allow read, write: if isAdmin();
+    }
+    match /global_calculations/{recordId} {
+      allow create: if incoming().keys().hasOnly([
+        'id', 'userId', 'createdAt', 'uniName', 'courseName', 'jambScore',
+        'postUtmeScore', 'stateOfOrigin', 'aggregateScore', 'isAR', 'isPostUtmePending', 'timestamp', 'aiResult'
+      ]) && incoming().userId is string && incoming().userId.size() <= 128;
+      allow read: if isAdmin();
+      allow update, delete: if isAdmin();
+    }
+    match /broadcasts/{broadcastId} {
+      allow read, write: if isAdmin();
+    }
+    match /mail/{mailId} {
+      allow read, write: if isAdmin();
+    }
     match /knowledge_fragments/{fragmentId} {
       allow read: if true;
       allow write: if isAdmin();
     }
-
     match /site_analytics/{docId} {
-      allow read: if true;
-      allow write: if true; // Tracking traffic requires any visitor to update stats
+      allow read: if isAdmin();
+      allow create: if docId == 'traffic' && request.resource.data.keys().hasOnly(['pageViews', 'uniqueVisitors', 'totalCalculations', 'lastUpdated'])
+        && (!('pageViews' in request.resource.data) || request.resource.data.pageViews in [0, 1])
+        && (!('uniqueVisitors' in request.resource.data) || request.resource.data.uniqueVisitors in [0, 1])
+        && (!('totalCalculations' in request.resource.data) || request.resource.data.totalCalculations in [0, 1]);
+      allow update: if isAdmin() || (docId == 'traffic'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pageViews', 'uniqueVisitors', 'totalCalculations', 'lastUpdated'])
+        && request.resource.data.get('pageViews', 0) >= resource.data.get('pageViews', 0)
+        && request.resource.data.get('pageViews', 0) <= resource.data.get('pageViews', 0) + 1
+        && request.resource.data.get('uniqueVisitors', 0) >= resource.data.get('uniqueVisitors', 0)
+        && request.resource.data.get('uniqueVisitors', 0) <= resource.data.get('uniqueVisitors', 0) + 1
+        && request.resource.data.get('totalCalculations', 0) >= resource.data.get('totalCalculations', 0)
+        && request.resource.data.get('totalCalculations', 0) <= resource.data.get('totalCalculations', 0) + 1
+        && (request.resource.data.get('pageViews', 0) > resource.data.get('pageViews', 0)
+          || request.resource.data.get('uniqueVisitors', 0) > resource.data.get('uniqueVisitors', 0)
+          || request.resource.data.get('totalCalculations', 0) > resource.data.get('totalCalculations', 0)));
+      allow delete: if isAdmin();
     }
-
     match /calculation_stats/{date} {
       allow read: if true;
-      allow write: if true; // Tracking traffic requires any visitor to update stats
+      allow create: if request.resource.data.keys().hasOnly(['count', 'date'])
+        && request.resource.data.count == 1 && request.resource.data.date == date;
+      allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly(['count'])
+        && request.resource.data.count == resource.data.count + 1;
+      allow delete: if isAdmin();
     }
-
     match /cached_university_courses/{institutionId} {
       allow read: if true;
-      allow write: if true; // Caching course lists can be done by visitors
+      allow write: if isAdmin();
     }
-
     match /cached_course_cutoff_info/{infoId} {
       allow read: if true;
-      allow write: if true; // Caching cutoff info can be done by visitors
+      allow write: if isAdmin();
     }
-
     match /cutoff_overrides/{overrideId} {
       allow read: if true;
       allow write: if isAdmin();
     }
-
     match /master_courses/{courseId} {
       allow read: if true;
       allow write: if isAdmin() && isValidMasterCourse(incoming());
     }
-
     match /admission_institutions/{institutionId} {
       allow read: if true;
       allow write: if isAdmin() && isValidAdmissionInstitution(incoming());
     }
-
     match /admission_requirement_overrides/{overrideId} {
       allow read: if true;
       allow write: if isAdmin() && isValidAdmissionRequirementOverride(incoming());
     }
     match /master_courses_history/{historyId} {
-      allow read: if isAdmin();
-      allow write: if isAdmin();
+      allow read, write: if isAdmin();
     }
-
     match /admission_institutions_history/{historyId} {
-      allow read: if isAdmin();
-      allow write: if isAdmin();
+      allow read, write: if isAdmin();
     }
-
     match /admission_articles/{articleId} {
       allow read: if true;
       allow write: if isAdmin() && isValidAdmissionArticle(incoming());
     }
-
     match /admission_articles_history/{historyId} {
-      allow read: if isAdmin();
-      allow write: if isAdmin();
+      allow read, write: if isAdmin();
     }
-
     match /predictions/{predictionId} {
-      allow read: if true;
-      allow create: if true;
-      allow update: if true;
+      allow read: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if (isSignedIn() && incoming().userId == request.auth.uid)
+        || (incoming().isGuest == true && incoming().userId == 'guest');
+      allow update: if isAdmin() || (isSignedIn()
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'notes', 'updatedAt', 'status', 'actualOutcome', 'actualUni',
+          'actualCourse', 'admissionType', 'outcomeNote', 'outcomeSubmittedAt'
+        ])) || (isSignedIn()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['helpful', 'helpfulRating', 'updatedAt']));
       allow delete: if isAdmin();
     }
-
     match /admission_outcomes/{outcomeId} {
-      allow read: if true;
-      allow create: if true;
-      allow update: if true;
-      allow delete: if isAdmin();
+      allow read: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && incoming().userId == request.auth.uid;
+      allow update, delete: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid
+        && incoming().userId == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['actualOutcome', 'actualUni', 'actualCourse', 'admissionType', 'outcomeNote', 'submittedAt']));
     }
-
     match /post_utme_trackers/{trackerId} {
       allow read: if true;
       allow write: if isAdmin();
     }
-
     match /unilag_programmes/{progId} {
       allow read: if true;
-      allow write: if true;
+      allow write: if isAdmin();
     }
-
+    match /programmes/{programmeId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
     match /syllabus_topics/{topicId} {
       allow read: if true;
       allow write: if isAdmin();
     }
-
     match /discussions/{threadId} {
       allow read: if true;
-      allow create: if true;
-      allow update: if true;
-      allow delete: if true;
-
+      allow create: if isSignedIn() && incoming().authorId == request.auth.uid;
+      allow update: if isAdmin() || (isSignedIn()
+        && incoming().authorId == existing().authorId
+        && (
+          (existing().authorId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'targetSchool', 'comments', 'upvotes', 'likedBy', 'updatedAt']))
+          || incoming().diff(existing()).affectedKeys().hasOnly(['comments', 'upvotes', 'likedBy', 'updatedAt'])
+        ));
+      allow delete: if isAdmin() || (isSignedIn() && existing().authorId == request.auth.uid);
       match /replies/{replyId} {
         allow read: if true;
-        allow create: if true;
-        allow update: if true;
-        allow delete: if true;
+        allow create: if isSignedIn() && incoming().authorId == request.auth.uid;
+        allow update: if isAdmin() || (isSignedIn()
+          && existing().authorId == request.auth.uid
+          && incoming().authorId == existing().authorId
+          && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'updatedAt']));
+        allow delete: if isAdmin() || (isSignedIn() && existing().authorId == request.auth.uid);
+      }
+    }
+    match /pdf_store/{pdfId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /past_questions/{questionId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /exam_sessions/{sessionId} {
+      allow read: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && incoming().userId == request.auth.uid;
+      allow update: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid
+        && incoming().userId == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'answersBySubject', 'currentIndexBySubject', 'completedSubjects',
+          'bookmarkedQuestions', 'activeSubjectKey', 'timeLeft', 'timeElapsedSeconds',
+          'endTime', 'updatedAt', 'status'
+        ]));
+      allow delete: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+    }
+    match /cbt_history/{historyId} {
+      allow read: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && incoming().userId == request.auth.uid;
+      allow update, delete: if isAdmin() || (isSignedIn() && (existing().uid == request.auth.uid || existing().userId == request.auth.uid));
+    }
+    match /aloc_questions_vault/{questionId} {
+      // Question vault is accessed through authenticated server routes only.
+      allow read, write: if false;
+    }
+    match /ad_campaigns/{campaignId} {
+      allow read: if true;
+      allow create: if isAdmin();
+      allow update: if isAdmin() || (resource.data.status == 'active'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['impressions', 'lastImpressionAt', 'clicks', 'lastClickAt'])
+        && request.resource.data.impressions >= resource.data.get('impressions', 0)
+        && request.resource.data.impressions <= resource.data.get('impressions', 0) + 1
+        && request.resource.data.clicks >= resource.data.get('clicks', 0)
+        && request.resource.data.clicks <= resource.data.get('clicks', 0) + 1);
+      allow delete: if isAdmin();
+    }
+    match /partners/{partnerId} {
+      allow read: if existing().status == 'approved' || isAdmin();
+      allow create: if request.resource.data.status == 'pending'
+        && request.resource.data.verified == false
+        && request.resource.data.featured == false;
+      allow update, delete: if isAdmin();
+    }
+    match /platform_settings/{settingId} {
+      allow read: if settingId == 'pricing' || isAdmin();
+      allow write: if isAdmin();
+    }
+    match /user_files/{fileId} {
+      allow read: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && incoming().userId == request.auth.uid
+        && incoming().keys().hasOnly(['userId', 'name', 'size', 'type', 'date', 'createdAt', 'dataUrl', 'storagePath']);
+      allow update: if isSignedIn() && existing().userId == request.auth.uid
+        && incoming().userId == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'size', 'type', 'date', 'dataUrl', 'storagePath']);
+      allow delete: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+    }
+    match /notifications/{notificationId} {
+      allow read: if isAdmin() || (isSignedIn() && (existing().recipientUid == request.auth.uid || existing().recipientUid == 'all'));
+      allow create: if isSignedIn() && incoming().senderUid == request.auth.uid
+        && incoming().recipientUid is string && incoming().recipientUid.size() <= 128
+        && (incoming().recipientUid == request.auth.uid
+          || (incoming().discussionId is string
+            && exists(/databases/$(database)/documents/discussions/$(incoming().discussionId))
+            && get(/databases/$(database)/documents/discussions/$(incoming().discussionId)).data.authorId == incoming().recipientUid));
+      allow update: if isSignedIn() && existing().recipientUid == request.auth.uid
+        && incoming().recipientUid == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
+      allow delete: if isAdmin() || (isSignedIn() && existing().recipientUid == request.auth.uid);
+    }
+
+    // ─── Historical Admission Research Document Vault (Phase 2B) ──────────────
+    // Strictly Admin-SDK-only via authenticated Express routes.
+    // All direct browser/client reads and writes are explicitly denied.
+    match /historical_research_documents/{documentId} {
+      allow read, write: if false;
+
+      match /versions/{versionId} {
+        allow read, write: if false;
+      }
+
+      match /{nested=**} {
+        allow read, write: if false;
       }
     }
 
-    match /pdf_store/{pdfId} {
-      allow read: if true;
-      allow create: if true;
-      allow update: if true;
-      allow delete: if true;
+    match /historical_research_upload_sessions/{sessionId} {
+      allow read, write: if false;
+
+      match /{nested=**} {
+        allow read, write: if false;
+      }
     }
 
-    match /past_questions/{questionId} {
-      allow read: if true;
-      allow write: if true;
+    match /historical_research_audit_logs/{auditId} {
+      allow read, write: if false;
+
+      match /{nested=**} {
+        allow read, write: if false;
+      }
     }
 
-    match /exam_sessions/{sessionId} {
-      allow read: if true;
-      allow write: if true;
-    }
+    match /historical_research_checksums/{sha256} {
+      allow read, write: if false;
 
-    match /cbt_history/{historyId} {
-      allow read: if true;
-      allow write: if true;
-    }
+      match /references/{refId} {
+        allow read, write: if false;
+      }
 
-    match /aloc_questions_vault/{questionId} {
-      allow read: if true;
-      allow write: if true;
-    }
-
-    match /ad_campaigns/{campaignId} {
-      allow read: if true;
-      allow create: if true;
-      allow update: if true;
-      allow delete: if true;
-    }
-
-    match /partners/{partnerId} {
-      allow read: if true;
-      allow create: if true;
-      allow update: if true;
-      allow delete: if true;
-    }
-
-    match /platform_settings/{settingId} {
-      allow read: if true;
-      allow write: if true;
+      match /{nested=**} {
+        allow read, write: if false;
+      }
     }
   }
 }
