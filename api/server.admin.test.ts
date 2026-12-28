@@ -1352,9 +1352,12 @@ describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () 
         // Public calculation email endpoint also fails closed with 503 when RESEND_API_KEY is unset
         const missingResendCalc = await fetch(`${baseUrl}/api/send-calculation-email`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${TOKENS.student1}`,
+          },
           body: JSON.stringify({
-            email: "student@example.com",
+            email: "scholar@example.com",
             university: "UNILAG",
             course: "Computer Science",
             aggregateScore: "74.5",
