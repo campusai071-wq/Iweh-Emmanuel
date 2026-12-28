@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mockUserDocs: Record<string, Record<string, any>> = {};
+const mockAuth: { currentUser: any } = { currentUser: null };
 const mockUpdateDoc = vi.fn(async (ref: { id: string }, data: Record<string, any>) => {
   mockUserDocs[ref.id] = { ...(mockUserDocs[ref.id] || {}), ...data };
 });
@@ -11,7 +12,7 @@ const mockGetDoc = vi.fn(async (ref: { id: string }) => ({
 
 vi.mock('./firebaseConfig', () => ({
   db: { __mockDb: true },
-  auth: { currentUser: null },
+  auth: mockAuth,
 }));
 
 vi.mock('firebase/firestore', () => ({
@@ -47,6 +48,8 @@ describe('userService AI & Basic Calculation Quota Separation', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    mockAuth.currentUser = null;
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
     for (const k of Object.keys(mockUserDocs)) delete mockUserDocs[k];
   });
@@ -99,7 +102,7 @@ describe('userService AI & Basic Calculation Quota Separation', () => {
     expect(status.dailyLimit).toBe(DAILY_AI_LIMIT);
   });
 
-  it('consumes 1 free daily AI slot first, then falls back to scholarCredits, then returns exhausted', async () => {
+  it('uses atomic server quota results and updates only the local display cache', async () => {
     const uid = 'firebase-student-2';
     const profile = {
       uid,
@@ -114,43 +117,41 @@ describe('userService AI & Basic Calculation Quota Separation', () => {
     };
     localStorage.setItem(QUOTA_KEY, JSON.stringify(profile));
     mockUserDocs[uid] = { ...profile };
+    mockAuth.currentUser = { uid, getIdToken: vi.fn(async () => 'test-firebase-token') };
+    const serverResponses = [
+      { success: true, allowed: true, mode: 'daily_free', consumed: 'daily_free', dailyUsed: 1, dailyLimit: 1, dailyRemaining: 0, scholarCredits: 2 },
+      { success: true, allowed: true, mode: 'scholar_credit', consumed: 'scholar_credit', dailyUsed: 1, dailyLimit: 1, dailyRemaining: 0, scholarCredits: 1 },
+      { success: true, allowed: true, mode: 'scholar_credit', consumed: 'scholar_credit', dailyUsed: 1, dailyLimit: 1, dailyRemaining: 0, scholarCredits: 0 },
+      { success: true, allowed: false, mode: 'exhausted', consumed: 'none', dailyUsed: 1, dailyLimit: 1, dailyRemaining: 0, scholarCredits: 0 },
+    ];
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => serverResponses.shift() })));
 
-    // 1st AI report uses free daily allowance without spending scholarCredits
     const check1 = checkAiAnalysisQuota(uid);
     expect(check1.allowed).toBe(true);
     expect(check1.mode).toBe('daily_free');
-    expect(check1.dailyRemaining).toBe(1);
 
     const consume1 = await consumeAiAnalysisQuota(uid);
     expect(consume1.consumed).toBe('daily_free');
     expect(consume1.dailyUsed).toBe(1);
-    expect(consume1.dailyRemaining).toBe(0);
     expect(consume1.scholarCredits).toBe(2);
 
-    // 2nd AI report same day uses 1 Scholar Credit
     const check2 = checkAiAnalysisQuota(uid);
     expect(check2.allowed).toBe(true);
     expect(check2.mode).toBe('scholar_credit');
-    expect(check2.scholarCredits).toBe(2);
 
     const consume2 = await consumeAiAnalysisQuota(uid);
     expect(consume2.consumed).toBe('scholar_credit');
     expect(consume2.scholarCredits).toBe(1);
 
-    // 3rd AI report same day uses remaining Scholar Credit (now 0 left)
     const consume3 = await consumeAiAnalysisQuota(uid);
     expect(consume3.consumed).toBe('scholar_credit');
     expect(consume3.scholarCredits).toBe(0);
 
-    // 4th AI report same day is exhausted
-    const check4 = checkAiAnalysisQuota(uid);
-    expect(check4.allowed).toBe(false);
-    expect(check4.mode).toBe('exhausted');
-    expect(check4.reason).toBe('quota_exhausted');
-
     const consume4 = await consumeAiAnalysisQuota(uid);
     expect(consume4.allowed).toBe(false);
     expect(consume4.consumed).toBe('none');
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(4);
+    expect(mockUpdateDoc).not.toHaveBeenCalled();
   });
 
   it('resets daily free AI slot cleanly on a new UTC date', () => {

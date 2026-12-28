@@ -4,6 +4,7 @@ import { stringify } from './utils';
 import { doc, updateDoc, setDoc, collection, query, orderBy, limit, getDocs, Timestamp, getDoc, getCountFromServer, onSnapshot, where, getAggregateFromServer, sum, addDoc, deleteDoc } from "firebase/firestore";
 import { handleFirestoreError, OperationType } from './firestoreUtils';
 import { validateUserProfile } from '../lib/validation';
+import { getAuthHeaders } from '../lib/authHeaders';
 
 const JOURNEY_KEY = 'campusai_journey_progress';
 export const DAILY_LIMIT = 1;
@@ -15,7 +16,7 @@ export const FREE_USER_LIMIT = 1;
 export interface AiAnalysisQuotaStatus {
   allowed: boolean;
   mode: 'guest' | 'admin' | 'daily_free' | 'scholar_credit' | 'exhausted';
-  reason?: 'auth_required' | 'quota_exhausted';
+  reason?: 'auth_required' | 'quota_exhausted' | 'service_unavailable';
   dailyUsed: number;
   dailyLimit: number;
   dailyRemaining: number;
@@ -93,36 +94,39 @@ export const getChatLimits = (profile: UserProfile): { maxChats: number, remaini
 export const checkAndIncrementChats = async (uid: string) => {
   const profile = getLocalProfile();
   const today = new Date().toISOString().split('T')[0];
-  const isNewDay = profile.daily_chat_last_reset !== today;
-  
-  const daily_chats = isNewDay ? 0 : (profile.daily_chats || 0);
-  const { maxChats } = getChatLimits(profile);
 
-  if (daily_chats >= maxChats) {
-    return { allowed: false, current: daily_chats, limit: maxChats };
+  // Guest trials remain local-only. Signed-in quota decisions are atomic on the server.
+  if (!isRealUser(uid)) {
+    const isNewDay = profile.daily_chat_last_reset !== today;
+    const dailyChats = isNewDay ? 0 : (profile.daily_chats || 0);
+    const { maxChats } = getChatLimits(profile);
+    if (dailyChats >= maxChats) return { allowed: false, current: dailyChats, limit: maxChats };
+    const updated = { ...profile, daily_chats: dailyChats + 1, daily_chat_last_reset: today };
+    persistLocalProfile(updated);
+    window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
+    return { allowed: true, current: updated.daily_chats, limit: maxChats };
   }
 
-  const updated: UserProfile = { 
-    ...profile, 
-    daily_chats: daily_chats + 1,
-    daily_chat_last_reset: today
-  };
-  
-  persistLocalProfile(updated);
-  
-  if (db && isRealUser(uid)) {
-    try {
-      await updateDoc(doc(db, "users", uid), { 
-        daily_chats: updated.daily_chats,
-        daily_chat_last_reset: updated.daily_chat_last_reset
-      });
-    } catch (e) {
-      console.warn("Failed to sync chats to DB:", e);
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    return { allowed: false, current: profile.daily_chats || 0, limit: getChatLimits(profile).maxChats };
+  }
+
+  try {
+    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+    const response = await fetch('/api/users/quota/consume-chat', { method: 'POST', headers, body: '{}' });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.success) {
+      console.warn('[Chat Quota] Server rejected or could not process quota request:', payload.error || response.status);
+      return { allowed: false, current: Number(payload.current) || 0, limit: Number(payload.limit) || getChatLimits(profile).maxChats };
     }
+    const updated = { ...profile, uid, daily_chats: payload.current, daily_chat_last_reset: today };
+    persistLocalProfile(updated);
+    window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
+    return { allowed: Boolean(payload.allowed), current: Number(payload.current) || 0, limit: Number(payload.limit) || 5 };
+  } catch (error) {
+    console.warn('[Chat Quota] Server unavailable; failing closed:', error);
+    return { allowed: false, current: profile.daily_chats || 0, limit: getChatLimits(profile).maxChats };
   }
-  
-  window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
-  return { allowed: true, current: updated.daily_chats, limit: maxChats };
 };
 
 export const isRealUser = (userOrUid?: string | any): boolean => {
@@ -260,7 +264,18 @@ export const syncAndValidateProfile = async (
       if (isAdminUser) {
         newProfile.premium_activated_at = new Date().toISOString();
       }
-      await setDoc(userRef, newProfile).catch(e => handleFirestoreError(e, OperationType.CREATE, `users/${uid}`));
+      // Entitlements and quota balances are server-managed. Keep the richer
+      // profile in the local cache, but never seed privileged fields from a client.
+      const safeCloudFields = [
+        'uid', 'email', 'displayName', 'photoURL', 'role', 'createdAt', 'last_active',
+        'targetCourse', 'university', 'targetUTMEScore', 'jambScore', 'utmeSubjects',
+        'olevelGrades', 'journey_progress', 'academicProfile', 'admissionStatus', 'targetScore'
+      ];
+      const cloudProfile: Record<string, any> = Object.fromEntries(
+        safeCloudFields.filter((key) => newProfile[key as keyof UserProfile] !== undefined)
+          .map((key) => [key, newProfile[key as keyof UserProfile]])
+      );
+      await setDoc(userRef, cloudProfile).catch(e => handleFirestoreError(e, OperationType.CREATE, `users/${uid}`));
       persistLocalProfile(newProfile);
 
       // Invalidate total user count cache and dispatch registration event
@@ -275,59 +290,19 @@ export const syncAndValidateProfile = async (
   }
 };
 
-export const deductScholarCredit = async (uid: string) => {
-  if (!db || !isRealUser(uid)) return;
-  try {
-    const userRef = doc(db, "users", uid);
-    const snap = await getDoc(userRef);
-    if (!snap.exists()) return;
-    const data = snap.data();
-    // Do not deduct credits if admin
-    if (isUserAdmin(data)) return;
-
-    const current = data.scholarCredits || 0;
-    if (current > 0) {
-      const nextCredits = current - 1;
-      const updates: any = { scholarCredits: nextCredits };
-      // Note: We deliberately DO NOT set updates.is_premium = false here.
-      // A user who purchased the Scholar Pack retains access to merit probabilities,
-      // course recommendations, and premium daily chats even if their initial calculation tokens are used.
-      await updateDoc(userRef, updates);
-      
-      const profile = getLocalProfile();
-      if (profile.uid === uid) {
-        const updated = { ...profile, ...updates };
-        persistLocalProfile(updated);
-        window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
-      }
-    }
-  } catch (e) {
-    console.error("Failed to deduct scholar credit:", e);
-  }
-};
-
 export const trackReferral = async (referrerUid: string, invitedUid: string) => {
-  if (!db) return;
+  if (!referrerUid || !invitedUid || !auth.currentUser || auth.currentUser.uid !== invitedUid) return;
   try {
-    const referrerRef = doc(db, "users", referrerUid);
-    const referrerDoc = await getDoc(referrerRef);
-    if (!referrerDoc.exists()) return;
-
-    const data = referrerDoc.data();
-    const registrationRewardGranted = data.registration_reward_granted || false;
-    
-    // Increment total successful referrals
-    const count = (data.referral_count || 0) + 1;
-    const updateData: any = { referral_count: count };
-    
-    // Grant 5 free trials (scholar credits) on the FIRST registration
-    if (count >= 1 && !registrationRewardGranted) {
-      const currentCredits = data.scholarCredits || 0;
-      updateData.scholarCredits = currentCredits + 5;
-      updateData.registration_reward_granted = true;
+    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+    const response = await fetch('/api/referrals/track', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ referrerUid }),
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || `Referral request failed (${response.status})`);
     }
-    
-    await updateDoc(referrerRef, updateData);
   } catch (e) {
     console.error("Referral tracking error:", e);
   }
@@ -560,70 +535,107 @@ export const checkAiAnalysisQuota = (
 export const consumeAiAnalysisQuota = async (
   uid: string,
   overrideProfile?: Partial<UserProfile> | null
-): Promise<AiAnalysisQuotaStatus & { consumed: 'admin' | 'daily_free' | 'scholar_credit' | 'none' }> => {
-  const status = checkAiAnalysisQuota(uid, overrideProfile);
-  if (!status.allowed) {
-    return { ...status, consumed: 'none' };
-  }
-
-  if (status.mode === 'admin') {
-    return { ...status, consumed: 'admin' };
-  }
-
+): Promise<AiAnalysisQuotaStatus & { consumed: 'admin' | 'daily_free' | 'scholar_credit' | 'none'; reservationId?: string }> => {
   const stored = getLocalProfile();
-  const profile: UserProfile = {
-    ...stored,
-    ...(overrideProfile || {}),
-    uid,
-  };
-  const today = new Date().toISOString().split('T')[0];
+  const profile: UserProfile = { ...stored, ...(overrideProfile || {}), uid };
+  if (!uid || !isRealUser(uid) || !auth.currentUser || auth.currentUser.uid !== uid) {
+    return {
+      allowed: false, mode: 'guest', consumed: 'none', reason: 'auth_required',
+      dailyUsed: 0, dailyLimit: DAILY_AI_LIMIT, dailyRemaining: 0, scholarCredits: 0,
+    };
+  }
 
-  if (status.mode === 'daily_free') {
-    const nextDailyUsed = status.dailyUsed + 1;
+  try {
+    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+    const response = await fetch('/api/users/quota/consume-ai', { method: 'POST', headers, body: '{}' });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.success) {
+      console.warn('[AI Quota] Server rejected or could not process quota request:', payload.error || response.status);
+      return {
+        allowed: false, mode: 'exhausted', consumed: 'none',
+        reason: response.status === 429 ? 'quota_exhausted' : 'service_unavailable',
+        dailyUsed: Number(payload.dailyUsed) || 0, dailyLimit: DAILY_AI_LIMIT,
+        dailyRemaining: 0, scholarCredits: Math.max(0, Number(payload.scholarCredits) || 0),
+      };
+    }
+
+    const today = new Date().toISOString().split('T')[0];
     const updated: UserProfile = {
       ...profile,
       uid,
-      daily_requests: nextDailyUsed,
+      daily_requests: Number(payload.dailyUsed) || 0,
       daily_last_reset: today,
+      scholarCredits: Math.max(0, Number(payload.scholarCredits) || 0),
       last_active: new Date().toISOString(),
+      ...(payload.mode === 'admin' ? { is_premium: true, role: 'Super Admin' as UserRole } : {}),
     };
     persistLocalProfile(updated);
-    if (db && isRealUser(uid)) {
-      try {
-        await updateDoc(doc(db, "users", uid), {
-          daily_requests: nextDailyUsed,
-          daily_last_reset: today,
-          last_active: updated.last_active,
-        });
-      } catch (e) {
-        console.warn("Failed to sync daily AI usage to Firestore:", e);
-      }
-    }
     window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
+
+    const mode = payload.mode as AiAnalysisQuotaStatus['mode'];
     return {
-      allowed: true,
-      mode: 'daily_free',
-      consumed: 'daily_free',
-      dailyUsed: nextDailyUsed,
-      dailyLimit: DAILY_AI_LIMIT,
-      dailyRemaining: Math.max(0, DAILY_AI_LIMIT - nextDailyUsed),
-      scholarCredits: status.scholarCredits,
+      allowed: Boolean(payload.allowed),
+      mode,
+      consumed: payload.consumed,
+      reservationId: typeof payload.reservationId === 'string' ? payload.reservationId : undefined,
+      dailyUsed: Number(payload.dailyUsed) || 0,
+      dailyLimit: Number(payload.dailyLimit) || DAILY_AI_LIMIT,
+      dailyRemaining: Number(payload.dailyRemaining) || 0,
+      scholarCredits: Math.max(0, Number(payload.scholarCredits) || 0),
+      ...(payload.allowed ? {} : { reason: 'quota_exhausted' as const }),
+    };
+  } catch (error) {
+    console.error('[AI Quota] Server unavailable; failing closed:', error);
+    return {
+      allowed: false, mode: 'exhausted', consumed: 'none', reason: 'service_unavailable',
+      dailyUsed: 0, dailyLimit: DAILY_AI_LIMIT, dailyRemaining: 0,
+      scholarCredits: Math.max(0, Number(profile.scholarCredits) || 0),
     };
   }
+};
 
-  // Scholar credit path (extra AI analysis beyond free 1/day)
-  await deductScholarCredit(uid);
-  const refreshed = getLocalProfile();
-  const nextCredits = Math.max(0, (typeof refreshed.scholarCredits === 'number' ? refreshed.scholarCredits : status.scholarCredits - 1));
-  return {
-    allowed: true,
-    mode: 'scholar_credit',
-    consumed: 'scholar_credit',
-    dailyUsed: status.dailyUsed,
-    dailyLimit: DAILY_AI_LIMIT,
-    dailyRemaining: 0,
-    scholarCredits: nextCredits,
-  };
+export const completeAiAnalysisQuotaReservation = async (uid: string, reservationId?: string): Promise<boolean> => {
+  if (!reservationId) return true;
+  if (!auth.currentUser || auth.currentUser.uid !== uid) return false;
+  try {
+    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+    const response = await fetch('/api/users/quota/complete-ai', {
+      method: 'POST', headers, body: JSON.stringify({ reservationId }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    return response.ok && Boolean(payload.success && payload.completed);
+  } catch (error) {
+    console.warn('[AI Quota] Could not finalize reservation; quota remains consumed:', error);
+    return false;
+  }
+};
+
+export const refundAiAnalysisQuotaReservation = async (uid: string, reservationId?: string): Promise<boolean> => {
+  if (!reservationId) return true;
+  if (!auth.currentUser || auth.currentUser.uid !== uid) return false;
+  try {
+    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+    const response = await fetch('/api/users/quota/refund-ai', {
+      method: 'POST', headers, body: JSON.stringify({ reservationId }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.success || !payload.refunded) return false;
+    // Refresh only the display cache; the Firestore transaction is authoritative.
+    if (db) {
+      const userRef = doc(db, 'users', uid);
+      const snap = await getDoc(userRef);
+      if (snap.exists()) {
+        const cloud = snap.data() as Partial<UserProfile>;
+        const updated = { ...getLocalProfile(), ...cloud, uid } as UserProfile;
+        persistLocalProfile(updated);
+        window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: updated }));
+      }
+    }
+    return true;
+  } catch (error) {
+    console.warn('[AI Quota] Could not refund failed analysis reservation:', error);
+    return false;
+  }
 };
 
 /**
