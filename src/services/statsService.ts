@@ -1,21 +1,16 @@
 import { db } from './dbService';
-import { doc, getDoc, updateDoc, setDoc, increment, collection, query, orderBy, getDocs, limit } from 'firebase/firestore';
+import { getApiUrl } from './utils';
+import { collection, query, orderBy, getDocs, limit } from 'firebase/firestore';
 
 const STATS_COLLECTION = 'calculation_stats';
 
 export const incrementDailyCalculation = async () => {
-  if (!db) return;
-  
-  const today = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
-  const docRef = doc(db, STATS_COLLECTION, today);
-  
   try {
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) {
-      await updateDoc(docRef, { count: increment(1) });
-    } else {
-      await setDoc(docRef, { count: 1, date: today });
-    }
+    await fetch(getApiUrl('/api/stats/track'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'simple_calculation' })
+    });
   } catch (e) {
     console.error("Error incrementing calculation stats:", e);
   }

@@ -265,6 +265,9 @@ service cloud.firestore {
       match /calculationAttempts/{attemptId} {
         allow read, write: if isOwner(userId) || isAdmin();
       }
+      match /userData/{docId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
     }
 
     match /payments/{paymentId} {
@@ -299,8 +302,29 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && (
           (existing().userId == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'likedBy', 'content', 'updatedAt']))
-          || incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'likedBy', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'updatedAt']))
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'likedBy', 'updatedAt'])
+            && incoming().likes is int
+            && incoming().likes >= 0
+            && incoming().likedBy is list
+            && (
+              (
+                !(request.auth.uid in existing().get('likedBy', []))
+                && (request.auth.uid in incoming().likedBy)
+                && incoming().likes == existing().get('likes', 0) + 1
+                && incoming().likedBy.size() == existing().get('likedBy', []).size() + 1
+                && incoming().likedBy.hasAll(existing().get('likedBy', []))
+              )
+              || (
+                (request.auth.uid in existing().get('likedBy', []))
+                && !(request.auth.uid in incoming().likedBy)
+                && (incoming().likes == existing().get('likes', 0) - 1 || (existing().get('likes', 0) == 0 && incoming().likes == 0))
+                && incoming().likedBy.size() == existing().get('likedBy', []).size() - 1
+                && existing().get('likedBy', []).hasAll(incoming().likedBy)
+              )
+            )
+          )
         ));
       allow delete: if isAdmin() || isOwner(existing().userId);
     }
@@ -335,9 +359,7 @@ service cloud.firestore {
       allow create: if incoming().keys().hasOnly(['email', 'subscribedAt', 'createdAt', 'source', 'status'])
         && incoming().email is string && incoming().email.size() <= 254
         && incoming().email.matches('^[^@ ]+@[^@ ]+\\.[^@ ]+$');
-      allow update: if isAdmin() || (incoming().email == existing().email
-        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'subscribedAt', 'createdAt', 'source', 'status']));
-      allow delete: if isAdmin();
+      allow update, delete: if isAdmin();
     }
     match /institutional_logic/{slug} {
       allow read: if true;
@@ -381,11 +403,14 @@ service cloud.firestore {
     match /site_analytics/{docId} {
       allow read: if isAdmin();
       allow create: if docId == 'traffic' && request.resource.data.keys().hasOnly(['pageViews', 'uniqueVisitors', 'totalCalculations', 'lastUpdated'])
-        && (!('pageViews' in request.resource.data) || request.resource.data.pageViews in [0, 1])
-        && (!('uniqueVisitors' in request.resource.data) || request.resource.data.uniqueVisitors in [0, 1])
-        && (!('totalCalculations' in request.resource.data) || request.resource.data.totalCalculations in [0, 1]);
+        && (!('pageViews' in request.resource.data) || (request.resource.data.pageViews is int && request.resource.data.pageViews in [0, 1]))
+        && (!('uniqueVisitors' in request.resource.data) || (request.resource.data.uniqueVisitors is int && request.resource.data.uniqueVisitors in [0, 1]))
+        && (!('totalCalculations' in request.resource.data) || (request.resource.data.totalCalculations is int && request.resource.data.totalCalculations in [0, 1]));
       allow update: if isAdmin() || (docId == 'traffic'
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pageViews', 'uniqueVisitors', 'totalCalculations', 'lastUpdated'])
+        && request.resource.data.get('pageViews', 0) is int
+        && request.resource.data.get('uniqueVisitors', 0) is int
+        && request.resource.data.get('totalCalculations', 0) is int
         && request.resource.data.get('pageViews', 0) >= resource.data.get('pageViews', 0)
         && request.resource.data.get('pageViews', 0) <= resource.data.get('pageViews', 0) + 1
         && request.resource.data.get('uniqueVisitors', 0) >= resource.data.get('uniqueVisitors', 0)
@@ -485,8 +510,38 @@ service cloud.firestore {
         && incoming().authorId == existing().authorId
         && (
           (existing().authorId == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'targetSchool', 'comments', 'upvotes', 'likedBy', 'updatedAt']))
-          || incoming().diff(existing()).affectedKeys().hasOnly(['comments', 'upvotes', 'likedBy', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'targetSchool', 'updatedAt']))
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['upvotes', 'likedBy', 'updatedAt'])
+            && incoming().upvotes is int
+            && incoming().upvotes >= 0
+            && incoming().likedBy is list
+            && (
+              (
+                !(request.auth.uid in existing().get('likedBy', []))
+                && (request.auth.uid in incoming().likedBy)
+                && incoming().upvotes == existing().get('upvotes', 0) + 1
+                && incoming().likedBy.size() == existing().get('likedBy', []).size() + 1
+                && incoming().likedBy.hasAll(existing().get('likedBy', []))
+              )
+              || (
+                (request.auth.uid in existing().get('likedBy', []))
+                && !(request.auth.uid in incoming().likedBy)
+                && (incoming().upvotes == existing().get('upvotes', 0) - 1 || (existing().get('upvotes', 0) == 0 && incoming().upvotes == 0))
+                && incoming().likedBy.size() == existing().get('likedBy', []).size() - 1
+                && existing().get('likedBy', []).hasAll(incoming().likedBy)
+              )
+            )
+          )
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['comments', 'updatedAt'])
+            && incoming().comments is list
+            && incoming().comments.size() == existing().get('comments', []).size() + 1
+            && incoming().comments[incoming().comments.size() - 1] is map
+            && incoming().comments[incoming().comments.size() - 1].authorId == request.auth.uid
+            && incoming().comments[incoming().comments.size() - 1].text is string
+            && incoming().comments[incoming().comments.size() - 1].text.size() <= 4000
+          )
         ));
       allow delete: if isAdmin() || (isSignedIn() && existing().authorId == request.auth.uid);
       match /replies/{replyId} {
@@ -533,15 +588,19 @@ service cloud.firestore {
       allow create: if isAdmin();
       allow update: if isAdmin() || (resource.data.status == 'active'
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['impressions', 'lastImpressionAt', 'clicks', 'lastClickAt'])
-        && request.resource.data.impressions >= resource.data.get('impressions', 0)
-        && request.resource.data.impressions <= resource.data.get('impressions', 0) + 1
-        && request.resource.data.clicks >= resource.data.get('clicks', 0)
-        && request.resource.data.clicks <= resource.data.get('clicks', 0) + 1);
+        && request.resource.data.get('impressions', 0) is int
+        && request.resource.data.get('clicks', 0) is int
+        && request.resource.data.get('impressions', 0) >= resource.data.get('impressions', 0)
+        && request.resource.data.get('impressions', 0) <= resource.data.get('impressions', 0) + 1
+        && request.resource.data.get('clicks', 0) >= resource.data.get('clicks', 0)
+        && request.resource.data.get('clicks', 0) <= resource.data.get('clicks', 0) + 1
+        && (request.resource.data.get('impressions', 0) > resource.data.get('impressions', 0)
+          || request.resource.data.get('clicks', 0) > resource.data.get('clicks', 0)));
       allow delete: if isAdmin();
     }
     match /partners/{partnerId} {
       allow read: if existing().status == 'approved' || isAdmin();
-      allow create: if isValidPartnerApplication(incoming(), partnerId);
+      allow create: if isAdmin() || isValidPartnerApplication(incoming(), partnerId);
       allow update, delete: if isAdmin();
     }
     match /platform_settings/{settingId} {
@@ -569,49 +628,6 @@ service cloud.firestore {
         && incoming().recipientUid == request.auth.uid
         && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
       allow delete: if isAdmin() || (isSignedIn() && existing().recipientUid == request.auth.uid);
-    }
-
-    // ─── Historical Admission Research Document Vault (Phase 2B) ──────────────
-    // Strictly Admin-SDK-only via authenticated Express routes.
-    // All direct browser/client reads and writes are explicitly denied.
-    match /historical_research_documents/{documentId} {
-      allow read, write: if false;
-
-      match /versions/{versionId} {
-        allow read, write: if false;
-      }
-
-      match /{nested=**} {
-        allow read, write: if false;
-      }
-    }
-
-    match /historical_research_upload_sessions/{sessionId} {
-      allow read, write: if false;
-
-      match /{nested=**} {
-        allow read, write: if false;
-      }
-    }
-
-    match /historical_research_audit_logs/{auditId} {
-      allow read, write: if false;
-
-      match /{nested=**} {
-        allow read, write: if false;
-      }
-    }
-
-    match /historical_research_checksums/{sha256} {
-      allow read, write: if false;
-
-      match /references/{refId} {
-        allow read, write: if false;
-      }
-
-      match /{nested=**} {
-        allow read, write: if false;
-      }
     }
 
     // ─── Historical Admission Research Document Vault (Phase 2B) ──────────────

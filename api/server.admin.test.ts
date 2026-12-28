@@ -217,7 +217,7 @@ import {
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
-import { app, getAlocApiKey, getFirecrawlKeys, getGeminiKeys, getActiveApiKey } from "./server";
+import { app, getAlocApiKey, getFirecrawlKeys, getGeminiKeys, getActiveApiKey, isPublicPdfAddress } from "./server";
 import { resetFirebaseAdminForTesting } from "./firebaseAdmin";
 import { resetR2ClientForTesting } from "./r2";
 
@@ -451,8 +451,22 @@ describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () 
   });
 
   describe("Fail-closed 503 behavior when Admin credentials are missing", () => {
-    it("reports adminSdkAvailable: false in /api/diag/health without crashing", async () => {
-      const res = await fetch(`${baseUrl}/api/diag/health`);
+    it("protects /api/diag/health behind admin auth and exposes minimal /api/health probe", async () => {
+      const publicRes = await fetch(`${baseUrl}/api/health`);
+      expect(publicRes.status).toBe(200);
+      expect(await publicRes.json()).toEqual({ status: "ok" });
+
+      const unauthDiag = await fetch(`${baseUrl}/api/diag/health`);
+      expect(unauthDiag.status).toBe(401);
+
+      const nonAdminDiag = await fetch(`${baseUrl}/api/diag/health`, {
+        headers: { Authorization: `Bearer ${TOKENS.student1}` },
+      });
+      expect(nonAdminDiag.status).toBe(403);
+
+      const res = await fetch(`${baseUrl}/api/diag/health`, {
+        headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+      });
       expect(res.status).toBe(200);
       const body = await res.json();
       expect(body.status).toBe("ok");
@@ -582,7 +596,9 @@ describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () 
     it("verifies Firebase ID tokens and binds Admin, Payment, and Scholar identities securely", async () => {
       enableMockAdminCredentials();
 
-      const healthRes = await fetch(`${baseUrl}/api/diag/health`);
+      const healthRes = await fetch(`${baseUrl}/api/diag/health`, {
+        headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+      });
       expect(healthRes.status).toBe(200);
       expect((await healthRes.json()).adminSdkAvailable).toBe(true);
 
@@ -825,7 +841,7 @@ describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () 
       });
       expect(calcAnonRes.status).toBe(200);
       const calcAnonJson = await calcAnonRes.json();
-      expect(mockState.ensureCollection("predictions").get(calcAnonJson.predictionId)?.userId).toBe("anonymous");
+      expect(mockState.ensureCollection("predictions").get(calcAnonJson.predictionId)?.userId).toBe("guest");
       expect(mockState.ensureCollection("predictions").get(calcAnonJson.predictionId)?.userEmail).toBe("guest@campusai.com.ng");
     });
   });
@@ -1363,7 +1379,7 @@ describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () 
             aggregateScore: "74.5",
             departmentalCutoff: "70.0",
             verdict: "Strong Standing",
-            probability: "High",
+            probability: 85,
           }),
         });
         expect(missingResendCalc.status).toBe(503);
@@ -1409,7 +1425,7 @@ describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () 
         const transcribeRes = await fetch(`${baseUrl}/api/ai/transcribe`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ audioBase64: "dGVzdA==", mimeType: "audio/webm" }),
+          body: JSON.stringify({ audioBase64: "dGVzdF9hdWRpb19wYXlsb2FkXzEyMzQ=", mimeType: "audio/webm" }),
         });
         expect(transcribeRes.status).toBe(503);
         const transcribeBody = await transcribeRes.json();
@@ -1576,6 +1592,142 @@ describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () 
       expect(okBody.success).toBe(true);
       expect(Array.isArray(okBody.institutions)).toBe(true);
       expect(okBody.institutions.length).toBeGreaterThan(0);
+    });
+
+    it("blocks special-purpose IPv6 ranges in PDF SSRF validation and allows global unicast", () => {
+      const blocked = [
+        "::1",
+        "::",
+        "::ffff:127.0.0.1",
+        "fe80::1",
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "2001:0000:4136:e378::1",
+        "2001:0db8::1",
+        "2001:2::1",
+        "2002:7f00:0001::",
+        "2002:a9fe:a9fe::",
+      ];
+      for (const addr of blocked) {
+        expect(isPublicPdfAddress(addr), `Expected IPv6 ${addr} to be blocked`).toBe(false);
+      }
+      expect(isPublicPdfAddress("2606:4700:4700::1111")).toBe(true);
+      expect(isPublicPdfAddress("2001:4860:4860::8888")).toBe(true);
+    });
+
+    it("enforces server-authoritative stats, global calculations, ad activation, comment deletion, and production CORS", async () => {
+      enableMockAdminCredentials();
+      resetFirebaseAdminForTesting();
+
+      // 1. /api/stats/track
+      const badStat = await fetch(`${baseUrl}/api/stats/track`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event: "arbitrary_override" }),
+      });
+      expect(badStat.status).toBe(400);
+
+      const pageViewRes = await fetch(`${baseUrl}/api/stats/track`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event: "page_view", isNewVisitor: true }),
+      });
+      expect(pageViewRes.status).toBe(200);
+      expect(mockState.ensureCollection("site_analytics").get("traffic")?.pageViews).toBe(1);
+      expect(mockState.ensureCollection("site_analytics").get("traffic")?.uniqueVisitors).toBe(1);
+
+      const calcStatRes = await fetch(`${baseUrl}/api/stats/track`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event: "simple_calculation" }),
+      });
+      expect(calcStatRes.status).toBe(200);
+      const today = new Date().toISOString().split("T")[0];
+      expect(mockState.ensureCollection("calculation_stats").get(today)?.count).toBe(1);
+
+      // 2. /api/calculations/global guest & authed UID binding
+      const guestLog = await fetch(`${baseUrl}/api/calculations/global`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userId: "spoofed-uid",
+          university: "UNILAG",
+          course: "Computer Science",
+          aggregateScore: 76.5,
+        }),
+      });
+      expect(guestLog.status).toBe(200);
+      const guestLogJson = await guestLog.json();
+      expect(guestLogJson.userId).toBe("guest");
+      expect(guestLogJson.isGuest).toBe(true);
+
+      const authLog = await fetch(`${baseUrl}/api/calculations/global`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student1}`,
+        },
+        body: JSON.stringify({
+          university: "UNILAG",
+          course: "Medicine",
+          aggregateScore: 81.2,
+        }),
+      });
+      expect(authLog.status).toBe(200);
+      const authLogJson = await authLog.json();
+      expect(authLogJson.userId).toBe("user-student-1");
+      expect(authLogJson.isGuest).toBe(false);
+
+      // 3. /api/ads/activate fails closed without auth or gateway secret
+      const unauthAd = await fetch(`${baseUrl}/api/ads/activate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ adId: "ad-1", transactionId: "tx-1" }),
+      });
+      expect(unauthAd.status).toBe(401);
+
+      const unconfAd = await fetch(`${baseUrl}/api/ads/activate`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${TOKENS.student1}`,
+        },
+        body: JSON.stringify({ adId: "ad-1", transactionId: "tx-1" }),
+      });
+      expect(unconfAd.status).toBe(503);
+
+      // 4. DELETE /api/discussions/:postId/comments/:commentId enforces ownership
+      mockState.ensureCollection("discussions").set("disc-1", {
+        authorId: "user-student-1",
+        comments: [{ id: "c-1", authorId: "user-student-1", text: "Original comment" }],
+      });
+
+      const forbiddenDel = await fetch(`${baseUrl}/api/discussions/disc-1/comments/c-1`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${TOKENS.student2}` },
+      });
+      expect(forbiddenDel.status).toBe(403);
+      expect(mockState.ensureCollection("discussions").get("disc-1")?.comments?.length).toBe(1);
+
+      const ownerDel = await fetch(`${baseUrl}/api/discussions/disc-1/comments/c-1`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${TOKENS.student1}` },
+      });
+      expect(ownerDel.status).toBe(200);
+      expect(mockState.ensureCollection("discussions").get("disc-1")?.comments?.length).toBe(0);
+
+      // 5. Production CORS rejects untrusted Origin without reflecting it
+      const prevNodeEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = "production";
+      try {
+        const corsRes = await fetch(`${baseUrl}/api/health`, {
+          headers: { Origin: "https://evil.example.com" },
+        });
+        expect(corsRes.status).toBe(403);
+        expect(corsRes.headers.get("access-control-allow-origin")).toBeNull();
+      } finally {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
     });
   });
 });

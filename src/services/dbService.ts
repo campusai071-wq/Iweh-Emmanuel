@@ -1,6 +1,6 @@
 import { NewsItem, BillboardAd, Comment, BroadcastEmail, ChatMessage, UserActivity, UniversityCategory, SchoolUgcPost } from '../types';
 import { MOCK_NEWS, TICKER_HEADLINES } from '../constants';
-import { db, firestoreDatabaseId, hasLocalFirebase } from './firebaseConfig';
+import { db, auth, firestoreDatabaseId, hasLocalFirebase } from './firebaseConfig';
 export { db };
 import { slugify, stringify, cleanObject, getApiUrl } from './utils';
 import { collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, setDoc, Timestamp, where, updateDoc, getDoc, limit, writeBatch, getDocFromServer, increment, onSnapshot, startAfter } from "firebase/firestore";
@@ -1571,65 +1571,39 @@ export const getTrafficStats = async (): Promise<{ pageViews: number; uniqueVisi
     }
   } catch (e) {}
 
-  if (!db) return cachedTrafficStats || { pageViews: 4758, uniqueVisitors: 1908, totalCalculations: 310 };
-
-  // 2. Secondary Strategy: Direct Firestore Client SDK Read
-  try {
-    const docRef = doc(db, "site_analytics", "traffic");
-    const snap = await getDoc(docRef);
-    if (snap.exists()) {
-      const d = snap.data();
-      const stats = { 
-        pageViews: Number(d.pageViews) || 4758, 
-        uniqueVisitors: Number(d.uniqueVisitors) || 1908,
-        totalCalculations: typeof d.totalCalculations === 'number' ? d.totalCalculations : 310
-      };
-      cachedTrafficStats = stats;
-      lastTrafficStatsFetchTime = now;
-      return stats;
-    }
-  } catch (e: any) {
-    // Quietly fallback
-  }
-
   return cachedTrafficStats || { pageViews: 4758, uniqueVisitors: 1908, totalCalculations: 310 };
 };
 
 export const incrementGlobalCalculationCount = async () => {
-  if (!db) return;
   try {
-    const docRef = doc(db, "site_analytics", "traffic");
-    // Direct zero-read atomic update using merge
-    await setDoc(docRef, {
-      totalCalculations: increment(1),
-      lastUpdated: Timestamp.now()
-    }, { merge: true });
+    await fetch(getApiUrl('/api/stats/track'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'calculation' })
+    });
     if (cachedTrafficStats) {
       cachedTrafficStats.totalCalculations++;
     }
   } catch (e: any) {
-    if (!e.message?.includes('offline')) {
+    if (!e?.message?.includes('offline')) {
       console.error("Error incrementing global calculation count:", e);
     }
   }
 };
 
 export const incrementTrafficStats = async (isNewVisitor: boolean) => {
-  if (!db) return;
   try {
-    const docRef = doc(db, "site_analytics", "traffic");
-    // Direct zero-read atomic update using merge: eliminates 1 read per page view (11,500+ daily reads saved)
-    await setDoc(docRef, {
-      pageViews: increment(1),
-      uniqueVisitors: isNewVisitor ? increment(1) : increment(0),
-      lastUpdated: Timestamp.now()
-    }, { merge: true });
+    await fetch(getApiUrl('/api/stats/track'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event: 'page_view', isNewVisitor: Boolean(isNewVisitor) })
+    });
     if (cachedTrafficStats) {
       cachedTrafficStats.pageViews++;
       if (isNewVisitor) cachedTrafficStats.uniqueVisitors++;
     }
   } catch (e: any) {
-    if (e.message?.includes('offline')) {
+    if (e?.message?.includes('offline')) {
       console.warn("Traffic stats: client is offline, skipping update.");
     } else {
       console.error("Error updating traffic stats:", e);
@@ -1915,15 +1889,25 @@ export const saveCalculationAttempt = async (userId: string, attempt: Calculatio
   });
 };
 
-// Globally save a calculation record for admin tracking (works for guest & authenticated)
-export const saveGlobalCalculationRecord = async (attempt: CalculationAttemptDoc, userId?: string) => {
-  if (!db) return;
+// Globally save a calculation record via server-authoritative endpoint (works for guest & authenticated)
+export const saveGlobalCalculationRecord = async (attempt: CalculationAttemptDoc, _userId?: string) => {
   try {
-    const ref = collection(db, 'global_calculations');
-    await addDoc(ref, {
-      ...attempt,
-      userId: userId || 'guest',
-      createdAt: Timestamp.now(),
+    const headers = auth.currentUser
+      ? await getAuthHeaders({ 'Content-Type': 'application/json' })
+      : { 'Content-Type': 'application/json' };
+    await fetch(getApiUrl('/api/calculations/global'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        university: attempt.uniName,
+        course: attempt.courseName,
+        aggregateScore: attempt.aggregateScore,
+        jambScore: attempt.jambScore,
+        postUtmeScore: attempt.postUtmeScore,
+        stateOfOrigin: attempt.stateOfOrigin,
+        verdict: attempt.aiResult?.verdict || '',
+        timestamp: attempt.timestamp,
+      })
     });
   } catch (err) {
     console.error('Failed to log global calculation record:', err);
@@ -2315,17 +2299,28 @@ export const submitAdmissionOutcome = async (
  * Fetch all platform calculations from predictions and user_activities,
  * accurately identifying guest vs registered user audits.
  */
-export const getAllCalculations = async (limitCount: number = 300): Promise<GlobalPredictionRecord[]> => {
+export const getAllCalculations = async (
+  limitCount: number = 300,
+  options?: { userId?: string; isAdmin?: boolean }
+): Promise<GlobalPredictionRecord[]> => {
   if (!db) return [];
+  const currentUid = auth.currentUser?.uid || '';
+  const callerIsAdmin = Boolean(options?.isAdmin || (auth.currentUser?.email && auth.currentUser.email.toLowerCase() === 'eiweh123@gmail.com'));
+  const targetUid = options?.userId || currentUid;
+  if (!callerIsAdmin && !targetUid) return [];
+
   const recordsMap = new Map<string, GlobalPredictionRecord>();
 
-  // 1. Fetch from "predictions" collection
+  // 1. Fetch from "predictions" collection (scoped by userId for non-admin callers)
   try {
     let predictionsSnap;
+    const basePredQuery = callerIsAdmin
+      ? collection(db, "predictions")
+      : query(collection(db, "predictions"), where("userId", "==", targetUid));
     try {
-      predictionsSnap = await getDocs(query(collection(db, "predictions"), orderBy("createdAt", "desc"), limit(limitCount)));
+      predictionsSnap = await getDocs(query(basePredQuery, orderBy("createdAt", "desc"), limit(limitCount)));
     } catch {
-      predictionsSnap = await getDocs(query(collection(db, "predictions"), limit(limitCount)));
+      predictionsSnap = await getDocs(query(basePredQuery, limit(limitCount)));
     }
 
     predictionsSnap.docs.forEach(docSnap => {
@@ -2346,13 +2341,16 @@ export const getAllCalculations = async (limitCount: number = 300): Promise<Glob
     console.warn("Notice: Fetching 'predictions' in getAllCalculations encountered error:", err);
   }
 
-  // 2. Supplementary fetch from "user_activities" collection for all historical calculations
+  // 2. Supplementary fetch from "user_activities" collection (scoped by userId for non-admin callers)
   try {
     let activitiesSnap;
+    const baseActQuery = callerIsAdmin
+      ? collection(db, "user_activities")
+      : query(collection(db, "user_activities"), where("userId", "==", targetUid));
     try {
-      activitiesSnap = await getDocs(query(collection(db, "user_activities"), orderBy("timestamp", "desc"), limit(limitCount)));
+      activitiesSnap = await getDocs(query(baseActQuery, orderBy("timestamp", "desc"), limit(limitCount)));
     } catch {
-      activitiesSnap = await getDocs(query(collection(db, "user_activities"), limit(limitCount)));
+      activitiesSnap = await getDocs(query(baseActQuery, limit(limitCount)));
     }
 
     activitiesSnap.docs.forEach(docSnap => {
@@ -2423,6 +2421,9 @@ const ACCURACY_STATS_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes cache
 
 export const getPredictionAccuracyStats = async () => {
   if (!db) return null;
+  const callerIsAdmin = Boolean(auth.currentUser?.email && auth.currentUser.email.toLowerCase() === 'eiweh123@gmail.com');
+  const callerUid = auth.currentUser?.uid || '';
+  if (!callerIsAdmin && !callerUid) return null;
 
   const now = Date.now();
   if (cachedAccuracyStats && (now - lastAccuracyStatsFetchTime < ACCURACY_STATS_CACHE_TTL_MS)) {
@@ -2435,11 +2436,14 @@ export const getPredictionAccuracyStats = async () => {
 
     // 1. Safe bounded fetch from "predictions" collection (capped at 100 docs)
     try {
+      const basePredQuery = callerIsAdmin
+        ? collection(db, "predictions")
+        : query(collection(db, "predictions"), where("userId", "==", callerUid));
       let predictionsSnap;
       try {
-        predictionsSnap = await getDocs(query(collection(db, "predictions"), orderBy("createdAt", "desc"), limit(100)));
+        predictionsSnap = await getDocs(query(basePredQuery, orderBy("createdAt", "desc"), limit(100)));
       } catch (err) {
-        predictionsSnap = await getDocs(query(collection(db, "predictions"), limit(100)));
+        predictionsSnap = await getDocs(query(basePredQuery, limit(100)));
       }
       
       predictionsSnap.docs.forEach(docSnap => {
@@ -2457,7 +2461,10 @@ export const getPredictionAccuracyStats = async () => {
 
     // 2. Supplementary bounded fetch from "user_activities" collection (capped at 100 docs)
     try {
-      const activitiesSnap = await getDocs(query(collection(db, "user_activities"), limit(100)));
+      const baseActQuery = callerIsAdmin
+        ? collection(db, "user_activities")
+        : query(collection(db, "user_activities"), where("userId", "==", callerUid));
+      const activitiesSnap = await getDocs(query(baseActQuery, limit(100)));
       activitiesSnap.docs.forEach(docSnap => {
         const data = docSnap.data();
         const desc = data.description || '';
@@ -2512,7 +2519,10 @@ export const getPredictionAccuracyStats = async () => {
 
     // 3. Check "admission_outcomes" collection (capped at 100 docs)
     try {
-      const outcomesSnap = await getDocs(query(collection(db, "admission_outcomes"), limit(100)));
+      const baseOutcomeQuery = callerIsAdmin
+        ? collection(db, "admission_outcomes")
+        : query(collection(db, "admission_outcomes"), where("userId", "==", callerUid));
+      const outcomesSnap = await getDocs(query(baseOutcomeQuery, limit(100)));
       const outcomesMap = new Map<string, any>();
       outcomesSnap.docs.forEach(docSnap => {
         const d = docSnap.data();
@@ -2997,12 +3007,18 @@ export const getAllCbtAttempts = async (limitCount: number = 300): Promise<CbtHi
     }
     return [];
   }
+  const callerIsAdmin = Boolean(auth.currentUser?.email && auth.currentUser.email.toLowerCase() === 'eiweh123@gmail.com');
+  const callerUid = auth.currentUser?.uid || '';
+  if (!callerIsAdmin && !callerUid) return [];
   try {
+    const baseQuery = callerIsAdmin
+      ? collection(db, "cbt_history")
+      : query(collection(db, "cbt_history"), where("userId", "==", callerUid));
     let snap;
     try {
-      snap = await getDocs(query(collection(db, "cbt_history"), orderBy("createdAt", "desc"), limit(limitCount)));
+      snap = await getDocs(query(baseQuery, orderBy("createdAt", "desc"), limit(limitCount)));
     } catch {
-      snap = await getDocs(query(collection(db, "cbt_history"), limit(limitCount)));
+      snap = await getDocs(query(baseQuery, limit(limitCount)));
     }
     const list = snap.docs.map(d => ({ id: d.id, ...d.data() })) as CbtHistoryRecord[];
     return list.sort((a, b) => {
@@ -3028,12 +3044,18 @@ export const getAllCgpaRecords = async (limitCount: number = 300): Promise<CgpaH
     }
     return [];
   }
+  const callerIsAdmin = Boolean(auth.currentUser?.email && auth.currentUser.email.toLowerCase() === 'eiweh123@gmail.com');
+  const callerUid = auth.currentUser?.uid || '';
+  if (!callerIsAdmin && !callerUid) return [];
   try {
+    const baseQuery = callerIsAdmin
+      ? collection(db, "cgpa_history")
+      : query(collection(db, "cgpa_history"), where("userId", "==", callerUid));
     let snap;
     try {
-      snap = await getDocs(query(collection(db, "cgpa_history"), orderBy("createdAt", "desc"), limit(limitCount)));
+      snap = await getDocs(query(baseQuery, orderBy("createdAt", "desc"), limit(limitCount)));
     } catch {
-      snap = await getDocs(query(collection(db, "cgpa_history"), limit(limitCount)));
+      snap = await getDocs(query(baseQuery, limit(limitCount)));
     }
     const list = snap.docs.map(d => ({ id: d.id, ...d.data() })) as CgpaHistoryRecord[];
     return list.sort((a, b) => {

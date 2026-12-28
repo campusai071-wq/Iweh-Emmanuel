@@ -1,5 +1,7 @@
 import { collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, query, where, orderBy, limit, increment } from 'firebase/firestore';
 import { db } from './firebaseConfig';
+import { getAuthHeaders } from '../lib/authHeaders';
+import { getApiUrl } from './utils';
 import { 
   SponsoredAd, 
   PartnerOrganization, 
@@ -245,6 +247,33 @@ export const updateAdCampaignStatus = async (adId: string, updates: Partial<Spon
     }
   }
 
+  window.dispatchEvent(new CustomEvent('campusai_ad_updated', { detail: { adId, updates } }));
+};
+
+export const activateAdCampaignAfterPayment = async (
+  adId: string,
+  transactionId?: string,
+  txRef?: string
+): Promise<void> => {
+  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+  const response = await fetch(getApiUrl('/api/ads/activate'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ adId, transactionId, txRef }),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || !payload?.success) {
+    throw new Error(payload?.error || `Ad activation verification failed (${response.status})`);
+  }
+  const updates: Partial<SponsoredAd> = { status: 'active', paymentStatus: 'paid', paymentReference: transactionId || txRef };
+  try {
+    const localAds: SponsoredAd[] = JSON.parse(localStorage.getItem(LOCAL_ADS_KEY) || '[]');
+    const idx = localAds.findIndex(a => a.id === adId);
+    if (idx !== -1) {
+      localAds[idx] = { ...localAds[idx], ...updates, updatedAt: new Date().toISOString() };
+      localStorage.setItem(LOCAL_ADS_KEY, JSON.stringify(localAds));
+    }
+  } catch {}
   window.dispatchEvent(new CustomEvent('campusai_ad_updated', { detail: { adId, updates } }));
 };
 

@@ -4,7 +4,7 @@ import {
   TrendingUp, CheckCircle2, AlertTriangle, XCircle, Clock, 
   Sparkles, Layers, Search, RefreshCw, ChevronDown, ChevronUp, UserCheck, Zap, User
 } from 'lucide-react';
-import { db } from '../services/firebaseConfig';
+import { db, auth } from '../services/firebaseConfig';
 import { collection, query, where, getDocs, limit, orderBy } from 'firebase/firestore';
 
 interface PredictionDetailsModalProps {
@@ -339,15 +339,25 @@ const PredictionDetailsModal: React.FC<PredictionDetailsModalProps> = ({
     try {
       const mergedRecordsMap = new Map<string, DetailedCalculationRecord>();
 
-      // CASE A: GUEST ONLY OR ALL CALCULATIONS MODE
+      // CASE A: GUEST ONLY OR ALL CALCULATIONS MODE (admin-only global scan; non-admins scoped to own UID)
       if (isGuestMode || isAllMode) {
+        const callerIsAdmin = Boolean(auth.currentUser?.email && auth.currentUser.email.toLowerCase() === 'eiweh123@gmail.com');
+        const callerUid = auth.currentUser?.uid || '';
+        if (!callerIsAdmin && !callerUid) {
+          setRecords([]);
+          setIsLoading(false);
+          return;
+        }
         // 1. Fetch from "predictions" collection
         try {
+          const basePredQuery = callerIsAdmin
+            ? collection(db, "predictions")
+            : query(collection(db, "predictions"), where("userId", "==", callerUid));
           let snap;
           try {
-            snap = await getDocs(query(collection(db, "predictions"), orderBy("createdAt", "desc"), limit(400)));
+            snap = await getDocs(query(basePredQuery, orderBy("createdAt", "desc"), limit(400)));
           } catch {
-            snap = await getDocs(query(collection(db, "predictions"), limit(400)));
+            snap = await getDocs(query(basePredQuery, limit(400)));
           }
 
           snap.docs.forEach(docSnap => {
@@ -368,11 +378,14 @@ const PredictionDetailsModal: React.FC<PredictionDetailsModalProps> = ({
 
         // 2. Fetch from "user_activities" collection for guest/all audits
         try {
+          const baseActQuery = callerIsAdmin
+            ? collection(db, "user_activities")
+            : query(collection(db, "user_activities"), where("userId", "==", callerUid));
           let snapActs;
           try {
-            snapActs = await getDocs(query(collection(db, "user_activities"), orderBy("timestamp", "desc"), limit(400)));
+            snapActs = await getDocs(query(baseActQuery, orderBy("timestamp", "desc"), limit(400)));
           } catch {
-            snapActs = await getDocs(query(collection(db, "user_activities"), limit(400)));
+            snapActs = await getDocs(query(baseActQuery, limit(400)));
           }
 
           snapActs.docs.forEach(docSnap => {

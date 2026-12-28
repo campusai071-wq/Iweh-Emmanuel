@@ -266,8 +266,10 @@ export const syncAndValidateProfile = async (
       }
       // Entitlements and quota balances are server-managed. Keep the richer
       // profile in the local cache, but never seed privileged fields from a client.
+      const allowedSignupRoles = new Set(['Pre-Admission', 'In-Campus', 'Graduate/Alumni', 'School/Institution']);
+      const safeSignupRole = meta?.role && allowedSignupRoles.has(meta.role) ? meta.role : 'Pre-Admission';
       const safeCloudFields = [
-        'uid', 'email', 'displayName', 'photoURL', 'role', 'createdAt', 'last_active',
+        'uid', 'email', 'displayName', 'photoURL', 'createdAt', 'last_active',
         'targetCourse', 'university', 'targetUTMEScore', 'jambScore', 'utmeSubjects',
         'olevelGrades', 'journey_progress', 'academicProfile', 'admissionStatus', 'targetScore'
       ];
@@ -275,6 +277,7 @@ export const syncAndValidateProfile = async (
         safeCloudFields.filter((key) => newProfile[key as keyof UserProfile] !== undefined)
           .map((key) => [key, newProfile[key as keyof UserProfile]])
       );
+      cloudProfile.role = safeSignupRole;
       await setDoc(userRef, cloudProfile).catch(e => handleFirestoreError(e, OperationType.CREATE, `users/${uid}`));
       persistLocalProfile(newProfile);
 
@@ -324,29 +327,7 @@ export const initializeUserProfile = async (
 };
 
 export const incrementMeritUsage = async (uid?: string) => {
-  if (!uid) {
-    const guestUsage = parseInt(localStorage.getItem('guest_merit_usage') || '0');
-    localStorage.setItem('guest_merit_usage', (guestUsage + 1).toString());
-    return;
-  }
-
-  if (!db || !isRealUser(uid)) return;
-
-  try {
-    const userRef = doc(db, "users", uid);
-    const snap = await getDoc(userRef);
-    const data = snap.data() || {};
-    const current = data.meritUsageCount || 0;
-    
-    await updateDoc(userRef, {
-      meritUsageCount: current + 1
-    });
-    
-    // Dispatch update event to refresh UI
-    window.dispatchEvent(new CustomEvent('campusai_quota_updated', { detail: { ...data, meritUsageCount: current + 1 } }));
-  } catch (e) {
-    console.error("Failed to increment merit usage:", e);
-  }
+  await recordBasicCalculationUsage(uid);
 };
 
 export const subscribeToUserProfile = (uid: string, callback: (profile: UserProfile) => void) => {
@@ -781,7 +762,7 @@ export const incrementCgpaUsage = async (uid: string): Promise<number> => {
 };
 
 export const fetchRecentUsers = async (): Promise<UserProfile[]> => {
-  if (!db) return [];
+  if (!db || !auth.currentUser || !isUserAdmin(auth.currentUser.email)) return [];
   try {
     const snap = await getDocs(collection(db, "users"));
     const users = snap.docs.map((d: any) => ({ uid: d.id, ...d.data() }));
@@ -834,8 +815,8 @@ export const getTotalUserCount = async (forceRefresh: boolean = false): Promise<
     // Silent fallback
   }
 
-  // 2. Secondary Strategy: Client SDK Firestore Aggregation
-  if (db) {
+  // 2. Secondary Strategy: Admin-only Client SDK Firestore Aggregation
+  if (db && auth.currentUser && isUserAdmin(auth.currentUser.email)) {
     try {
       const snap = await getCountFromServer(collection(db, "users"));
       const count = snap.data().count;
@@ -853,7 +834,7 @@ export const getTotalUserCount = async (forceRefresh: boolean = false): Promise<
 };
 
 export const getGlobalCalculationsSum = async (): Promise<number> => {
-  if (!db) return 0;
+  if (!db || !auth.currentUser || !isUserAdmin(auth.currentUser.email)) return 0;
   try {
     const coll = collection(db, "users");
     const snapshot = await getAggregateFromServer(coll, {

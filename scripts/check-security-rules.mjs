@@ -38,8 +38,28 @@ assert(/app\.post\("\/api\/referrals\/track",\s*requireAuthenticatedUser/.test(s
   'Referral rewards must be processed behind Firebase authentication.');
 assert(/app\.post\("\/api\/send-calculation-email",\s*requireAuthenticatedUser/.test(server),
   'Calculation email endpoint must require authentication.');
+assert(/match\s+\/subscribers\/\{email\}[\s\S]*?allow\s+update,\s*delete:\s*if\s+isAdmin\(\)/.test(firestore),
+  'Subscribers collection must not allow unauthenticated updates.');
+assert((firestore.match(/match\s+\/historical_research_documents\/\{documentId\}/g) || []).length === 1,
+  'Historical research vault rule block must not be duplicated.');
+assert(/match\s+\/userData\/\{docId\}[\s\S]*?isOwner\(userId\)\s*\|\|\s*isAdmin\(\)/.test(firestore),
+  'User CGPA userData subcollection rule must exist for owner/admin.');
+assert(/match\s+\/partners\/\{partnerId\}[\s\S]*?allow\s+create:\s*if\s+isAdmin\(\)\s*\|\|\s*isValidPartnerApplication/.test(firestore),
+  'Partners create rule must allow admin creation while keeping public intake validation.');
+assert(!/\?\s*[^:\n]+\s*:/.test(firestore.replace(/\/\/.*$/gm, '')),
+  'Firestore rules must not contain JS ternary operators (invalid in Rules CEL v2).');
+assert(/app\.get\("\/api\/diag\/health",\s*requireAdminAuth/.test(server),
+  'Diagnostic health endpoint must require admin auth.');
+assert(/app\.post\("\/api\/stats\/track"/.test(server),
+  'Traffic and daily calculation stats must be tracked via server endpoint.');
+assert(/app\.post\("\/api\/calculations\/global"/.test(server),
+  'Global calculation logs must be written via server endpoint.');
+assert(/app\.post\("\/api\/ads\/activate",\s*requireAuthenticatedUser/.test(server),
+  'Ad campaign activation must require authenticated server verification.');
 assert(/trackReferral\s*=\s*async[\s\S]*?fetch\('\/api\/referrals\/track'/.test(userService),
   'Referral rewards must not be written directly by the browser.');
+assert(!/updateDoc\(userRef,\s*\{\s*meritUsageCount/.test(userService),
+  'Merit usage must not be updated directly from the client.');
 
 if (failures.length) {
   console.error('CampusAI security invariant check FAILED:');

@@ -32,6 +32,7 @@ import {
   createAdCampaign, 
   getAllAdCampaigns,
   updateAdCampaignStatus,
+  activateAdCampaignAfterPayment,
   PlatformPricingConfig, 
   DEFAULT_PRICING_CONFIG 
 } from '../services/adPartnerService';
@@ -557,11 +558,11 @@ export const AdvertisePage: React.FC<AdvertisePageProps> = ({ onNavigate }) => {
                                   callback: async (response: any) => {
                                     if (response.status === 'successful') {
                                       try {
-                                        await updateAdCampaignStatus(ad.id, {
-                                          status: 'active',
-                                          paymentStatus: 'paid',
-                                          paymentReference: response.transaction_id?.toString() || response.tx_ref,
-                                        });
+                                        await activateAdCampaignAfterPayment(
+                                          ad.id,
+                                          response.transaction_id?.toString(),
+                                          response.tx_ref
+                                        );
                                         setSearchedAds(prev =>
                                           prev ? prev.map(item => item.id === ad.id ? { ...item, status: 'active', paymentStatus: 'paid' } : item) : null
                                         );

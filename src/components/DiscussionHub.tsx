@@ -14,6 +14,8 @@ import {
 } from 'firebase/firestore';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { generateContent } from '../services/aiService';
+import { getAuthHeaders } from '../lib/authHeaders';
+import { getApiUrl } from '../services/utils';
 
 export interface DiscussionComment {
   id: string;
@@ -327,22 +329,41 @@ Provide a direct, intelligent, encouraging, and accurate answer as @CampusAI Adv
         createdAt: new Date().toISOString()
       };
 
-      setDiscussions(prevDiscussions => {
-        const updatedPostList = prevDiscussions.map(p => {
-          if (p.id === postId) {
-            const newComments = [...(p.comments || []), aiComment];
-            try {
-              updateDoc(doc(db, 'discussions', postId), { comments: newComments });
-            } catch (e) {
-              console.warn('Firestore AI comment update warning', e);
-            }
-            return { ...p, comments: newComments };
-          }
-          return p;
+      try {
+        const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+        const aiRes = await fetch(getApiUrl(`/api/discussions/${encodeURIComponent(postId)}/ai-comment`), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ text: aiText })
         });
-        saveAllDiscussionsLocally(updatedPostList);
-        return updatedPostList;
-      });
+        const aiPayload = await aiRes.json().catch(() => ({}));
+        if (aiRes.ok && aiPayload?.success && Array.isArray(aiPayload.comments)) {
+          setDiscussions(prevDiscussions => {
+            const updatedPostList = prevDiscussions.map(p =>
+              p.id === postId ? { ...p, comments: aiPayload.comments } : p
+            );
+            saveAllDiscussionsLocally(updatedPostList);
+            return updatedPostList;
+          });
+        } else {
+          setDiscussions(prevDiscussions => {
+            const updatedPostList = prevDiscussions.map(p =>
+              p.id === postId ? { ...p, comments: [...(p.comments || []), aiComment] } : p
+            );
+            saveAllDiscussionsLocally(updatedPostList);
+            return updatedPostList;
+          });
+        }
+      } catch (e) {
+        console.warn('Server AI comment append warning', e);
+        setDiscussions(prevDiscussions => {
+          const updatedPostList = prevDiscussions.map(p =>
+            p.id === postId ? { ...p, comments: [...(p.comments || []), aiComment] } : p
+          );
+          saveAllDiscussionsLocally(updatedPostList);
+          return updatedPostList;
+        });
+      }
 
       const aiNotif: DiscussionNotification = {
         id: `notif-ai-${Date.now()}`,
@@ -514,10 +535,10 @@ Provide a direct, intelligent, encouraging, and accurate answer as @CampusAI Adv
     saveAllDiscussionsLocally(updated);
     setReplyText('');
 
-    if (targetPost.authorId !== loggedInUid && targetPost.author !== authorName) {
+    if (targetPost.authorId && targetPost.authorId !== loggedInUid && targetPost.authorId !== 'campusai-bot') {
       const replyNotif: DiscussionNotification = {
         id: `notif-rep-${Date.now()}`,
-        recipientUid: targetPost.authorId || targetPost.author,
+        recipientUid: targetPost.authorId,
         senderName: authorName,
         discussionId: targetPost.id,
         discussionTitle: targetPost.title,
@@ -589,11 +610,24 @@ Provide a direct, intelligent, encouraging, and accurate answer as @CampusAI Adv
 
         const targetPost = discussions.find(d => d.id === postId);
         if (targetPost) {
-          const updatedComments = (targetPost.comments || []).filter(c => c.id !== commentId);
+          let updatedComments = (targetPost.comments || []).filter(c => c.id !== commentId);
           try {
-            await updateDoc(doc(db, 'discussions', postId), { comments: updatedComments });
+            const headers = await getAuthHeaders();
+            const delRes = await fetch(
+              getApiUrl(`/api/discussions/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`),
+              { method: 'DELETE', headers }
+            );
+            const delPayload = await delRes.json().catch(() => ({}));
+            if (!delRes.ok) {
+              console.warn('Server comment delete rejected:', delPayload?.error || delRes.status);
+              return;
+            }
+            if (Array.isArray(delPayload?.comments)) {
+              updatedComments = delPayload.comments;
+            }
           } catch (err) {
-            console.warn('Firestore comment delete warning', err);
+            console.warn('Server comment delete warning', err);
+            return;
           }
 
           setDiscussions(prevDisc => {

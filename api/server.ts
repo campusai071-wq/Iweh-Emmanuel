@@ -126,11 +126,57 @@ function safeEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+// Strict origin allowlist helper shared by CORS middleware and route guards.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
+  'https://campusai-ng.vercel.app,http://localhost:5173,http://localhost:3000,https://ais-dev-z3mfpydedevfn4p4fapdhd-267400732145.europe-west2.run.app,https://ais-pre-z3mfpydedevfn4p4fapdhd-267400732145.europe-west2.run.app,https://www.campusai.com.ng,https://campusai.com.ng')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
+
+const ALLOWED_ORIGIN_SET = new Set(ALLOWED_ORIGINS.map(o => o.toLowerCase()));
+
+function isOriginValueAllowed(originHeader: string | undefined): boolean {
+  if (!originHeader) return true;
+  if (process.env.NODE_ENV !== 'production') return true;
+  if (originHeader === 'null' || originHeader === 'about:blank' || originHeader.startsWith('capacitor://') || originHeader.startsWith('ionic://')) {
+    return true;
+  }
+  let originUrl: URL;
+  try {
+    originUrl = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  const normalizedOrigin = `${originUrl.protocol}//${originUrl.host}`.toLowerCase();
+  const host = originUrl.hostname.toLowerCase();
+  if (ALLOWED_ORIGIN_SET.has(normalizedOrigin)) return true;
+  const isLocalhost = host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0';
+  const isRunApp = host.endsWith('.run.app');
+  const isVercel = host.endsWith('.vercel.app');
+  const isCampusDomain = host === 'campusai.com.ng' || host.endsWith('.campusai.com.ng');
+  const isGoogleOrPreview = host.endsWith('.google.com') ||
+    host.endsWith('.googleusercontent.com') ||
+    host.endsWith('.usercontent.goog') ||
+    host === 'ai.studio' ||
+    host.endsWith('.aistudio.google.com') ||
+    host.endsWith('.web.app') ||
+    host.endsWith('.firebaseapp.com');
+  return isLocalhost || isRunApp || isVercel || isCampusDomain || isGoogleOrPreview;
+}
+
 // --- Global Logger & Express App Setup ---
 export const app = express();
 app.set("trust proxy", 1);
 app.use(compression());
-app.use(cors({ origin: true, credentials: true }));
+app.use(cors({
+  origin: (origin, callback) => {
+    if (isOriginValueAllowed(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
+  allowedHeaders: ["Content-Type", "Authorization", "x-goog-api-key", "X-Requested-With", "Accept", "Origin"],
+}));
 const PORT = 3000;
 
 app.use((req, res, next) => {
@@ -141,14 +187,20 @@ app.use((req, res, next) => {
   next();
 });
 
-// Robust CORS headers for iframe, local dev, preview, and production
+// Reject disallowed browser origins on API routes without reflecting arbitrary origins.
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  res.header("Access-Control-Allow-Origin", origin || "*");
-  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH");
-  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-goog-api-key, X-Requested-With, Accept, Origin");
-  res.header("Access-Control-Allow-Credentials", "true");
-  if (req.method === "OPTIONS") return res.sendStatus(200);
+  if (origin && !isOriginValueAllowed(origin)) {
+    if (req.method === "OPTIONS") return res.status(403).end();
+    if (req.url.startsWith('/api')) {
+      console.warn(`[CORS Guard] Rejected origin: "${origin}" on ${req.method} ${req.url}`);
+      return res.status(403).json({ success: false, error: "Origin not allowed" });
+    }
+  }
+  if (origin && isOriginValueAllowed(origin)) {
+    res.header("Vary", "Origin");
+  }
+  if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
 
@@ -263,9 +315,13 @@ try {
 
 initializeFirebaseAdmin();
 
-// Essential Middlewares (moved up, defined once)
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+// Essential Middlewares (tight 1MB global payload limit; audio transcribe opts into 12MB)
+const globalJsonParser = express.json({ limit: '1mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/ai/transcribe') return next();
+  return globalJsonParser(req, res, next);
+});
+app.use(express.urlencoded({ limit: '1mb', extended: true }));
 
 // =============================================================================
 // REQUEST TRACING — Inject a unique request ID so logs are correlatable
@@ -410,60 +466,16 @@ app.post('/api/errors', (req: any, res: any) => {
 // "https://campusai.com.ng.evil.com" or "https://evilcampusai.com.ng" through
 // because both *contain* "campusai.com.ng". That's fixed here.
 // =============================================================================
-const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
-  'https://campusai-ng.vercel.app,http://localhost:5173,http://localhost:3000,https://ais-dev-z3mfpydedevfn4p4fapdhd-267400732145.europe-west2.run.app,https://ais-pre-z3mfpydedevfn4p4fapdhd-267400732145.europe-west2.run.app,https://www.campusai.com.ng,https://campusai.com.ng')
-  .split(',')
-  .map(o => o.trim())
-  .filter(Boolean);
-
-const ALLOWED_ORIGIN_SET = new Set(ALLOWED_ORIGINS.map(o => o.toLowerCase()));
-
+// Reuses ALLOWED_ORIGINS / isOriginValueAllowed defined above for CORS middleware.
 function isAllowedOrigin(req: any): boolean {
-  // Always allow outside production (local dev, preview containers, test suites)
   if (process.env.NODE_ENV !== 'production') {
     return true;
   }
-
   const originHeader = req.headers?.origin || req.headers?.referer || '';
   if (!originHeader) {
-    // If no origin/referer header in production, allow same-origin or server-to-server calls
     return true;
   }
-
-  // Allow sandboxed iframes or local embedded origins
-  if (originHeader === 'null' || originHeader === 'about:blank' || originHeader.startsWith('capacitor://') || originHeader.startsWith('ionic://')) {
-    return true;
-  }
-
-  let originUrl: URL;
-  try {
-    originUrl = new URL(originHeader);
-  } catch {
-    // If not a parseable URL, don't fail-open in production unless it's dev-like
-    return true;
-  }
-
-  const normalizedOrigin = `${originUrl.protocol}//${originUrl.host}`.toLowerCase();
-  const host = originUrl.hostname.toLowerCase();
-
-  // Exact match against the allowlist (scheme + host)
-  if (ALLOWED_ORIGIN_SET.has(normalizedOrigin)) return true;
-
-  // Explicit, tightly-scoped patterns:
-  const isLocalhost = host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0';
-  const isRunApp = host.endsWith('.run.app');
-  const isVercel = host.endsWith('.vercel.app');
-  const isCampusDomain = host === 'campusai.com.ng' || host.endsWith('.campusai.com.ng');
-  const isGoogleOrPreview = host.endsWith('.google.com') ||
-                            host.endsWith('.googleusercontent.com') ||
-                            host.endsWith('.usercontent.goog') ||
-                            host === 'ai.studio' ||
-                            host.endsWith('.aistudio.google.com') ||
-                            host.endsWith('.web.app') ||
-                            host.endsWith('.firebaseapp.com');
-
-  const allowed = isLocalhost || isRunApp || isVercel || isCampusDomain || isGoogleOrPreview;
-
+  const allowed = isOriginValueAllowed(originHeader);
   if (!allowed) {
     console.warn(`[API Guard] Rejected origin: "${originHeader}". Request path: ${req.url}`);
   }
@@ -660,8 +672,13 @@ async function requireAdminAuth(req: any, res: any, next: any) {
   }
 }
 
+// Minimal public liveness probe (no internal configuration details exposed).
+app.get("/api/health", (_req, res) => {
+  res.json({ status: "ok" });
+});
+
 // Diagnostic routes — require verified admin auth
-app.get("/api/diag/health", (req, res) => {
+app.get("/api/diag/health", requireAdminAuth as any, (_req, res) => {
   const adminStatus = getAdminInitStatus();
   res.json({
     status: "ok",
@@ -900,6 +917,266 @@ app.post("/api/users/quota/consume-chat", requireAuthenticatedUser as any, async
     console.error("[Chat Quota] Failed:", err);
     if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
     return res.status(503).json({ success: false, error: "Chat quota service is temporarily unavailable. Please retry shortly." });
+  }
+});
+
+// Server-authoritative traffic and daily calculation stats endpoint.
+// Prevents direct client writes to calculation_stats and arbitrary numeric writes to site_analytics.
+app.post("/api/stats/track", async (req: any, res: any) => {
+  try {
+    if (!isAllowedOrigin(req)) {
+      return res.status(403).json({ success: false, error: "Origin not allowed" });
+    }
+    const ip = getClientIp(req);
+    if (!slidingWindowAllow(`stats-track:${ip}`, 60_000, 60)) {
+      return res.status(429).json({ success: false, error: "Too many analytics events." });
+    }
+    const event = String(req.body?.event || "");
+    const isNewVisitor = Boolean(req.body?.isNewVisitor);
+    if (!["page_view", "calculation", "simple_calculation"].includes(event)) {
+      return res.status(400).json({ success: false, error: "Invalid analytics event." });
+    }
+    const adb = requireAdminDb();
+    const today = new Date().toISOString().split("T")[0];
+
+    await adb.runTransaction(async (tx: any) => {
+      const trafficRef = adb.collection("site_analytics").doc("traffic");
+      const trafficSnap = await tx.get(trafficRef);
+      const current = trafficSnap.exists ? (trafficSnap.data() || {}) : {};
+      if (event === "page_view") {
+        tx.set(trafficRef, {
+          pageViews: Math.max(0, Number(current.pageViews) || 0) + 1,
+          uniqueVisitors: Math.max(0, Number(current.uniqueVisitors) || 0) + (isNewVisitor ? 1 : 0),
+          lastUpdated: new Date(),
+        }, { merge: true });
+      } else {
+        const statsRef = adb.collection("calculation_stats").doc(today);
+        const statsSnap = await tx.get(statsRef);
+        const statsCount = statsSnap.exists ? Math.max(0, Number(statsSnap.data()?.count) || 0) : 0;
+        tx.set(trafficRef, {
+          totalCalculations: Math.max(0, Number(current.totalCalculations) || 0) + 1,
+          lastUpdated: new Date(),
+        }, { merge: true });
+        tx.set(statsRef, {
+          date: today,
+          count: statsCount + 1,
+          updatedAt: new Date(),
+        }, { merge: true });
+      }
+    });
+
+    return res.json({ success: true });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    console.error("[Stats Track] Error:", err);
+    return res.status(500).json({ success: false, error: "Unable to record analytics event." });
+  }
+});
+
+// Server-authoritative global calculation log endpoint (supports guests and signed-in users).
+app.post("/api/calculations/global", optionalFirebaseAuth as any, async (req: any, res: any) => {
+  try {
+    if (!isAllowedOrigin(req)) {
+      return res.status(403).json({ success: false, error: "Origin not allowed" });
+    }
+    const ip = getClientIp(req);
+    if (!slidingWindowAllow(`global-calc:${ip}`, 60_000, 30)) {
+      return res.status(429).json({ success: false, error: "Too many calculation logs." });
+    }
+    const adb = requireAdminDb();
+    const body = req.body || {};
+    const verifiedUser = req.authUser as AuthenticatedUser | null;
+    const resolvedUid = verifiedUser?.uid || "guest";
+    const isGuest = !verifiedUser;
+
+    const university = String(body.university || "").trim().slice(0, 160);
+    const course = String(body.course || "").trim().slice(0, 160);
+    const aggregate = Number(body.aggregateScore ?? body.calculatedAggregate ?? 0);
+    if (!university || !course || !Number.isFinite(aggregate) || aggregate < 0 || aggregate > 100) {
+      return res.status(400).json({ success: false, error: "Invalid calculation log payload." });
+    }
+
+    const record = {
+      userId: resolvedUid,
+      isGuest,
+      university,
+      course,
+      aggregateScore: Number(aggregate.toFixed(2)),
+      jambScore: Number.isFinite(Number(body.jambScore)) ? Math.max(0, Math.min(400, Number(body.jambScore))) : 0,
+      postUtmeScore: Number.isFinite(Number(body.postUtmeScore)) ? Math.max(0, Math.min(100, Number(body.postUtmeScore))) : 0,
+      stateOfOrigin: String(body.stateOfOrigin || "").trim().slice(0, 60),
+      verdict: String(body.verdict || "").trim().slice(0, 120),
+      timestamp: Number.isFinite(Number(body.timestamp)) ? Number(body.timestamp) : Date.now(),
+      createdAt: AdminTimestamp.now(),
+    };
+    const docRef = await adb.collection("global_calculations").add(record);
+    return res.json({ success: true, id: docRef.id, userId: resolvedUid, isGuest });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    console.error("[Global Calculation Log] Error:", err);
+    return res.status(500).json({ success: false, error: "Unable to record calculation." });
+  }
+});
+
+// Server-verified advertising campaign activation after Flutterwave payment.
+app.post("/api/ads/activate", requireAuthenticatedUser as any, async (req: any, res: any) => {
+  try {
+    const { adId, transactionId, txRef } = req.body || {};
+    const cleanAdId = String(adId || "").trim();
+    const cleanTxId = String(transactionId || "").trim();
+    const cleanTxRef = String(txRef || "").trim();
+    if (!cleanAdId || cleanAdId.length > 128 || (!cleanTxId && !cleanTxRef)) {
+      return res.status(400).json({ success: false, error: "Campaign ID and verified transaction reference are required." });
+    }
+    const flwSecret = (process.env.FLUTTERWAVE_SECRET_KEY || "").trim();
+    if (!flwSecret) {
+      return res.status(503).json({
+        success: false,
+        code: "PAYMENT_GATEWAY_UNCONFIGURED",
+        error: "FLUTTERWAVE_SECRET_KEY is not configured in server environment variables.",
+      });
+    }
+    const adb = requireAdminDb();
+    const adRef = adb.collection("ad_campaigns").doc(cleanAdId);
+    const adSnap = await adRef.get();
+    if (!adSnap.exists) {
+      return res.status(404).json({ success: false, error: "Ad campaign not found." });
+    }
+    const adData = adSnap.data() || {};
+    const expectedAmount = Math.max(0, Number(adData.amount) || 0);
+    if (adData.paymentStatus === "paid" && adData.status === "active") {
+      return res.json({ success: true, alreadyActivated: true, status: "active", paymentStatus: "paid" });
+    }
+
+    const verifyUrl = cleanTxId
+      ? `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(cleanTxId)}/verify`
+      : `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(cleanTxRef)}`;
+    const flwRes = await axios.get(verifyUrl, {
+      headers: { Authorization: `Bearer ${flwSecret}` },
+      timeout: 15000,
+    });
+    const txData = flwRes?.data?.data;
+    if (!txData || flwRes?.data?.status !== "success" || txData.status !== "successful") {
+      return res.status(400).json({ success: false, code: "PAYMENT_NOT_VERIFIED", error: "Payment transaction could not be verified." });
+    }
+    if (String(txData.currency || "").toUpperCase() !== "NGN") {
+      return res.status(400).json({ success: false, code: "INVALID_CURRENCY", error: "Invalid payment currency." });
+    }
+    if (expectedAmount > 0 && Number(txData.amount || 0) < expectedAmount) {
+      return res.status(400).json({ success: false, code: "PAYMENT_AMOUNT_MISMATCH", error: "Verified payment amount is less than campaign fee." });
+    }
+
+    const txLedgerKey = `ad_tx_${String(txData.id || cleanTxId || cleanTxRef)}`;
+    const txRefDoc = adb.collection("transactions").doc(txLedgerKey);
+    const result = await adb.runTransaction(async (tx: any) => {
+      const existingTx = await tx.get(txRefDoc);
+      if (existingTx.exists) {
+        const ownerAd = existingTx.data()?.adId;
+        if (ownerAd && ownerAd !== cleanAdId) {
+          return { conflict: true };
+        }
+        return { duplicate: true };
+      }
+      tx.set(txRefDoc, {
+        type: "ad_campaign",
+        adId: cleanAdId,
+        uid: req.authUser.uid,
+        transaction_id: String(txData.id || cleanTxId),
+        tx_ref: String(txData.tx_ref || cleanTxRef),
+        amount: Number(txData.amount || 0),
+        currency: "NGN",
+        status: "success",
+        createdAt: AdminTimestamp.now(),
+      });
+      tx.update(adRef, {
+        status: "active",
+        paymentStatus: "paid",
+        paymentReference: String(txData.id || txData.tx_ref || cleanTxRef),
+        activatedByUid: req.authUser.uid,
+        updatedAt: new Date().toISOString(),
+      });
+      return { activated: true };
+    });
+
+    if ((result as any).conflict) {
+      return res.status(409).json({ success: false, code: "TRANSACTION_ALREADY_USED", error: "This payment reference was already applied to another campaign." });
+    }
+    return res.json({ success: true, status: "active", paymentStatus: "paid", duplicate: Boolean((result as any).duplicate) });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    console.error("[Ad Activation] Error:", err?.response?.data || err.message);
+    return res.status(500).json({ success: false, error: "Failed to verify ad campaign payment." });
+  }
+});
+
+// Server-authoritative discussion comment deletion (verifies comment ownership or admin).
+app.delete("/api/discussions/:postId/comments/:commentId", requireAuthenticatedUser as any, async (req: any, res: any) => {
+  try {
+    const postId = String(req.params.postId || "").trim();
+    const commentId = String(req.params.commentId || "").trim();
+    if (!postId || !commentId || postId.length > 128 || commentId.length > 128) {
+      return res.status(400).json({ success: false, error: "Invalid discussion or comment ID." });
+    }
+    const adb = requireAdminDb();
+    const discRef = adb.collection("discussions").doc(postId);
+    const result = await adb.runTransaction(async (tx: any) => {
+      const snap = await tx.get(discRef);
+      if (!snap.exists) return { notFound: true };
+      const data = snap.data() || {};
+      const comments = Array.isArray(data.comments) ? data.comments : [];
+      const target = comments.find((c: any) => c?.id === commentId);
+      if (!target) return { commentNotFound: true };
+      const isAuthorized = Boolean(req.authUser?.isAdmin || target.authorId === req.authUser?.uid);
+      if (!isAuthorized) return { forbidden: true };
+      const nextComments = comments.filter((c: any) => c?.id !== commentId);
+      tx.update(discRef, { comments: nextComments, updatedAt: new Date().toISOString() });
+      return { deleted: true, comments: nextComments };
+    });
+    if ((result as any).notFound) return res.status(404).json({ success: false, error: "Discussion not found." });
+    if ((result as any).commentNotFound) return res.status(404).json({ success: false, error: "Comment not found." });
+    if ((result as any).forbidden) return res.status(403).json({ success: false, error: "You may only delete your own comments." });
+    return res.json({ success: true, comments: (result as any).comments });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    console.error("[Delete Comment] Error:", err);
+    return res.status(500).json({ success: false, error: "Unable to delete comment." });
+  }
+});
+
+// Server-authoritative @CampusAI Advisor reply append (prevents client spoofing of bot comments).
+app.post("/api/discussions/:postId/ai-comment", requireAuthenticatedUser as any, async (req: any, res: any) => {
+  try {
+    const postId = String(req.params.postId || "").trim();
+    const text = String(req.body?.text || "").trim().slice(0, 4000);
+    if (!postId || postId.length > 128 || !text) {
+      return res.status(400).json({ success: false, error: "Invalid AI comment payload." });
+    }
+    const adb = requireAdminDb();
+    const discRef = adb.collection("discussions").doc(postId);
+    const aiComment = {
+      id: `c-ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      author: "@CampusAI Advisor",
+      authorId: "campusai-bot",
+      text,
+      timestamp: "Just now",
+      isAi: true,
+      createdAt: new Date().toISOString(),
+    };
+    const result = await adb.runTransaction(async (tx: any) => {
+      const snap = await tx.get(discRef);
+      if (!snap.exists) return { notFound: true };
+      const data = snap.data() || {};
+      const comments = Array.isArray(data.comments) ? data.comments : [];
+      const nextComments = [...comments, aiComment];
+      tx.update(discRef, { comments: nextComments, updatedAt: new Date().toISOString() });
+      return { appended: true, comment: aiComment, comments: nextComments };
+    });
+    if ((result as any).notFound) return res.status(404).json({ success: false, error: "Discussion not found." });
+    return res.json({ success: true, comment: (result as any).comment, comments: (result as any).comments });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    console.error("[AI Comment] Error:", err);
+    return res.status(500).json({ success: false, error: "Unable to save advisor reply." });
   }
 });
 
@@ -1464,11 +1741,9 @@ app.post(["/api/proxy-firestore", "/api/fstore-query"], async (req: any, res: an
       });
     }
 
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     res.json({ success: true, data });
   } catch (err: any) {
     console.error(`[Proxy] Error: ${err.message}`);
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -1478,13 +1753,11 @@ const COUNTABLE_COLLECTIONS = new Set(["news", "users", "school_ugc", "comments"
 app.post(["/api/proxy-firestore-count", "/api/fstore-count"], async (req: any, res: any) => {
   try {
     if (!isAllowedOrigin(req)) {
-      res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
       return res.status(403).json({ success: false, error: "Origin not allowed" });
     }
 
     const { collectionName } = req.body;
     if (!COUNTABLE_COLLECTIONS.has(collectionName)) {
-      res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
       return res.status(400).json({ success: false, error: "Collection not allowed via count proxy" });
     }
 
@@ -1549,10 +1822,8 @@ app.post(["/api/proxy-firestore-count", "/api/fstore-count"], async (req: any, r
       }
     }
 
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     res.json({ success: true, count });
   } catch (err: any) {
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -1579,7 +1850,6 @@ app.all(["/api/users/count", "/api/stats/users-count", "/api/admin/users-count"]
   try {
     const now = Date.now();
     if (memoryCachedMetrics && (now - memoryCachedMetrics.timestamp < METRICS_CACHE_TTL_MS)) {
-      res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
       return res.json({ success: true, count: memoryCachedMetrics.userCount, source: "memory_cache", timestamp: new Date().toISOString() });
     }
 
@@ -1602,10 +1872,8 @@ app.all(["/api/users/count", "/api/stats/users-count", "/api/admin/users-count"]
     memoryCachedMetrics.userCount = finalCount;
     memoryCachedMetrics.timestamp = now;
 
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     return res.json({ success: true, count: finalCount, source, timestamp: new Date().toISOString() });
   } catch (err: any) {
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     return res.json({ success: true, count: memoryCachedMetrics?.userCount || 87, source: "quota_fallback", timestamp: new Date().toISOString() });
   }
 });
@@ -1615,7 +1883,6 @@ app.all(["/api/stats/platform-real-metrics", "/api/stats/real-metrics"], async (
   try {
     const now = Date.now();
     if (memoryCachedMetrics && (now - memoryCachedMetrics.timestamp < METRICS_CACHE_TTL_MS)) {
-      res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
       return res.json({
         success: true,
         userCount: memoryCachedMetrics.userCount,
@@ -1663,7 +1930,6 @@ app.all(["/api/stats/platform-real-metrics", "/api/stats/real-metrics"], async (
       timestamp: now
     };
 
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     return res.json({
       success: true,
       userCount: finalUserCount,
@@ -1674,7 +1940,6 @@ app.all(["/api/stats/platform-real-metrics", "/api/stats/real-metrics"], async (
       timestamp: new Date().toISOString()
     });
   } catch (err: any) {
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     return res.json({
       success: true,
       userCount: memoryCachedMetrics?.userCount || 87,
@@ -1705,7 +1970,6 @@ app.post("/api/admin/recalibrate-traffic-and-users", requireAdminAuth as any, as
       lastUpdated: new Date()
     }, true);
 
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     return res.json({
       success: true,
       message: "Traffic & user stats recalibrated with real database numbers",
@@ -1717,7 +1981,6 @@ app.post("/api/admin/recalibrate-traffic-and-users", requireAdminAuth as any, as
     if (isAdminUnavailableError(err)) {
       return sendAdminUnavailable(res, err.message);
     }
-    res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
     return res.status(500).json({ success: false, error: err.message });
   }
 });
@@ -4227,7 +4490,7 @@ const safeJsonParse = (text: string | undefined | null, fallback: any = {}) => {
 // --- AI Multimodal & Grounding Endpoints ---
 
 // 1. Audio Transcription using Gemini 3.6 Flash Multimodal Audio
-app.post("/api/ai/transcribe", async (req: any, res: any) => {
+app.post("/api/ai/transcribe", express.json({ limit: '12mb' }), async (req: any, res: any) => {
   try {
     const { audioBase64, mimeType = "audio/webm" } = req.body;
     if (typeof audioBase64 !== 'string' || audioBase64.length < 16) {
@@ -4312,7 +4575,36 @@ function normalizePdfUrl(inputUrl: string): { url: string; isGoogleDrive: boolea
 // redirect target, reject private/reserved DNS answers, cap redirects and bytes.
 const MAX_EXTERNAL_PDF_BYTES = 50 * 1024 * 1024;
 
-function isPublicPdfAddress(address: string): boolean {
+function parseIpv6Hextets(address: string): number[] | null {
+  const clean = address.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  if (!clean.includes(":")) return null;
+  let normalized = clean;
+  // Convert trailing dotted-quad IPv4 (e.g. ::ffff:127.0.0.1) to two hex groups
+  const lastColon = normalized.lastIndexOf(":");
+  const tail = normalized.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = tail.split(".").map(Number);
+    if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+    const g1 = ((octets[0] << 8) | octets[1]).toString(16);
+    const g2 = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${g1}:${g2}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if ((halves.length === 1 && missing !== 0) || (halves.length === 2 && missing < 1)) return null;
+  const groups = halves.length === 2
+    ? [...left, ...Array(missing).fill("0"), ...right]
+    : left;
+  if (groups.length !== 8) return null;
+  const parsed = groups.map((g) => parseInt(g, 16));
+  if (parsed.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) return null;
+  return parsed;
+}
+
+export function isPublicPdfAddress(address: string): boolean {
   const version = isIP(address);
   if (version === 4) {
     const [a, b] = address.split('.').map(Number);
@@ -4328,10 +4620,16 @@ function isPublicPdfAddress(address: string): boolean {
     return true;
   }
   if (version === 6) {
-    const normalized = address.toLowerCase();
-    // Permit only globally-routable unicast (2000::/3); this excludes
-    // loopback, mapped IPv4, link-local, unique-local and unspecified ranges.
-    return normalized.startsWith('2') || normalized.startsWith('3');
+    const hextets = parseIpv6Hextets(address);
+    if (!hextets) return false;
+    const [h0, h1] = hextets;
+    // Permit only global unicast 2000::/3
+    if ((h0 & 0xe000) !== 0x2000) return false;
+    // Reject Teredo (2001:0000::/32), benchmarking (2001:0002::/48),
+    // documentation (2001:0db8::/32), and 6to4 (2002::/16).
+    if (h0 === 0x2001 && (h1 === 0x0000 || h1 === 0x0db8 || h1 === 0x0002)) return false;
+    if (h0 === 0x2002) return false;
+    return true;
   }
   return false;
 }
@@ -6731,7 +7029,7 @@ app.post("/api/calculator/execute", express.json(), optionalFirebaseAuth as any,
     const state = stateOfOrigin || "Lagos";
 
     const verifiedUser = req.authUser as AuthenticatedUser | null;
-    const resolvedUid = verifiedUser?.uid || "anonymous";
+    const resolvedUid = verifiedUser?.uid || "guest";
     const resolvedEmail = verifiedUser?.email || "guest@campusai.com.ng";
     const isGuest = !verifiedUser;
 
