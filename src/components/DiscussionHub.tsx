@@ -244,6 +244,7 @@ export const DiscussionHub: React.FC<DiscussionHubProps> = ({ user: propUser, on
   const saveNotification = async (notif: DiscussionNotification) => {
     try {
       await addDoc(collection(db, 'notifications'), {
+        senderUid: authUser?.uid || '',
         recipientUid: notif.recipientUid,
         senderName: notif.senderName,
         discussionId: notif.discussionId,
