@@ -210,8 +210,16 @@ vi.mock("firebase/firestore", () => ({
   },
 }));
 
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
 import { app, getAlocApiKey, getFirecrawlKeys, getGeminiKeys, getActiveApiKey } from "./server";
 import { resetFirebaseAdminForTesting } from "./firebaseAdmin";
+import { resetR2ClientForTesting } from "./r2";
 
 const ADMIN_CRED_ENV_KEYS = [
   "FIREBASE_SERVICE_ACCOUNT_KEY",
@@ -1429,6 +1437,142 @@ describe("Server Backend Auth & Admin Security Integration (api/server.ts)", () 
         expect(getActiveApiKey()).toBe("AIzaSyServerValidKey1234567890123456789012");
         expect(getGeminiKeys()).toContain("AIzaSyServerValidKey1234567890123456789012");
       });
+    });
+
+    it("protects /api/admin/r2/smoke-test behind admin auth, fails closed when unconfigured, and verifies upload/get/list/delete", async () => {
+      const r2EnvKeys = [
+        "R2_ACCOUNT_ID",
+        "R2_ENDPOINT",
+        "R2_BUCKET",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+      ];
+      const savedR2: Record<string, string | undefined> = {};
+      for (const k of r2EnvKeys) {
+        savedR2[k] = process.env[k];
+        delete process.env[k];
+      }
+      resetR2ClientForTesting();
+
+      const mockObjects = new Map<string, Buffer>();
+      const s3SendSpy = vi.spyOn(S3Client.prototype, "send").mockImplementation(async (command: any) => {
+        if (command instanceof PutObjectCommand) {
+          mockObjects.set(command.input.Key!, Buffer.from(command.input.Body as Buffer));
+          return { ETag: '"mock-etag"' };
+        }
+        if (command instanceof GetObjectCommand) {
+          const buf = mockObjects.get(command.input.Key!);
+          if (!buf) {
+            const err: any = new Error("NoSuchKey");
+            err.name = "NoSuchKey";
+            throw err;
+          }
+          return { Body: { transformToByteArray: async () => new Uint8Array(buf) }, ContentType: "text/plain" };
+        }
+        if (command instanceof ListObjectsV2Command) {
+          const prefix = command.input.Prefix || "";
+          return {
+            Contents: Array.from(mockObjects.entries())
+              .filter(([k]) => k.startsWith(prefix))
+              .map(([Key, buf]) => ({ Key, Size: buf.byteLength })),
+            IsTruncated: false,
+          };
+        }
+        if (command instanceof DeleteObjectCommand) {
+          mockObjects.delete(command.input.Key!);
+          return {};
+        }
+        throw new Error("Unexpected S3 command");
+      });
+
+      try {
+        enableMockAdminCredentials();
+
+        const unauthRes = await fetch(`${baseUrl}/api/admin/r2/smoke-test`, { method: "POST" });
+        expect(unauthRes.status).toBe(401);
+
+        const nonAdminRes = await fetch(`${baseUrl}/api/admin/r2/smoke-test`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.student1}` },
+        });
+        expect(nonAdminRes.status).toBe(403);
+        expect((await nonAdminRes.json()).code).toBe("ADMIN_FORBIDDEN");
+
+        // Missing R2 credentials -> controlled 503 R2_UNCONFIGURED without crashing server
+        const missingRes = await fetch(`${baseUrl}/api/admin/r2/smoke-test`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+        });
+        expect(missingRes.status).toBe(503);
+        const missingBody = await missingRes.json();
+        expect(missingBody.success).toBe(false);
+        expect(missingBody.code).toBe("R2_UNCONFIGURED");
+        expect(missingBody.missingEnvVars).toEqual(r2EnvKeys);
+
+        // Configured R2 credentials -> upload, retrieve & verify, list, delete succeed
+        process.env.R2_ACCOUNT_ID = "b9be6fd3d9d0156a484b04248f06acfd";
+        process.env.R2_ENDPOINT = "https://b9be6fd3d9d0156a484b04248f06acfd.r2.cloudflarestorage.com";
+        process.env.R2_BUCKET = "campusai-historical-research";
+        process.env.R2_ACCESS_KEY_ID = "mock-r2-access-key";
+        process.env.R2_SECRET_ACCESS_KEY = "mock-r2-secret-key";
+        resetR2ClientForTesting();
+
+        const okRes = await fetch(`${baseUrl}/api/admin/r2/smoke-test`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+        });
+        expect(okRes.status).toBe(200);
+        const okBody = await okRes.json();
+        expect(okBody.success).toBe(true);
+        expect(okBody.bucket).toBe("campusai-historical-research");
+        expect(okBody.steps.upload.ok).toBe(true);
+        expect(okBody.steps.retrieveAndVerify.contentMatched).toBe(true);
+        expect(okBody.steps.list.foundInListing).toBe(true);
+        expect(okBody.steps.delete.ok).toBe(true);
+        expect(okBody.steps.cleanupVerified.ok).toBe(true);
+        expect(mockObjects.size).toBe(0);
+      } finally {
+        s3SendSpy.mockRestore();
+        for (const k of r2EnvKeys) {
+          if (savedR2[k] === undefined) delete process.env[k];
+          else process.env[k] = savedR2[k];
+        }
+        resetR2ClientForTesting();
+      }
+    });
+
+    it("fails closed with 503 ADMIN_SDK_UNAVAILABLE on /api/admin/research/documents/meta/registry when Admin SDK is unavailable", async () => {
+      // Unauthenticated -> 401
+      const unauthRes = await fetch(`${baseUrl}/api/admin/research/documents/meta/registry`);
+      expect(unauthRes.status).toBe(401);
+
+      // Authenticated non-admin -> 403
+      const nonAdminRes = await fetch(`${baseUrl}/api/admin/research/documents/meta/registry`, {
+        headers: { Authorization: `Bearer ${TOKENS.student1}` },
+      });
+      expect(nonAdminRes.status).toBe(403);
+      expect((await nonAdminRes.json()).code).toBe("ADMIN_FORBIDDEN");
+
+      // Authenticated admin, but NO Admin SDK credentials -> must return 503 (never silent static fallback)
+      const unavailRes = await fetch(`${baseUrl}/api/admin/research/documents/meta/registry`, {
+        headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+      });
+      expect(unavailRes.status).toBe(503);
+      const unavailBody = await unavailRes.json();
+      expect(unavailBody.success).toBe(false);
+      expect(unavailBody.code).toBe("ADMIN_SDK_UNAVAILABLE");
+
+      // Authenticated admin WITH Admin SDK credentials -> 200 with canonical registry
+      enableMockAdminCredentials();
+      resetFirebaseAdminForTesting();
+      const okRes = await fetch(`${baseUrl}/api/admin/research/documents/meta/registry`, {
+        headers: { Authorization: `Bearer ${TOKENS.adminEmail}` },
+      });
+      expect(okRes.status).toBe(200);
+      const okBody = await okRes.json();
+      expect(okBody.success).toBe(true);
+      expect(Array.isArray(okBody.institutions)).toBe(true);
+      expect(okBody.institutions.length).toBeGreaterThan(0);
     });
   });
 });
