@@ -1,6 +1,8 @@
 import express from "express";
 import http from "http";
 import https from "https";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import crypto from "crypto";
 import cors from "cors";
 import compression from "compression";
@@ -126,6 +128,7 @@ function safeEquals(a: string, b: string): boolean {
 
 // --- Global Logger & Express App Setup ---
 export const app = express();
+app.set("trust proxy", 1);
 app.use(compression());
 app.use(cors({ origin: true, credentials: true }));
 const PORT = 3000;
@@ -319,22 +322,15 @@ if (typeof rlSweepTimer.unref === "function") {
 }
 
 function getClientIp(req: any): string {
-  const rawXff = req.headers['x-forwarded-for'];
-  const xff = Array.isArray(rawXff) ? rawXff[0] : rawXff;
-  const rawRealIp = req.headers['x-real-ip'];
-  const realIp = Array.isArray(rawRealIp) ? rawRealIp[0] : rawRealIp;
-  return (
-    (typeof xff === 'string' ? xff.split(',')[0]?.trim() : '') ||
-    (typeof realIp === 'string' ? realIp.trim() : '') ||
-    req.socket?.remoteAddress ||
-    'unknown'
-  );
+  // Express resolves req.ip using the configured trusted proxy hop. Do not
+  // trust arbitrary X-Forwarded-For / X-Real-IP values supplied by callers.
+  return String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 80);
 }
 
 // AI route rate limiter (tight)
 app.use('/api/ai', (req: any, res: any, next: any) => {
   const ip = getClientIp(req);
-  if (!slidingWindowAllow(`ai:${ip}`, 60_000, 30)) {
+  if (!slidingWindowAllow(`ai:${ip}`, 60_000, 12)) {
     return res.status(429).json({
       success: false,
       error: 'Too many AI requests. Please wait a moment before trying again.',
@@ -353,6 +349,23 @@ app.use('/api', (req: any, res: any, next: any) => {
       error: 'Rate limit exceeded. Please slow down.',
       retryAfterMs: 60_000,
     });
+  }
+  next();
+});
+
+// Paid search and general Gemini proxy routes are outside /api/ai, so give
+// them their own tighter budgets rather than the broad API allowance.
+app.use(['/api/gemini', '/api/search'], (req: any, res: any, next: any) => {
+  const ip = getClientIp(req);
+  const routeKey = req.path.startsWith('/api/search') ? 'search' : 'gemini';
+  if (!slidingWindowAllow(`${routeKey}:${ip}`, 60_000, routeKey === 'search' ? 12 : 12)) {
+    return res.status(429).json({ success: false, error: 'Too many requests. Please wait before trying again.', retryAfterMs: 60_000 });
+  }
+  next();
+});
+app.use('/api/pdf/proxy-download', (req: any, res: any, next: any) => {
+  if (!slidingWindowAllow(`pdf-proxy:${getClientIp(req)}`, 60_000, 10)) {
+    return res.status(429).json({ success: false, error: 'Too many PDF proxy requests. Please wait before trying again.', retryAfterMs: 60_000 });
   }
   next();
 });
@@ -657,6 +670,237 @@ app.get("/api/diag/health", (req, res) => {
     db: adminStatus.databaseId || firebaseAppletConfig.firestoreDatabaseId || "(default)",
     adminSdkAvailable: adminStatus.available,
   });
+});
+
+// Referral rewards are applied transactionally on the server. The caller can
+// only register their own UID as the invitee; duplicate referral events are idempotent.
+app.post("/api/referrals/track", requireAuthenticatedUser as any, async (req: any, res: any) => {
+  try {
+    const invitedUid = String(req.authUser?.uid || "");
+    const referrerUid = String(req.body?.referrerUid || "").trim();
+    if (!invitedUid || !referrerUid || referrerUid === invitedUid || referrerUid.length > 128) {
+      return res.status(400).json({ success: false, error: "Invalid referral details." });
+    }
+    const adb = requireAdminDb();
+    const referrerRef = adb.collection("users").doc(referrerUid);
+    const eventRef = adb.collection("referral_events").doc(invitedUid);
+    const result = await adb.runTransaction(async (tx: any) => {
+      const eventSnap = await tx.get(eventRef);
+      if (eventSnap.exists) return { tracked: false, duplicate: true };
+      const referrerSnap = await tx.get(referrerRef);
+      if (!referrerSnap.exists) return { tracked: false, missingReferrer: true };
+      const data = referrerSnap.data() || {};
+      const nextCount = Math.max(0, Number(data.referral_count) || 0) + 1;
+      const update: Record<string, any> = { referral_count: nextCount };
+      if (!data.registration_reward_granted) {
+        update.scholarCredits = Math.max(0, Number(data.scholarCredits) || 0) + 5;
+        update.registration_reward_granted = true;
+      }
+      tx.update(referrerRef, update);
+      tx.create(eventRef, {
+        referrerUid,
+        invitedUid,
+        createdAt: AdminTimestamp.now(),
+      });
+      return { tracked: true, rewarded: Boolean(update.scholarCredits) };
+    });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error("[Referral Tracking] Failed:", err);
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return res.status(500).json({ success: false, error: "Unable to process referral." });
+  }
+});
+
+// Server-authoritative usage counters. The browser may request one event
+// increment, but cannot choose a UID or write counter values directly.
+app.post("/api/users/usage/increment", requireAuthenticatedUser as any, async (req: any, res: any) => {
+  try {
+    const uid = String(req.authUser?.uid || "");
+    const action = String(req.body?.action || "");
+    const fieldsByAction: Record<string, string[]> = {
+      basic_calculation: ["lifetime_calculations", "meritUsageCount"],
+      cbt_test: ["lifetime_cbt_tests"],
+      cgpa_calculation: ["lifetime_cgpa_calculations"],
+    };
+    const fields = fieldsByAction[action];
+    if (!uid || !fields) {
+      return res.status(400).json({ success: false, error: "Invalid usage event." });
+    }
+
+    const adb = requireAdminDb();
+    const userRef = adb.collection("users").doc(uid);
+    const result = await adb.runTransaction(async (tx: any) => {
+      const snap = await tx.get(userRef);
+      if (!snap.exists) return null;
+      const data = snap.data() || {};
+      const update: Record<string, any> = { last_active: new Date().toISOString() };
+      for (const field of fields) {
+        update[field] = Math.max(0, Number(data[field]) || 0) + 1;
+      }
+      tx.update(userRef, update);
+      return update;
+    });
+
+    if (!result) {
+      return res.status(404).json({ success: false, error: "User profile not found." });
+    }
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error("[Usage Counter] Increment failed:", err);
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return res.status(503).json({ success: false, error: "Usage counter service is temporarily unavailable." });
+  }
+});
+
+// Atomic server-authoritative AI analysis quota. Client-side localStorage is
+// only a display cache and is never trusted to grant paid provider access.
+app.post("/api/users/quota/consume-ai", requireAuthenticatedUser as any, async (req: any, res: any) => {
+  try {
+    const uid = String(req.authUser?.uid || "");
+    const adb = requireAdminDb();
+    if (req.authUser?.isAdmin) {
+      return res.json({ success: true, allowed: true, mode: "admin", consumed: "admin", dailyUsed: 0, dailyLimit: 100, dailyRemaining: 100, scholarCredits: 100, reservationId: null });
+    }
+    const userRef = adb.collection("users").doc(uid);
+    const today = new Date().toISOString().slice(0, 10);
+    const reservationId = crypto.randomUUID();
+    const reservationRef = adb.collection("ai_quota_reservations").doc(reservationId);
+    const result = await adb.runTransaction(async (tx: any) => {
+      const snap = await tx.get(userRef);
+      if (!snap.exists) return { allowed: false, missingProfile: true };
+      const data = snap.data() || {};
+      const dailyUsed = data.daily_last_reset === today ? Math.max(0, Number(data.daily_requests) || 0) : 0;
+      const credits = Math.max(0, Number(data.scholarCredits) || 0);
+      let mode: 'daily_free' | 'scholar_credit';
+      let nextCredits = credits;
+      let nextUsed = dailyUsed;
+      if (dailyUsed < 1) {
+        mode = 'daily_free';
+        nextUsed = dailyUsed + 1;
+        tx.update(userRef, { daily_requests: nextUsed, daily_last_reset: today, last_active: new Date().toISOString() });
+      } else if (credits > 0) {
+        mode = 'scholar_credit';
+        nextCredits = credits - 1;
+        tx.update(userRef, { scholarCredits: nextCredits, last_active: new Date().toISOString() });
+      } else {
+        return { allowed: false, mode: "exhausted", consumed: "none", dailyUsed, dailyLimit: 1, dailyRemaining: 0, scholarCredits: 0 };
+      }
+      tx.create(reservationRef, { uid, mode, date: today, status: 'reserved', createdAt: AdminTimestamp.now() });
+      return {
+        allowed: true,
+        mode,
+        consumed: mode,
+        dailyUsed: nextUsed,
+        dailyLimit: 1,
+        dailyRemaining: Math.max(0, 1 - nextUsed),
+        scholarCredits: nextCredits,
+        reservationId,
+      };
+    });
+    if ((result as any).missingProfile) return res.status(404).json({ success: false, error: "User profile is not ready. Please sign in again." });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error("[AI Quota] Failed:", err);
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return res.status(503).json({ success: false, error: "Quota service is temporarily unavailable. Please retry shortly." });
+  }
+});
+
+app.post("/api/users/quota/complete-ai", requireAuthenticatedUser as any, async (req: any, res: any) => {
+  try {
+    const uid = String(req.authUser?.uid || "");
+    const reservationId = String(req.body?.reservationId || "");
+    if (!reservationId || reservationId.length > 80) return res.status(400).json({ success: false, error: "Invalid quota reservation." });
+    const adb = requireAdminDb();
+    const ref = adb.collection("ai_quota_reservations").doc(reservationId);
+    const result = await adb.runTransaction(async (tx: any) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists || snap.data()?.uid !== uid) return { completed: false, notFound: true };
+      const data = snap.data() || {};
+      if (data.status === 'consumed') return { completed: true, duplicate: true };
+      if (data.status !== 'reserved') return { completed: false, alreadyRefunded: true };
+      tx.update(ref, { status: 'consumed', completedAt: AdminTimestamp.now() });
+      return { completed: true };
+    });
+    if ((result as any).notFound) return res.status(404).json({ success: false, error: "Quota reservation not found." });
+    if ((result as any).alreadyRefunded) return res.status(409).json({ success: false, error: "Quota reservation was already refunded." });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error("[AI Quota] Completion failed:", err);
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return res.status(503).json({ success: false, error: "Unable to finalize quota reservation." });
+  }
+});
+
+app.post("/api/users/quota/refund-ai", requireAuthenticatedUser as any, async (req: any, res: any) => {
+  try {
+    const uid = String(req.authUser?.uid || "");
+    const reservationId = String(req.body?.reservationId || "");
+    if (!reservationId || reservationId.length > 80) return res.status(400).json({ success: false, error: "Invalid quota reservation." });
+    const adb = requireAdminDb();
+    const ref = adb.collection("ai_quota_reservations").doc(reservationId);
+    const result = await adb.runTransaction(async (tx: any) => {
+      const reservationSnap = await tx.get(ref);
+      if (!reservationSnap.exists || reservationSnap.data()?.uid !== uid) return { refunded: false, notFound: true };
+      const reservation = reservationSnap.data() || {};
+      if (reservation.status === 'refunded') return { refunded: true, duplicate: true };
+      if (reservation.status !== 'reserved') return { refunded: false, alreadyCompleted: true };
+      const userRef = adb.collection("users").doc(uid);
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists) return { refunded: false, missingProfile: true };
+      const userData = userSnap.data() || {};
+      const update: Record<string, any> = { last_active: new Date().toISOString() };
+      if (reservation.mode === 'scholar_credit') {
+        update.scholarCredits = Math.max(0, Number(userData.scholarCredits) || 0) + 1;
+      } else if (reservation.mode === 'daily_free' && userData.daily_last_reset === reservation.date) {
+        update.daily_requests = Math.max(0, (Number(userData.daily_requests) || 0) - 1);
+      }
+      tx.update(userRef, update);
+      tx.update(ref, { status: 'refunded', refundedAt: AdminTimestamp.now() });
+      return { refunded: true };
+    });
+    if ((result as any).notFound) return res.status(404).json({ success: false, error: "Quota reservation not found." });
+    if ((result as any).alreadyCompleted) return res.status(409).json({ success: false, error: "Completed quota reservations cannot be refunded." });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error("[AI Quota] Refund failed:", err);
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return res.status(503).json({ success: false, error: "Unable to refund quota reservation." });
+  }
+});
+
+// Atomic daily chat quota. Premium/credit status is read from the server-owned
+// profile document; the browser cannot reset or increase these counters.
+app.post("/api/users/quota/consume-chat", requireAuthenticatedUser as any, async (req: any, res: any) => {
+  try {
+    const uid = String(req.authUser?.uid || "");
+    if (req.authUser?.isAdmin) return res.json({ success: true, allowed: true, current: 1, limit: 100 });
+    const adb = requireAdminDb();
+    const userRef = adb.collection("users").doc(uid);
+    const today = new Date().toISOString().slice(0, 10);
+    const result = await adb.runTransaction(async (tx: any) => {
+      const snap = await tx.get(userRef);
+      if (!snap.exists) return { allowed: false, missingProfile: true };
+      const data = snap.data() || {};
+      const current = data.daily_chat_last_reset === today ? Math.max(0, Number(data.daily_chats) || 0) : 0;
+      const activationValue = data.premium_activated_at;
+      const activatedAt = activationValue?.toDate ? activationValue.toDate().getTime() : (activationValue ? new Date(activationValue).getTime() : 0);
+      const recentActivation = Number.isFinite(activatedAt) && activatedAt > 0 && Date.now() - activatedAt < 48 * 60 * 60 * 1000;
+      const premiumActive = Boolean(data.is_premium || Number(data.scholarCredits) > 0 || recentActivation);
+      const limit = premiumActive ? 10 : 5;
+      if (current >= limit) return { allowed: false, current, limit };
+      const next = current + 1;
+      tx.update(userRef, { daily_chats: next, daily_chat_last_reset: today, last_active: new Date().toISOString() });
+      return { allowed: true, current: next, limit };
+    });
+    if ((result as any).missingProfile) return res.status(404).json({ success: false, error: "User profile is not ready. Please sign in again." });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    console.error("[Chat Quota] Failed:", err);
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return res.status(503).json({ success: false, error: "Chat quota service is temporarily unavailable. Please retry shortly." });
+  }
 });
 
 app.get("/api/diag/firestore", requireAdminAuth as any, async (req, res) => {
@@ -3986,8 +4230,13 @@ const safeJsonParse = (text: string | undefined | null, fallback: any = {}) => {
 app.post("/api/ai/transcribe", async (req: any, res: any) => {
   try {
     const { audioBase64, mimeType = "audio/webm" } = req.body;
-    if (!audioBase64) {
-      return res.status(400).json({ error: "audioBase64 parameter is required" });
+    if (typeof audioBase64 !== 'string' || audioBase64.length < 16) {
+      return res.status(400).json({ error: "A valid audioBase64 payload is required." });
+    }
+    const allowedAudioTypes = new Set(['audio/webm', 'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg']);
+    if (!allowedAudioTypes.has(String(mimeType).toLowerCase()) || audioBase64.length > 8 * 1024 * 1024
+      || !/^[A-Za-z0-9+/]+={0,2}$/.test(audioBase64)) {
+      return res.status(413).json({ error: "Unsupported audio format or payload too large." });
     }
 
     const apiKey = getActiveApiKey();
@@ -4059,58 +4308,180 @@ function normalizePdfUrl(inputUrl: string): { url: string; isGoogleDrive: boolea
   return { url: cleanUrl, isGoogleDrive: false };
 }
 
-// Resilient fetch for external PDFs (Google Drive virus scan confirm pages, timeout resilience, etc.)
-async function fetchExternalPdf(rawUrl: string, requestedTitle: string): Promise<{ buffer: Buffer; contentType: string } | null> {
-  const { url, isGoogleDrive, fileId } = normalizePdfUrl(rawUrl);
+// External PDF fetching is an SSRF boundary. Validate the hostname and every
+// redirect target, reject private/reserved DNS answers, cap redirects and bytes.
+const MAX_EXTERNAL_PDF_BYTES = 50 * 1024 * 1024;
 
+function isPublicPdfAddress(address: string): boolean {
+  const version = isIP(address);
+  if (version === 4) {
+    const [a, b] = address.split('.').map(Number);
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && (b === 0 || b === 88)) return false;
+    if (a === 198 && b === 51) return false;
+    if (a === 203 && b === 0) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 198 && (b === 18 || b === 19)) return false;
+    return true;
+  }
+  if (version === 6) {
+    const normalized = address.toLowerCase();
+    // Permit only globally-routable unicast (2000::/3); this excludes
+    // loopback, mapped IPv4, link-local, unique-local and unspecified ranges.
+    return normalized.startsWith('2') || normalized.startsWith('3');
+  }
+  return false;
+}
+
+async function resolvePdfTarget(rawUrl: string): Promise<{ url: URL; address: string; family: number } | null> {
+  if (!isSafeExternalUrl(rawUrl)) return null;
+  let parsed: URL;
+  try { parsed = new URL(rawUrl); } catch { return null; }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+  const ipVersion = isIP(hostname);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout for large multi-page PDFs
+    const answers = ipVersion
+      ? [{ address: hostname, family: ipVersion }]
+      : await dnsLookup(hostname, { all: true, verbatim: true });
+    if (!answers.length || answers.some((answer: any) => !isPublicPdfAddress(answer.address))) return null;
+    const chosen = answers[0];
+    return { url: parsed, address: chosen.address, family: chosen.family };
+  } catch {
+    return null;
+  }
+}
 
-    let upstreamRes = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/pdf,*/*;q=0.9",
+async function readPdfResponse(response: any): Promise<Buffer | null> {
+  const declaredLength = Number(response.headers['content-length'] || 0);
+  if (declaredLength > MAX_EXTERNAL_PDF_BYTES) {
+    response.destroy();
+    return null;
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for await (const chunk of response) {
+      const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += part.length;
+      if (total > MAX_EXTERNAL_PDF_BYTES) {
+        response.destroy();
+        return null;
       }
-    });
+      chunks.push(part);
+    }
+    return Buffer.concat(chunks, total);
+  } catch {
+    return null;
+  }
+}
 
-    // Check if Google Drive returned a virus scan confirmation page (common for PDFs larger than 10MB)
-    if (isGoogleDrive && fileId) {
-      const contentType = upstreamRes.headers.get("content-type") || "";
+async function readLimitedText(response: any, maxBytes = 1024 * 1024): Promise<string | null> {
+  const declaredLength = Number(response.headers['content-length'] || 0);
+  if (declaredLength > maxBytes) {
+    response.destroy();
+    return null;
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for await (const chunk of response) {
+      const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += part.length;
+      if (total > maxBytes) {
+        response.destroy();
+        return null;
+      }
+      chunks.push(part);
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function requestExternalPdf(rawUrl: string, signal: AbortSignal): Promise<any | null> {
+  let current = rawUrl;
+  for (let redirects = 0; redirects <= 3; redirects++) {
+    // Pin the validated DNS answer into the actual socket lookup. This prevents
+    // a second DNS resolution from swapping a public hostname to a private IP.
+    const target = await resolvePdfTarget(current);
+    if (!target) return null;
+    const transport = target.url.protocol === 'https:' ? https : http;
+    const response: any = await new Promise((resolve, reject) => {
+      const req = transport.request(target.url, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'CampusAI-PDF-Reader/1.0',
+          'Accept': 'application/pdf,*/*;q=0.9',
+        },
+        lookup: (_hostname: string, _options: any, callback: any) => callback(null, target.address, target.family),
+        timeout: 15000,
+      } as any, resolve);
+      const abort = () => req.destroy(new Error('External PDF request aborted'));
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+      req.on('timeout', () => req.destroy(new Error('External PDF request timed out')));
+      req.on('error', reject);
+      req.on('close', () => signal.removeEventListener('abort', abort));
+      req.end();
+    }).catch(() => null);
+    if (!response) return null;
+
+    const status = Number(response.statusCode || 0);
+    if (![301, 302, 303, 307, 308].includes(status)) return response;
+    const location = response.headers.location;
+    response.resume();
+    if (!location || redirects === 3) return null;
+    try { current = new URL(Array.isArray(location) ? location[0] : location, target.url).toString(); }
+    catch { return null; }
+  }
+  return null;
+}
+
+// Resilient, bounded fetch for external PDFs (including Google Drive confirm pages).
+async function fetchExternalPdf(rawUrl: string, requestedTitle: string): Promise<{ buffer: Buffer; contentType: string } | null> {
+  const normalized = normalizePdfUrl(rawUrl);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 30000);
+  try {
+    let upstreamRes = await requestExternalPdf(normalized.url, controller.signal);
+    if (!upstreamRes) return null;
+
+    if (normalized.isGoogleDrive && normalized.fileId) {
+      const contentType = String(upstreamRes.headers['content-type'] || "");
       if (contentType.includes("text/html")) {
-        const htmlText = await upstreamRes.text();
+        const htmlText = await readLimitedText(upstreamRes, 1024 * 1024);
+        if (htmlText === null) return null;
         const confirmMatch = htmlText.match(/confirm=([a-zA-Z0-9_-]+)/i) ||
-                             htmlText.match(/name="confirm"\s+value="([^"]+)"/i) ||
-                             htmlText.match(/download_warning_[^=]+=([a-zA-Z0-9_-]+)/i);
+          htmlText.match(/name="confirm"\s+value="([^"]+)"/i) ||
+          htmlText.match(/download_warning_[^=]+=([a-zA-Z0-9_-]+)/i);
         if (confirmMatch) {
           const confirmToken = confirmMatch[1];
-          const confirmUrl = `https://drive.google.com/uc?export=download&confirm=${confirmToken}&id=${fileId}`;
-          upstreamRes = await fetch(confirmUrl, {
-            signal: controller.signal,
-            headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-              "Accept": "application/pdf,*/*;q=0.9",
-            }
-          });
+          const confirmUrl = `https://drive.google.com/uc?export=download&confirm=${encodeURIComponent(confirmToken)}&id=${encodeURIComponent(normalized.fileId)}`;
+          upstreamRes = await requestExternalPdf(confirmUrl, controller.signal);
+          if (!upstreamRes) return null;
+        } else {
+          return null;
         }
       }
     }
 
-    clearTimeout(timeoutId);
-
-    if (upstreamRes.ok) {
-      const contentType = upstreamRes.headers.get("content-type") || "application/pdf";
-      const arrayBuf = await upstreamRes.arrayBuffer();
-      const buffer = Buffer.from(arrayBuf);
-      if (buffer.length > 300) {
-        return { buffer, contentType: contentType.includes("pdf") ? contentType : "application/pdf" };
-      }
-    }
+    if (Number(upstreamRes.statusCode || 0) < 200 || Number(upstreamRes.statusCode || 0) >= 300) { upstreamRes.resume(); return null; }
+    const contentType = String(upstreamRes.headers['content-type'] || "application/pdf");
+    const buffer = await readPdfResponse(upstreamRes);
+    if (!buffer || buffer.length <= 300) return null;
+    // Accept PDFs and common institutional hosts that mislabel binary PDF responses.
+    if (!contentType.toLowerCase().includes('pdf') && buffer.subarray(0, 5).toString() !== '%PDF-') return null;
+    return { buffer, contentType: "application/pdf" };
   } catch (e) {
-    console.warn(`[PDF Fetch Error] Failed fetching external URL ${rawUrl}:`, e);
+    console.warn(`[PDF Fetch Error] Rejected or failed external PDF request:`, e);
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
   }
-  return null;
 }
 
 // Document download & streaming endpoint
@@ -4248,8 +4619,10 @@ app.get("/api/pdf/proxy-download", async (req: any, res: any) => {
 
     // 3. If external fetch failed (e.g. CORS/hotlink block on school server), redirect directly to source so browser fetches the authentic file
     if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
-      console.log(`[PDF Proxy] Direct redirecting to authentic source URL: ${rawUrl}`);
-      return res.redirect(302, rawUrl);
+      const safeTarget = await resolvePdfTarget(rawUrl);
+      if (!safeTarget) return res.status(400).send("The document URL is invalid or points to a restricted network address.");
+      console.log(`[PDF Proxy] Redirecting to validated public source host: ${safeTarget.url.hostname}`);
+      return res.redirect(302, safeTarget.url.toString());
     }
 
     // 4. Internal fallback if file not on disk
@@ -4272,9 +4645,11 @@ app.get("/api/pdf/proxy-download", async (req: any, res: any) => {
 app.post("/api/ai/tts", async (req: any, res: any) => {
   try {
     const { text, voice = "Zephyr" } = req.body;
-    if (!text) {
-      return res.status(400).json({ error: "text is required" });
+    if (typeof text !== 'string' || !text.trim() || text.length > 1000) {
+      return res.status(400).json({ error: "Text must contain 1 to 1,000 characters." });
     }
+    const allowedVoices = new Set(['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede']);
+    const safeVoice = allowedVoices.has(String(voice)) ? String(voice) : 'Zephyr';
 
     const apiKey = getActiveApiKey();
     if (!apiKey) {
@@ -4297,7 +4672,7 @@ app.post("/api/ai/tts", async (req: any, res: any) => {
         responseModalities: ["AUDIO"],
         speechConfig: {
           voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: voice }
+            prebuiltVoiceConfig: { voiceName: safeVoice }
           }
         }
       }
@@ -4318,7 +4693,12 @@ app.post("/api/ai/tts", async (req: any, res: any) => {
 // 4. Voice Assistant Conversational Endpoint
 app.post("/api/ai/voice-assistant", async (req: any, res: any) => {
   try {
-    const { userMessage, conversationHistory = [] } = req.body;
+    const { userMessage, conversationHistory = [] } = req.body || {};
+    if (typeof userMessage !== 'string' || !userMessage.trim() || userMessage.length > 4000
+      || !Array.isArray(conversationHistory) || conversationHistory.length > 10
+      || conversationHistory.some((m: any) => !m || typeof m.content !== 'string' || m.content.length > 2000)) {
+      return res.status(400).json({ error: "Invalid voice conversation payload or history is too large." });
+    }
 
     const apiKey = getActiveApiKey();
     if (!apiKey) {
@@ -4423,12 +4803,9 @@ app.post("/api/gemini", async (req: any, res: any) => {
       params?.responseMimeType === "application/json" ||
       (typeof params?.contents === "string" && params.contents.toLowerCase().includes("json"));
 
-    // Truncate if too long
-    let totalLength = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
-    if (totalLength > 30000) {
-      messages.forEach(m => {
-        if (m.content && m.content.length > 10000) m.content = m.content.substring(0, 10000) + "... [TRUNCATED]";
-      });
+    const totalLength = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
+    if (messages.length > 20 || totalLength > 30000 || (systemInstruction && systemInstruction.length > 8000)) {
+      return res.status(413).json({ error: "Prompt or conversation history exceeds the allowed size." });
     }
 
     const aiResult = await callAIWithFallback({
@@ -4466,17 +4843,17 @@ app.post("/api/ai/generate", async (req: any, res: any) => {
     }
 
     const safeHistory = Array.isArray(history) ? history : [];
+    if (typeof prompt !== 'string' || prompt.length > 12000 || safeHistory.length > 12
+      || safeHistory.some((m: any) => !m || typeof m.text !== 'string' || m.text.length > 2000)
+      || (typeof systemInstruction === 'string' && systemInstruction.length > 6000)) {
+      return res.status(413).json({ error: "Prompt or conversation history exceeds the allowed size." });
+    }
     const messages: { role: 'user' | 'assistant'; content: string }[] = [
       ...safeHistory.map((m: any) => ({ role: (m.role === 'model' ? 'assistant' : 'user') as 'user' | 'assistant', content: m.text })),
-      { role: 'user', content: prompt || "" }
+      { role: 'user', content: prompt }
     ];
-
-    let totalLength = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
-    if (totalLength > 30000) {
-      messages.forEach(m => {
-        if (m.content && m.content.length > 10000) m.content = m.content.substring(0, 10000) + "... [TRUNCATED]";
-      });
-    }
+    const totalLength = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
+    if (totalLength > 30000) return res.status(413).json({ error: "Prompt exceeds the allowed size." });
 
     const aiResult = await callAIWithFallback({ systemInstruction, messages, label: 'ai-generate' });
 
@@ -6934,7 +7311,10 @@ app.post("/api/seed-manual", requireAdminAuth as any, async (req: any, res: any)
 });
 
 app.post("/api/search", async (req: any, res: any) => {
-  const { query } = req.body;
+  const { query } = req.body || {};
+  if (typeof query !== 'string' || !query.trim() || query.length > 300) {
+    return res.status(400).json({ error: "Search query must contain 1 to 300 characters." });
+  }
 
   if (!isAllowedOrigin(req)) {
     return res.status(403).json({ error: "Origin not allowed" });
@@ -7870,11 +8250,28 @@ app.post("/api/admin/send-email", requireAdminAuth as any, async (req: any, res:
 });
 
 // Send AI Calculation Result Email
-app.post("/api/send-calculation-email", async (req: any, res: any) => {
+app.post("/api/send-calculation-email", requireAuthenticatedUser as any, async (req: any, res: any) => {
   try {
-    const { email, university, course, aggregateScore, departmentalCutoff, verdict, probability, customPrompt } = req.body;
-    if (!email) {
-      return res.status(400).json({ success: false, error: "Recipient email is required" });
+    const { email, university, course, aggregateScore, departmentalCutoff, verdict, probability, customPrompt } = req.body || {};
+    const verifiedEmail = String(req.authUser?.email || '').trim().toLowerCase();
+    if (!req.authUser?.emailVerified || !verifiedEmail || String(email || '').trim().toLowerCase() !== verifiedEmail) {
+      return res.status(403).json({ success: false, error: "A verified account may only email its own address." });
+    }
+    if (!slidingWindowAllow(`calc-email:${req.authUser.uid}`, 60 * 60 * 1000, 3)) {
+      return res.status(429).json({ success: false, error: "Email report limit reached. Try again later." });
+    }
+    const safeText = (value: unknown, max: number) => String(value ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').slice(0, max);
+    const escapeHtml = (value: unknown, max = 1000) => safeText(value, max).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] as string));
+    const safeUniversity = escapeHtml(university, 120);
+    const safeCourse = escapeHtml(course, 120);
+    const safeCutoff = escapeHtml(departmentalCutoff, 40);
+    const safeVerdict = escapeHtml(verdict, 80);
+    const safePrompt = escapeHtml(customPrompt, 1200);
+    const safeAggregate = Number(aggregateScore);
+    const safeProbability = Number(probability);
+    if (!Number.isFinite(safeAggregate) || safeAggregate < 0 || safeAggregate > 100
+      || !Number.isFinite(safeProbability) || safeProbability < 0 || safeProbability > 100) {
+      return res.status(400).json({ success: false, error: "Invalid admission score details." });
     }
 
     const resendKey = process.env.RESEND_API_KEY;
@@ -7888,7 +8285,7 @@ app.post("/api/send-calculation-email", async (req: any, res: any) => {
 
     const resend = new Resend(resendKey);
     const from = process.env.RESEND_FROM_EMAIL || 'CampusAI Admissions <noreply@campusai.com.ng>';
-    const subject = `🎓 CampusAI Admission Audit: Your ${university} (${course}) Result Report`;
+    const subject = `CampusAI Admission Audit: Your ${safeUniversity} (${safeCourse}) Result Report`;
     
     const html = `
       <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background: #090d16; color: #ffffff; border-radius: 20px; border: 1px solid rgba(255,255,255,0.1);">
@@ -7897,13 +8294,13 @@ app.post("/api/send-calculation-email", async (req: any, res: any) => {
           <p style="color: #94a3b8; font-size: 12px; margin-top: 4px;">Official Nigerian Tertiary Screening & Aggregate Report</p>
         </div>
         <p style="font-size: 14px; color: #e2e8f0;">Hello Scholar,</p>
-        <p style="font-size: 13px; color: #cbd5e1; line-height: 1.6;">Here is your verified admission assessment result generated for <b>${university}</b> studying <b>${course}</b>:</p>
+        <p style="font-size: 13px; color: #cbd5e1; line-height: 1.6;">Here is your verified admission assessment result generated for <b>${safeUniversity}</b> studying <b>${safeCourse}</b>:</p>
         <div style="background: rgba(255,255,255,0.03); padding: 20px; border-radius: 16px; border: 1px solid rgba(255,255,255,0.08); margin: 20px 0;">
-          <p style="margin: 8px 0; font-size: 13px; color: #cbd5e1;"><b>Calculated Aggregate:</b> <span style="color: #38bdf8; font-size: 20px; font-weight: bold;">${aggregateScore}%</span></p>
-          <p style="margin: 8px 0; font-size: 13px; color: #cbd5e1;"><b>Departmental Cut-Off:</b> <span style="color: #f8fafc; font-weight: bold;">${departmentalCutoff}</span></p>
-          <p style="margin: 8px 0; font-size: 13px; color: #cbd5e1;"><b>Admission Status:</b> <span style="color: #10b981; font-weight: bold;">${verdict}</span> (${probability}% Success Probability)</p>
+          <p style="margin: 8px 0; font-size: 13px; color: #cbd5e1;"><b>Calculated Aggregate:</b> <span style="color: #38bdf8; font-size: 20px; font-weight: bold;">${safeAggregate}%</span></p>
+          <p style="margin: 8px 0; font-size: 13px; color: #cbd5e1;"><b>Departmental Cut-Off:</b> <span style="color: #f8fafc; font-weight: bold;">${safeCutoff}</span></p>
+          <p style="margin: 8px 0; font-size: 13px; color: #cbd5e1;"><b>Admission Status:</b> <span style="color: #10b981; font-weight: bold;">${safeVerdict}</span> (${safeProbability}% Success Probability)</p>
         </div>
-        ${customPrompt ? `<div style="background: rgba(16, 185, 129, 0.05); padding: 14px; border-radius: 12px; border: 1px solid rgba(16, 185, 129, 0.2); margin-bottom: 20px;"><p style="font-size: 11px; color: #6ee7b7; margin: 0; font-style: italic;"><b>AI Mentor Guidance:</b> "${customPrompt}"</p></div>` : ''}
+        ${safePrompt ? `<div style="background: rgba(16, 185, 129, 0.05); padding: 14px; border-radius: 12px; border: 1px solid rgba(16, 185, 129, 0.2); margin-bottom: 20px;"><p style="font-size: 11px; color: #6ee7b7; margin: 0; font-style: italic;"><b>AI Mentor Guidance:</b> "${safePrompt}"</p></div>` : ''}
         <p style="font-size: 12px; color: #94a3b8; line-height: 1.5;">Keep practicing on your CBT simulations and track your JAMB CAPS portal regularly for admission status updates.</p>
         <div style="border-top: 1px solid rgba(255,255,255,0.08); margin-top: 24px; padding-top: 16px; text-align: center;">
           <p style="font-size: 10px; color: #64748b; margin: 0;">Powered by CampusAI.ng • Your Ultimate Admission Companion</p>

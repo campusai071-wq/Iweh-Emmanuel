@@ -26,7 +26,8 @@ import {
   DAILY_LIMIT, getUserProfile, saveUserProfile, incrementMeritUsage,
   FREE_USER_LIMIT,
   checkCalculationsLimit, incrementCalculations,
-  checkAiAnalysisQuota, consumeAiAnalysisQuota, recordBasicCalculationUsage
+  checkAiAnalysisQuota, consumeAiAnalysisQuota, completeAiAnalysisQuotaReservation,
+  refundAiAnalysisQuotaReservation, recordBasicCalculationUsage
 } from '../services/userService';
 import { getGlobalScoringSystem, saveGlobalScoringSystem, saveHistoricalCutoff, logUserActivity, saveCutoffOverride, deleteCutoffOverride, getCutoffOverride, getAllCutoffOverrides, saveCalculationAttempt, saveGlobalCalculationRecord, getCalculationAttempts, getSchoolUgc, addSchoolUgc, likeSchoolUgc, savePredictionRecord, updatePredictionHelpfulness, submitAdmissionOutcome, incrementGlobalCalculationCount } from '../services/dbService';
 import { UI_CUTOFFS_2025_2026, getUIFaculties, getUICutoffByCourse, UI_SESSION, UI_INSTITUTION_NAME } from '../data/uiCutoffs2025_2026';
@@ -3024,7 +3025,13 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
 
     setIsAiGenerating(true);
     setAiError(null);
+    let quotaReservation: Awaited<ReturnType<typeof consumeAiAnalysisQuota>> | null = null;
     try {
+      quotaReservation = await consumeAiAnalysisQuota(user.uid, user);
+      if (!quotaReservation.allowed) {
+        setIsQuotaModalOpen(true);
+        return;
+      }
       const cleanSubjects = Array.from(
         new Set(
           ['English Language', jambSubject1, jambSubject2, jambSubject3]
@@ -3039,7 +3046,9 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
         ? (isPostUtmePending ? (postUtmeScore && !isNaN(parseFloat(postUtmeScore)) ? parseFloat(postUtmeScore) : 70) : (parseFloat(postUtmeScore) || 0))
         : 0;
 
-      const enriched = await generateAiAdmissionAnalysis(normalizedReport, {
+      let enriched: Awaited<ReturnType<typeof generateAiAdmissionAnalysis>>;
+      try {
+        enriched = await generateAiAdmissionAnalysis(normalizedReport, {
         oLevels: olevelsString,
         jambSubjects: cleanSubjects,
         role: user?.role,
@@ -3048,11 +3057,20 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
         jambScore: parseFloat(jambScore) || 0,
         postUtmeScore: cleanPost,
         olevelPoints: normalizedReport.calculation.olevelTotalPoints,
-        isPremiumTier: quota.mode === 'scholar_credit' || (user?.scholarCredits || 0) > 0,
-      });
+        isPremiumTier: quotaReservation.mode === 'scholar_credit' || (user?.scholarCredits || 0) > 0,
+        });
+      } catch (generationError) {
+        if (quotaReservation.reservationId) {
+          const refunded = await refundAiAnalysisQuotaReservation(user.uid, quotaReservation.reservationId);
+          if (!refunded) console.error('[AI Quota] Failed analysis reservation could not be refunded automatically.');
+        }
+        throw generationError;
+      }
 
-      // Only consume quota AFTER the AI analysis succeeds cleanly
-      await consumeAiAnalysisQuota(user.uid, user);
+      if (quotaReservation.reservationId) {
+        const finalized = await completeAiAnalysisQuotaReservation(user.uid, quotaReservation.reservationId);
+        if (!finalized) console.warn('[AI Quota] Analysis succeeded, but reservation finalization could not be confirmed.');
+      }
       setAiQuotaVersion(v => v + 1);
       setAiResult(enriched);
 
@@ -3070,7 +3088,7 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
         userId: user.uid,
         type: 'calculation',
         title: 'AI Admission Analysis Generated',
-        description: `Generated cohesive AI strategy (${quota.mode}) for ${enriched.course} at ${enriched.university}`,
+        description: `Generated cohesive AI strategy (${quotaReservation.mode}) for ${enriched.course} at ${enriched.university}`,
         metadata: {
           predictionId: enriched.predictionId,
           tier: enriched.aiTierUsed,
@@ -3081,7 +3099,7 @@ const CutoffCalculator: React.FC<CutoffCalculatorProps> = ({
     } catch (err: any) {
       console.error('On-demand AI analysis failed:', err);
       setAiError(
-        err?.message || 'AI analysis is temporarily busy. Your rule-based report stays intact and no quota was used.'
+        err?.message || 'AI analysis is temporarily busy. Your rule-based report stays intact. Any reserved quota will be restored if the refund succeeds.'
       );
     } finally {
       setIsAiGenerating(false);
