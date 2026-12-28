@@ -170,6 +170,43 @@ service cloud.firestore {
              (!('version' in data) || (data.version is number));
     }
 
+    // Public partner applications are intake-only. Applicants cannot set
+    // approval, verification, featured placement, or payment status.
+    function isValidPartnerApplication(data, partnerId) {
+      return data.keys().hasOnly([
+               'id', 'institutionName', 'category', 'tier', 'state', 'city',
+               'address', 'contactPerson', 'phone', 'email', 'whatsapp',
+               'websiteUrl', 'jambCentreCode', 'description', 'studentCapacity',
+               'servicesOffered', 'verified', 'featured', 'status',
+               'paymentStatus', 'amountPaid', 'createdAt'
+             ]) &&
+             data.keys().hasAll([
+               'id', 'institutionName', 'category', 'tier', 'state', 'city',
+               'address', 'contactPerson', 'phone', 'email', 'description',
+               'verified', 'featured', 'status', 'paymentStatus', 'createdAt'
+             ]) &&
+             data.id == partnerId &&
+             data.institutionName is string && data.institutionName.size() > 1 && data.institutionName.size() <= 200 &&
+             data.category in ['cbt_centre', 'tutorial_academy', 'school', 'hostel_housing', 'predegree_consult', 'student_union', 'other'] &&
+             data.tier in ['verified_directory', 'cbt_institutional', 'strategic'] &&
+             data.state is string && data.state.size() > 0 && data.state.size() <= 60 &&
+             data.city is string && data.city.size() > 0 && data.city.size() <= 100 &&
+             data.address is string && data.address.size() > 0 && data.address.size() <= 300 &&
+             data.contactPerson is string && data.contactPerson.size() > 1 && data.contactPerson.size() <= 120 &&
+             data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 30 &&
+             data.email is string && data.email.size() <= 200 &&
+             data.description is string && data.description.size() <= 2000 &&
+             data.verified == false && data.featured == false &&
+             data.status == 'pending' && data.paymentStatus == 'pending' &&
+             data.createdAt is string && data.createdAt.size() <= 50 &&
+             (!('whatsapp' in data) || (data.whatsapp is string && data.whatsapp.size() <= 30)) &&
+             (!('websiteUrl' in data) || (data.websiteUrl is string && data.websiteUrl.size() <= 500)) &&
+             (!('jambCentreCode' in data) || (data.jambCentreCode is string && data.jambCentreCode.size() <= 50)) &&
+             (!('studentCapacity' in data) || (data.studentCapacity is int && data.studentCapacity >= 0 && data.studentCapacity <= 1000000)) &&
+             (!('servicesOffered' in data) || (data.servicesOffered is list && data.servicesOffered.size() <= 20)) &&
+             (!('amountPaid' in data) || (data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= 1000000));
+    }
+
     // --- COLLECTIONS ---
     // User profile documents are private. Privileged entitlement fields are
     // server/admin managed; browser clients cannot change entitlement or quota fields.
@@ -200,8 +237,7 @@ service cloud.firestore {
           'displayName', 'email', 'photoURL', 'role', 'targetCourse', 'university',
           'targetUTMEScore', 'jambScore', 'utmeSubjects', 'olevelGrades',
           'journey_progress', 'academicProfile', 'admissionStatus', 'targetScore',
-          'meritUsageCount', 'lifetime_calculations', 'lifetime_cbt_tests',
-          'lifetime_cgpa_calculations', 'last_active', 'updated_at'
+          'last_active', 'updated_at'
         ])
       );
       allow delete: if isAdmin();
@@ -326,10 +362,9 @@ service cloud.firestore {
       allow read, write: if isAdmin();
     }
     match /global_calculations/{recordId} {
-      allow create: if incoming().keys().hasOnly([
-        'id', 'userId', 'createdAt', 'uniName', 'courseName', 'jambScore',
-        'postUtmeScore', 'stateOfOrigin', 'aggregateScore', 'isAR', 'isPostUtmePending', 'timestamp', 'aiResult'
-      ]) && incoming().userId is string && incoming().userId.size() <= 128;
+      // Calculation records are written by authenticated server endpoints using
+      // the Admin SDK. Browser clients, including guests, cannot forge records.
+      allow create: if false;
       allow read: if isAdmin();
       allow update, delete: if isAdmin();
     }
@@ -364,11 +399,8 @@ service cloud.firestore {
     }
     match /calculation_stats/{date} {
       allow read: if true;
-      allow create: if request.resource.data.keys().hasOnly(['count', 'date'])
-        && request.resource.data.count == 1 && request.resource.data.date == date;
-      allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly(['count'])
-        && request.resource.data.count == resource.data.count + 1;
-      allow delete: if isAdmin();
+      // Counters must be incremented by trusted server code, never by clients.
+      allow create, update, delete: if isAdmin();
     }
     match /cached_university_courses/{institutionId} {
       allow read: if true;
@@ -416,9 +448,11 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'notes', 'updatedAt', 'status', 'actualOutcome', 'actualUni',
-          'actualCourse', 'admissionType', 'outcomeNote', 'outcomeSubmittedAt'
-        ])) || (isSignedIn()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['helpful', 'helpfulRating', 'updatedAt']));
+          'actualCourse', 'admissionType', 'outcomeNote', 'outcomeSubmittedAt',
+          'helpful', 'helpfulRating'
+        ])
+        && (!('helpful' in incoming()) || incoming().helpful is bool)
+        && (!('helpfulRating' in incoming()) || (incoming().helpfulRating is int && incoming().helpfulRating >= 1 && incoming().helpfulRating <= 5)));
       allow delete: if isAdmin();
     }
     match /admission_outcomes/{outcomeId} {
@@ -507,9 +541,7 @@ service cloud.firestore {
     }
     match /partners/{partnerId} {
       allow read: if existing().status == 'approved' || isAdmin();
-      allow create: if request.resource.data.status == 'pending'
-        && request.resource.data.verified == false
-        && request.resource.data.featured == false;
+      allow create: if isValidPartnerApplication(incoming(), partnerId);
       allow update, delete: if isAdmin();
     }
     match /platform_settings/{settingId} {
