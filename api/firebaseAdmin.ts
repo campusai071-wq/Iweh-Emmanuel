@@ -195,30 +195,101 @@ const DEFAULT_SDK: FirebaseAdminSdkAdapter = {
   getAuth: sdkGetAuth,
 };
 
+function stripMatchingOuterQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function normalizePrivateKey(raw: string): string {
+  return stripMatchingOuterQuotes(raw).replace(/\\n/g, "\n");
+}
+
+function escapeRawNewlinesInJsonStrings(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        if (ch === "\n") {
+          out += "n";
+        } else if (ch === "\r") {
+          out += "r";
+        } else {
+          out += ch;
+        }
+        escaped = false;
+      } else if (ch === "\\") {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === "\n") {
+        out += "\\n";
+      } else if (ch === "\r") {
+        out += "\\r";
+      } else {
+        out += ch;
+      }
+    } else {
+      out += ch;
+      if (ch === '"') {
+        inString = true;
+      }
+    }
+  }
+  return out;
+}
+
 function parseServiceAccountJson(raw: string): Record<string, any> | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  const candidates: string[] = [trimmed];
-  if (!trimmed.startsWith("{")) {
-    try {
-      const decoded = Buffer.from(trimmed, "base64").toString("utf-8").trim();
-      if (decoded.startsWith("{")) {
-        candidates.push(decoded);
+  const unwrapped = stripMatchingOuterQuotes(trimmed);
+  const baseCandidates: string[] = [trimmed];
+  if (unwrapped !== trimmed && unwrapped) {
+    baseCandidates.push(unwrapped);
+  }
+
+  const candidates: string[] = [...baseCandidates];
+  for (const item of baseCandidates) {
+    if (!item.startsWith("{")) {
+      try {
+        const decoded = Buffer.from(item, "base64").toString("utf-8").trim();
+        if (decoded.startsWith("{")) {
+          candidates.push(decoded);
+        }
+      } catch {
+        // Ignore base64 decode failure and fall through to JSON parse check
       }
-    } catch {
-      // Ignore base64 decode failure and fall through to JSON parse check
     }
   }
 
   for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === "object") {
-        return parsed;
+    const attempts = candidate.startsWith("{")
+      ? [candidate, escapeRawNewlinesInJsonStrings(candidate)]
+      : [candidate];
+    for (const attempt of attempts) {
+      try {
+        let parsed = JSON.parse(attempt);
+        if (typeof parsed === "string" && parsed.trim().startsWith("{")) {
+          parsed = JSON.parse(escapeRawNewlinesInJsonStrings(parsed.trim()));
+        }
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch {
+        // Try next candidate
       }
-    } catch {
-      // Try next candidate
     }
   }
   return null;
@@ -263,6 +334,8 @@ export function createFirebaseAdminManager(deps: FirebaseAdminManagerDeps = {}) 
     const rawJson =
       env.FIREBASE_SERVICE_ACCOUNT_KEY || env.FIREBASE_SERVICE_ACCOUNT_JSON || "";
 
+    let jsonFailure: { ok: false; reason: AdminInitReason; error: string } | null = null;
+
     if (rawJson.trim()) {
       const trimmedLower = rawJson.trim().toLowerCase();
       const isPlaceholder =
@@ -273,58 +346,51 @@ export function createFirebaseAdminManager(deps: FirebaseAdminManagerDeps = {}) 
         trimmedLower.includes("replace_") ||
         trimmedLower.includes("service-account-key");
 
-      if (isPlaceholder) {
-        return {
-          ok: false,
-          reason: "missing_credentials",
-          error: "No Firebase Admin credentials configured in environment.",
-        };
+      if (!isPlaceholder) {
+        const parsed = parseServiceAccountJson(rawJson);
+        if (!parsed) {
+          jsonFailure = {
+            ok: false,
+            reason: "invalid_credentials",
+            error: "Invalid JSON in FIREBASE_SERVICE_ACCOUNT_KEY/FIREBASE_SERVICE_ACCOUNT_JSON.",
+          };
+        } else {
+          const clientEmail = typeof parsed.client_email === "string" ? parsed.client_email.trim() : "";
+          const privateKeyRaw = typeof parsed.private_key === "string" ? parsed.private_key : "";
+          const saProjectId = typeof parsed.project_id === "string" ? parsed.project_id.trim() : "";
+
+          if (!clientEmail || !privateKeyRaw) {
+            jsonFailure = {
+              ok: false,
+              reason: "invalid_credentials",
+              error: "Service account JSON is missing required client_email or private_key.",
+            };
+          } else if (saProjectId && saProjectId !== expectedProjectId) {
+            return {
+              ok: false,
+              reason: "project_mismatch",
+              error: `Service account project_id (${saProjectId}) does not match configured projectId (${expectedProjectId}).`,
+            };
+          } else {
+            const normalizedPrivateKey = normalizePrivateKey(privateKeyRaw);
+            const normalizedServiceAccount: ServiceAccount & Record<string, any> = {
+              ...parsed,
+              projectId: expectedProjectId,
+              clientEmail,
+              privateKey: normalizedPrivateKey,
+              project_id: expectedProjectId,
+              client_email: clientEmail,
+              private_key: normalizedPrivateKey,
+            };
+
+            return {
+              ok: true,
+              credential: sdk.cert(normalizedServiceAccount),
+              source: "service_account_json",
+            };
+          }
+        }
       }
-
-      const parsed = parseServiceAccountJson(rawJson);
-      if (!parsed) {
-        return {
-          ok: false,
-          reason: "invalid_credentials",
-          error: "Invalid JSON in FIREBASE_SERVICE_ACCOUNT_KEY/FIREBASE_SERVICE_ACCOUNT_JSON.",
-        };
-      }
-
-      const clientEmail = typeof parsed.client_email === "string" ? parsed.client_email.trim() : "";
-      const privateKeyRaw = typeof parsed.private_key === "string" ? parsed.private_key : "";
-      const saProjectId = typeof parsed.project_id === "string" ? parsed.project_id.trim() : "";
-
-      if (!clientEmail || !privateKeyRaw) {
-        return {
-          ok: false,
-          reason: "invalid_credentials",
-          error: "Service account JSON is missing required client_email or private_key.",
-        };
-      }
-
-      if (saProjectId && saProjectId !== expectedProjectId) {
-        return {
-          ok: false,
-          reason: "project_mismatch",
-          error: `Service account project_id (${saProjectId}) does not match configured projectId (${expectedProjectId}).`,
-        };
-      }
-
-      const normalizedServiceAccount: ServiceAccount & Record<string, any> = {
-        ...parsed,
-        projectId: expectedProjectId,
-        clientEmail,
-        privateKey: privateKeyRaw.replace(/\\n/g, "\n"),
-        project_id: expectedProjectId,
-        client_email: clientEmail,
-        private_key: privateKeyRaw.replace(/\\n/g, "\n"),
-      };
-
-      return {
-        ok: true,
-        credential: sdk.cert(normalizedServiceAccount),
-        source: "service_account_json",
-      };
     }
 
     const clientEmail = env.FIREBASE_CLIENT_EMAIL?.trim() || "";
@@ -339,15 +405,25 @@ export function createFirebaseAdminManager(deps: FirebaseAdminManagerDeps = {}) 
         };
       }
 
+      if (jsonFailure) {
+        logger.warn(
+          "[Firebase Admin] FIREBASE_SERVICE_ACCOUNT_KEY/JSON was invalid; falling back to FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY."
+        );
+      }
+
       return {
         ok: true,
         credential: sdk.cert({
           projectId: expectedProjectId,
           clientEmail,
-          privateKey: privateKeyRaw.replace(/\\n/g, "\n"),
+          privateKey: normalizePrivateKey(privateKeyRaw),
         }),
         source: "service_account_env_fields",
       };
+    }
+
+    if (jsonFailure) {
+      return jsonFailure;
     }
 
     const gacPath = env.GOOGLE_APPLICATION_CREDENTIALS?.trim() || "";

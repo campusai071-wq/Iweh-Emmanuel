@@ -333,6 +333,72 @@ describe("Firebase Admin Initialization Foundation (api/firebaseAdmin.ts)", () =
     expect(malformedResult.reason).toBe("invalid_credentials");
   });
 
+  it("handles quoted/multiline service account JSON and falls back to valid split fields when JSON is malformed", () => {
+    const mockQuoted = createMockSdk();
+    const quotedJson = `'${JSON.stringify(VALID_SA_OBJECT)}'`;
+    const quotedManager = createFirebaseAdminManager({
+      sdk: mockQuoted.sdk,
+      config: { projectId: "planning-with-ai-e00fb", firestoreDatabaseId: "(default)" },
+      env: { FIREBASE_SERVICE_ACCOUNT_KEY: quotedJson },
+      logger: silentLogger,
+    });
+    const quotedResult = quotedManager.initialize();
+    expect(quotedResult.available).toBe(true);
+    expect(quotedResult.credentialSource).toBe("service_account_json");
+
+    const mockMultiline = createMockSdk();
+    const multilineRawJson = JSON.stringify(VALID_SA_OBJECT).replace(/\\n/g, "\n");
+    const multilineManager = createFirebaseAdminManager({
+      sdk: mockMultiline.sdk,
+      config: { projectId: "planning-with-ai-e00fb", firestoreDatabaseId: "(default)" },
+      env: { FIREBASE_SERVICE_ACCOUNT_KEY: multilineRawJson },
+      logger: silentLogger,
+    });
+    const multilineResult = multilineManager.initialize();
+    expect(multilineResult.available).toBe(true);
+    expect(multilineResult.credentialSource).toBe("service_account_json");
+
+    const mockFallback = createMockSdk();
+    const fallbackManager = createFirebaseAdminManager({
+      sdk: mockFallback.sdk,
+      config: { projectId: "planning-with-ai-e00fb", firestoreDatabaseId: "(default)" },
+      env: {
+        FIREBASE_SERVICE_ACCOUNT_KEY: "{not-valid-json",
+        FIREBASE_CLIENT_EMAIL: VALID_SA_OBJECT.client_email,
+        FIREBASE_PRIVATE_KEY: `"${VALID_SA_OBJECT.private_key}"`,
+      },
+      logger: silentLogger,
+    });
+    const fallbackResult = fallbackManager.initialize();
+    expect(fallbackResult.available).toBe(true);
+    expect(fallbackResult.credentialSource).toBe("service_account_env_fields");
+    expect(mockFallback.cert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: "planning-with-ai-e00fb",
+        clientEmail: VALID_SA_OBJECT.client_email,
+        privateKey: VALID_SA_OBJECT.private_key.replace(/\\n/g, "\n"),
+      })
+    );
+
+    const mockMismatch = createMockSdk();
+    const mismatchManager = createFirebaseAdminManager({
+      sdk: mockMismatch.sdk,
+      config: { projectId: "planning-with-ai-e00fb", firestoreDatabaseId: "(default)" },
+      env: {
+        FIREBASE_SERVICE_ACCOUNT_KEY: JSON.stringify({
+          ...VALID_SA_OBJECT,
+          project_id: "wrong-project-id",
+        }),
+        FIREBASE_CLIENT_EMAIL: VALID_SA_OBJECT.client_email,
+        FIREBASE_PRIVATE_KEY: VALID_SA_OBJECT.private_key,
+      },
+      logger: silentLogger,
+    });
+    const mismatchResult = mismatchManager.initialize();
+    expect(mismatchResult.available).toBe(false);
+    expect(mismatchResult.reason).toBe("project_mismatch");
+  });
+
   it("extracts Bearer tokens cleanly from Authorization headers", () => {
     expect(extractBearerToken({ headers: { authorization: "Bearer token-123" } })).toBe("token-123");
     expect(extractBearerToken({ headers: { Authorization: "bearer   token-xyz  " } })).toBe("token-xyz");
