@@ -1,7 +1,8 @@
+import type { CanonicalNewsCategory } from './utils/newsNormalization';
 
 export type UserRole = 'Pre-Admission' | 'In-Campus' | 'Graduate/Alumni' | 'School/Institution' | 'Super Admin' | 'Admin';
 
-export type UniversityCategory = 'All' | 'Federal' | 'State' | 'Private' | 'JAMB' | 'Polytechnic' | 'COE' | 'National' | 'Jobs' | 'Scholarships' | 'NYSC' | 'WAEC' | 'NECO' | string;
+export type UniversityCategory = 'All' | CanonicalNewsCategory | 'WAEC' | 'NECO' | string;
 
 export type OLevelGrade = 'A1' | 'B2' | 'B3' | 'C4' | 'C5' | 'C6' | 'D7' | 'E8' | 'F9';
 
@@ -18,16 +19,30 @@ export interface NewsItem {
   id: string;
   slug?: string;
   title: string;
+  headline?: string;
   category: UniversityCategory;
   date: string;
+  publishAt?: any;
+  publishDate?: any;
+  publishedAt?: any;
+  publishedAtIso?: string;
+  dateMs?: number;
   author?: string;
   image: string;
+  imageUrl?: string;
+  featuredImage?: string;
+  coverImage?: string;
   images?: string[];
   excerpt: string;
-  fullContent?: string; 
+  summary?: string;
+  description?: string;
+  fullContent?: string;
+  content?: string;
+  body?: string;
   relatedNews?: { title: string, url: string }[];
   sourceUrl?: string;
   isLive?: boolean;
+  status?: string;
   hasVideo?: boolean;
   videoUrl?: string;
   videoScript?: string;

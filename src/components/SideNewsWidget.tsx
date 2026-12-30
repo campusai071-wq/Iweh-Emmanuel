@@ -3,9 +3,9 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { Newspaper, ChevronRight, Clock, Sparkles, BookOpen } from 'lucide-react';
 import { NewsItem } from '../types';
 import { getCloudNews } from '../services/dbService';
-import { MOCK_NEWS } from '../constants';
 import { formatNewsPostTime } from '../utils/dateUtils';
 import { slugify } from '../services/utils';
+import { isNewsArticlePubliclyVisible, matchesNewsCategory, normalizeNewsRecord } from '../utils/newsNormalization';
 
 export type NewsPageContext = 'calculator' | 'cbt' | 'universities' | 'target' | 'admissions' | 'general';
 
@@ -50,11 +50,13 @@ export const SideNewsWidget: React.FC<SideNewsWidgetProps> = ({
         setLoading(true);
         const cloudData = await getCloudNews(false, false, undefined, null, 25);
         if (!isMounted) return;
-        const validList = cloudData && cloudData.length > 0 ? cloudData : MOCK_NEWS;
+        const validList = (Array.isArray(cloudData) ? cloudData : [])
+          .map(item => normalizeNewsRecord(item))
+          .filter(item => isNewsArticlePubliclyVisible(item));
         setAllNews(validList);
       } catch (e) {
-        console.warn("SideNewsWidget: falling back to mock news", e);
-        if (isMounted) setAllNews(MOCK_NEWS);
+        console.warn("SideNewsWidget: Failed to load live news:", e);
+        if (isMounted) setAllNews([]);
       } finally {
         if (isMounted) setLoading(false);
       }
@@ -76,7 +78,7 @@ export const SideNewsWidget: React.FC<SideNewsWidgetProps> = ({
       const schoolMatches = pool.filter(n => {
         const titleMatch = n.title?.toLowerCase().includes(instLower);
         const excerptMatch = n.excerpt?.toLowerCase().includes(instLower);
-        const contentMatch = n.fullContent?.toLowerCase().includes(instLower);
+        const contentMatch = (n.fullContent || n.content || '').toLowerCase().includes(instLower);
         return titleMatch || excerptMatch || contentMatch;
       });
 
@@ -87,15 +89,15 @@ export const SideNewsWidget: React.FC<SideNewsWidgetProps> = ({
 
     // 2. Filter by page domain context
     let filtered: NewsItem[] = [];
+    const hasAnyCategory = (n: NewsItem, cats: string[]) => cats.some(c => matchesNewsCategory(n.category, c));
 
     switch (resolvedContext) {
       case 'calculator':
         filtered = pool.filter(n => {
-          const cat = (n.category || '').toLowerCase();
           const t = (n.title || '').toLowerCase();
           return (
-            cat.includes('admission') || cat.includes('jamb') || cat.includes('federal') || 
-            cat.includes('state') || t.includes('cutoff') || t.includes('cut-off') || 
+            hasAnyCategory(n, ['Admission', 'JAMB', 'Federal', 'State']) ||
+            t.includes('cutoff') || t.includes('cut-off') ||
             t.includes('aggregate') || t.includes('screening') || t.includes('merit')
           );
         });
@@ -103,23 +105,21 @@ export const SideNewsWidget: React.FC<SideNewsWidgetProps> = ({
 
       case 'cbt':
         filtered = pool.filter(n => {
-          const cat = (n.category || '').toLowerCase();
           const t = (n.title || '').toLowerCase();
           return (
-            cat.includes('jamb') || cat.includes('waec') || t.includes('utme') || 
-            t.includes('exam') || t.includes('novel') || t.includes('syllabus') || 
-            t.includes('cbt') || t.includes('registration')
+            hasAnyCategory(n, ['JAMB', 'WAEC / NECO']) ||
+            t.includes('utme') || t.includes('exam') || t.includes('novel') ||
+            t.includes('syllabus') || t.includes('cbt') || t.includes('registration')
           );
         });
         break;
 
       case 'universities':
         filtered = pool.filter(n => {
-          const cat = (n.category || '').toLowerCase();
           const t = (n.title || '').toLowerCase();
           return (
-            cat.includes('federal') || cat.includes('state') || cat.includes('polytechnic') || 
-            cat.includes('private') || t.includes('university') || t.includes('asuu') || 
+            hasAnyCategory(n, ['Federal', 'State', 'Polytechnic', 'Private', 'University Update']) ||
+            t.includes('university') || t.includes('asuu') ||
             t.includes('strike') || t.includes('accreditation') || t.includes('campus')
           );
         });
@@ -128,10 +128,9 @@ export const SideNewsWidget: React.FC<SideNewsWidgetProps> = ({
       case 'target':
       case 'admissions':
         filtered = pool.filter(n => {
-          const cat = (n.category || '').toLowerCase();
           const t = (n.title || '').toLowerCase();
           return (
-            cat.includes('scholarship') || cat.includes('admission') || cat.includes('jamb') || 
+            hasAnyCategory(n, ['Scholarships', 'Admission', 'JAMB']) ||
             t.includes('caps') || t.includes('target') || t.includes('transfer')
           );
         });

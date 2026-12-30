@@ -1,4 +1,4 @@
-const CACHE_NAME = 'campusai-v3.4-fresh';
+const CACHE_NAME = 'campusai-v3.5-fresh';
 const OFFLINE_URL = '/index.html';
 
 const ASSETS_TO_CACHE = [
@@ -47,6 +47,13 @@ self.addEventListener('fetch', (event) => {
 
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
+  if (
+    url.pathname.startsWith('/node_modules/') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/@')
+  ) {
+    return;
+  }
 
   event.respondWith(
     fetch(event.request)

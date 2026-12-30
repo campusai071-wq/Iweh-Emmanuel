@@ -1,5 +1,5 @@
 import { NewsItem, BillboardAd, Comment, BroadcastEmail, ChatMessage, UserActivity, UniversityCategory, SchoolUgcPost } from '../types';
-import { MOCK_NEWS, TICKER_HEADLINES } from '../constants';
+import { TICKER_HEADLINES } from '../constants';
 import { db, auth, firestoreDatabaseId, hasLocalFirebase } from './firebaseConfig';
 export { db };
 import { slugify, stringify, cleanObject, getApiUrl } from './utils';
@@ -8,6 +8,13 @@ import { handleFirestoreError, OperationType } from './firestoreUtils';
 import axios from 'axios';
 import { getAuthHeaders } from '../lib/authHeaders';
 import { submitToIndexNow } from './indexNowService';
+import {
+  isNewsArticlePubliclyVisible,
+  matchesNewsCategory,
+  normalizeNewsCategory,
+  normalizeNewsDate,
+  normalizeNewsRecord,
+} from '../utils/newsNormalization';
 
 const NEWS_KEY = 'campusai_published_news';
 
@@ -73,111 +80,136 @@ export const updateGlobalSyncMetadata = async (lastSync: number) => {
 /**
  * News Persistence & Archival
  */
-export const getNewsItemBySlug = async (slug: string): Promise<NewsItem | null> => {
-  const cleanSlug = slug ? slug.split('?')[0].replace(/\/$/, '') : '';
+export interface GetNewsBySlugOptions {
+  includeUnpublished?: boolean;
+  includeFuture?: boolean;
+  now?: number;
+}
+
+export const getNewsItemBySlug = async (
+  slug: string,
+  options: GetNewsBySlugOptions = {}
+): Promise<NewsItem | null> => {
+  const cleanSlug = slug ? slug.split('?')[0].replace(/\/$/, '').trim() : '';
   const lowerSlug = cleanSlug.toLowerCase();
+  const now = options.now ?? Date.now();
+  const includeUnpublished = options.includeUnpublished ?? false;
+  const includeFuture = options.includeFuture ?? false;
 
-  if (!cleanSlug) return null;
+  if (!cleanSlug || cleanSlug.includes('/')) return null;
 
-  // 0. Check localStorage cached news first (instant 0ms retrieval)
-  if (typeof window !== 'undefined') {
+  const isAllowed = (item: NewsItem | null): item is NewsItem => {
+    if (!item) return false;
+    return isNewsArticlePubliclyVisible(item, {
+      now,
+      includeUnpublished,
+      includeFuture,
+    });
+  };
+
+  let dbCheckedSuccessfully = false;
+
+  if (db) {
     try {
-      const cached = localStorage.getItem('campusai_cached_news');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          const match = parsed.find((n: any) => n.id === cleanSlug || n.slug === cleanSlug || (n.slug || slugify(n.title || ''))?.toLowerCase() === lowerSlug);
-          if (match) return { ...match, category: normalizeCategory(match.category, match.title) };
-        }
-      }
-    } catch (e) {}
-  }
-
-  // 1. Check MOCK_NEWS immediately
-  const mock = MOCK_NEWS.find(n => n.id === cleanSlug || (n.slug || slugify(n.title))?.toLowerCase() === lowerSlug) || null;
-  if (mock) {
-    return { ...mock, category: normalizeCategory(mock.category, mock.title) };
-  }
-
-  if (!db) {
-    // Return derived article instead of null so page loads instantly
-    const derivedTitle = cleanSlug.replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-    return {
-      id: cleanSlug,
-      title: derivedTitle,
-      excerpt: `Read verified reporting on ${derivedTitle}. Comprehensive admission guidelines and cutoff requirements.`,
-      fullContent: `Get verified updates regarding **${derivedTitle}** for the 2026/2027 academic session. CampusAI monitors official institutional portals and JAMB CAPS.`,
-      category: "JAMB News",
-      author: "CampusAI Editorial",
-      date: new Date().toISOString(),
-      views: 12,
-      shares: 0,
-      image: "/assets/aistudio/Ui_20260926_172848_0000_dafc826e.png",
-      isLive: true
-    };
-  }
-
-  try {
-    const fetchCloud = async () => {
-      try {
+      const fetchCloud = async (): Promise<{ found: boolean; item: NewsItem | null }> => {
         const docRef = doc(db, "news", cleanSlug);
         const docSnap = await getDoc(docRef);
         if (docSnap.exists()) {
           const data = docSnap.data();
           return {
-            id: docSnap.id,
-            ...data,
-            category: normalizeCategory(data.category || 'National', data.title || '')
-          } as NewsItem;
+            found: true,
+            item: normalizeNewsRecord({
+              id: docSnap.id,
+              ...data,
+            }, { fallbackId: docSnap.id, defaultIsLive: true }) as NewsItem,
+          };
         }
 
         const newsRef = collection(db, "news");
-        const q = query(newsRef, where("slug", "==", lowerSlug));
-        const querySnapshot = await getDocs(q);
-        if (!querySnapshot.empty) {
-          const docData = querySnapshot.docs[0].data();
-          return {
-            id: querySnapshot.docs[0].id,
-            ...docData,
-            category: normalizeCategory(docData.category || 'National', docData.title || '')
-          } as NewsItem;
+        const slugCandidates = lowerSlug !== cleanSlug ? [cleanSlug, lowerSlug] : [cleanSlug];
+        for (const candidate of slugCandidates) {
+          const q = query(newsRef, where("slug", "==", candidate), limit(1));
+          const querySnapshot = await getDocs(q);
+          if (!querySnapshot.empty) {
+            const docData = querySnapshot.docs[0].data();
+            return {
+              found: true,
+              item: normalizeNewsRecord({
+                id: querySnapshot.docs[0].id,
+                ...docData,
+              }, { fallbackId: querySnapshot.docs[0].id, defaultIsLive: true }) as NewsItem,
+            };
+          }
         }
-      } catch (err) {}
-      return null;
-    };
 
-    const res = await Promise.race([
-      fetchCloud(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000))
-    ]).catch(() => null);
+        const qById = query(newsRef, where("id", "==", cleanSlug), limit(1));
+        const idSnap = await getDocs(qById);
+        if (!idSnap.empty) {
+          const docData = idSnap.docs[0].data();
+          return {
+            found: true,
+            item: normalizeNewsRecord({
+              id: idSnap.docs[0].id,
+              ...docData,
+            }, { fallbackId: idSnap.docs[0].id, defaultIsLive: true }) as NewsItem,
+          };
+        }
 
-    if (res) return res as NewsItem;
-  } catch (e) {}
+        return { found: false, item: null };
+      };
 
-  // Instant fallback derived article so page loads immediately without hanging
-  const derivedTitle = cleanSlug
-    .replace(/[-_]+/g, ' ')
-    .replace(/\b\w/g, c => c.toUpperCase())
-    .replace(/\bJamb\b/g, 'JAMB')
-    .replace(/\bUtme\b/g, 'UTME')
-    .replace(/\bUnilag\b/g, 'UNILAG')
-    .replace(/\bLasu\b/g, 'LASU')
-    .replace(/\bOau\b/g, 'OAU')
-    .replace(/\bUi\b/g, 'UI');
+      const res = await Promise.race([
+        fetchCloud(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500))
+      ]);
 
-  return {
-    id: cleanSlug,
-    title: derivedTitle,
-    excerpt: `Read verified reporting on ${derivedTitle}. Comprehensive admission guidelines, cutoff requirements, and official screening dates.`,
-    fullContent: `Get verified updates regarding **${derivedTitle}** for the 2026/2027 academic session. CampusAI monitors official institutional portals, JAMB CAPS, and departmental cut-off announcements.\n\n### Official Admission Guidelines\nCandidates are advised to regularly check their JAMB CAPS and institutional portals for screening updates, O'level requirements, and departmental cutoffs.`,
-    category: "JAMB News",
-    author: "CampusAI Editorial",
-    date: new Date().toISOString(),
-    views: 12,
-    shares: 0,
-    image: "/assets/aistudio/Ui_20260926_172848_0000_dafc826e.png",
-    isLive: true
-  };
+      dbCheckedSuccessfully = true;
+      if (res.found) {
+        return isAllowed(res.item) ? res.item : null;
+      }
+    } catch (e) {
+      dbCheckedSuccessfully = false;
+    }
+  }
+
+  // If Firestore succeeded and found no matching document, return null (do not fabricate an article)
+  if (dbCheckedSuccessfully) {
+    return null;
+  }
+
+  // Offline / no-db local cache fallback (strictly filtered for public visibility)
+  if (typeof window !== 'undefined') {
+    try {
+      const localPublished = getPublishedNews();
+      const pubMatch = localPublished.find((n: any) =>
+        n.id === cleanSlug ||
+        n.slug === cleanSlug ||
+        (n.slug || slugify(n.title || ''))?.toLowerCase() === lowerSlug
+      );
+      if (pubMatch) {
+        const normalized = normalizeNewsRecord(pubMatch, { fallbackId: cleanSlug });
+        if (isAllowed(normalized)) return normalized;
+      }
+
+      const cached = localStorage.getItem('campusai_cached_news');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) {
+          const match = parsed.find((n: any) =>
+            n.id === cleanSlug ||
+            n.slug === cleanSlug ||
+            (n.slug || slugify(n.title || ''))?.toLowerCase() === lowerSlug
+          );
+          if (match) {
+            const normalized = normalizeNewsRecord(match, { fallbackId: cleanSlug });
+            return isAllowed(normalized) ? normalized : null;
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  return null;
 };
 
 /**
@@ -185,26 +217,23 @@ export const getNewsItemBySlug = async (slug: string): Promise<NewsItem | null> 
  * Returns 0 if the value cannot be parsed — never throws.
  */
 function toMs(val: any): number {
-  if (!val) return 0;
-  if (typeof val?.toMillis === 'function') return val.toMillis();
-  if (typeof val?.toDate  === 'function') return val.toDate().getTime();
-  if (typeof val === 'object') {
-    if ('seconds' in val) return val.seconds * 1000;
-    if ('_seconds' in val) return val._seconds * 1000;
-  }
-  if (typeof val === 'number') return val;
-  const t = new Date(val).getTime();
-  return isNaN(t) ? 0 : t;
+  return normalizeNewsDate(val).timestampMs;
 }
 
 // In-memory cache variables for cloud news to prevent redundant reads
 let cachedRawNews: NewsItem[] | null = null;
 let lastRawFetchTime = 0;
-const RAW_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache (was 60s)
+let lastCloudFetchError: string | null = null;
+const RAW_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
+
+export const getLastCloudNewsError = (): string | null => lastCloudFetchError;
 
 export const clearNewsCache = () => {
   cachedRawNews = null;
   lastRawFetchTime = 0;
+  lastCloudFetchError = null;
+  cachedNewsCount = null;
+  lastCountFetchTime = 0;
 };
 
 // ─── Bookmark & Like Local Persistence Helpers ──────────────────────────────
@@ -324,9 +353,10 @@ export const toggleArticleLike = (item: NewsItem): { isLiked: boolean; newCount:
 export const getNewsSortTimestamp = (item: NewsItem, now: number = Date.now()): number => {
   if (!item) return 0;
 
-  const dateStr = item.date ? item.date.trim() : "";
-  const isBracketed = dateStr.includes("[") || dateStr.includes("]");
-  let pubMs = (!isBracketed && dateStr) ? toMs(dateStr) : 0;
+  const publishAtMs = toMs(item.publishAt);
+  const exactDateMs = typeof item.dateMs === 'number' && item.dateMs > 0 ? item.dateMs : toMs(item.publishedAtIso);
+  const pubCandidate = publishAtMs || exactDateMs || toMs(item.date) || toMs(item.publishDate) || toMs(item.publishedAt);
+  let pubMs = pubCandidate;
 
   let createdMs = toMs(item.createdAt);
   let updatedMs = toMs(item.updatedAt);
@@ -367,39 +397,19 @@ export const sortNewsBySyncAndDate = (a: NewsItem, b: NewsItem, now: number = Da
   const timeB = getNewsSortTimestamp(b, now);
   if (timeB !== timeA) return timeB - timeA;
 
-  // 3. Secondary: Use fallback timestamps (createdAt, archivedAt, updatedAt) to break ties for same-day news
-  const fallbackA = toMs(a.createdAt) || toMs(a.archivedAt) || toMs(a.updatedAt) || 0;
-  const fallbackB = toMs(b.createdAt) || toMs(b.archivedAt) || toMs(b.updatedAt) || 0;
+  // 3. Secondary: Use fallback timestamps (dateMs, createdAt, archivedAt, updatedAt) to break ties for same-day news
+  const fallbackA = (typeof a.dateMs === 'number' && a.dateMs > 0 ? a.dateMs : 0) || toMs(a.createdAt) || toMs(a.archivedAt) || toMs(a.updatedAt) || 0;
+  const fallbackB = (typeof b.dateMs === 'number' && b.dateMs > 0 ? b.dateMs : 0) || toMs(b.createdAt) || toMs(b.archivedAt) || toMs(b.updatedAt) || 0;
   if (fallbackB !== fallbackA) return fallbackB - fallbackA;
 
-  return 0;
+  // 4. Deterministic tie-breaker for identical timestamps (prevents pagination slice drift)
+  const keyA = String(a.slug || a.id || '');
+  const keyB = String(b.slug || b.id || '');
+  return keyB.localeCompare(keyA);
 };
 
 export const normalizeCategory = (cat: string, title: string = ""): UniversityCategory => {
-  const clean = (cat || "").trim().toLowerCase();
-  const titleLower = (title || "").toLowerCase();
-  
-  if (clean.includes("jamb") || clean.includes("caps") || clean.includes("utme")) return "JAMB";
-  if (clean.includes("waec") || clean.includes("ssce") || clean.includes("gce")) return "National";
-  if (clean.includes("scholarship") || clean.includes("bursary") || clean.includes("grant")) return "Scholarships";
-  if (clean.includes("job") || clean.includes("recruit") || clean.includes("vacancy") || clean.includes("career")) return "Jobs";
-  if (clean.includes("nysc") || clean.includes("corps") || clean.includes("camp")) return "NYSC";
-  if (clean.includes("poly") || clean.includes("polytechnic") || clean.includes("yabatech")) return "Polytechnic";
-  if (clean.includes("coe") || clean.includes("college of education")) return "COE";
-  if (clean.includes("state")) return "State";
-  if (clean.includes("private") || clean.includes("covenant") || clean.includes("babcock")) return "Private";
-  if (clean.includes("federal") || clean.includes("asuu") || clean.includes("nuc") || clean.includes("strike")) return "Federal";
-  
-  // Fallback mappings based on keywords
-  if (titleLower.includes("jamb") || titleLower.includes("caps")) return "JAMB";
-  if (titleLower.includes("waec") || titleLower.includes("ssce")) return "National";
-  if (titleLower.includes("scholarship") || titleLower.includes("bursary")) return "Scholarships";
-  if (titleLower.includes("nysc") || titleLower.includes("corps")) return "NYSC";
-  if (titleLower.includes("polytechnic")) return "Polytechnic";
-  if (titleLower.includes("college of education")) return "COE";
-  if (titleLower.includes("strike") || titleLower.includes("asuu") || titleLower.includes("federal")) return "Federal";
-  
-  return "National";
+  return normalizeNewsCategory(cat, title);
 };
 
 export const getStableNewsKey = (title: string = "", category: string = ""): string => {
@@ -469,186 +479,208 @@ export const getStableNewsKey = (title: string = "", category: string = ""): str
   return slugify(title);
 };
 
-export const getCloudNews = async (includeFuture: boolean = false, includeJunk: boolean = false, category?: string, lastCreatedAt?: any, limitOverride?: number): Promise<NewsItem[]> => {
-  const now = Date.now();
-  const effectiveLimit = limitOverride || 50; // Optimized default limit to conserve Firestore Spark tier reads
-  const isCacheValid = cachedRawNews && (now - lastRawFetchTime < RAW_CACHE_TTL_MS);
-  const cachedLiveCount = cachedRawNews ? cachedRawNews.filter(n => n.isLive).length : 0;
-  const needsMoreThanCached = cachedRawNews && cachedLiveCount < Math.min(effectiveLimit, 30);
+const sliceCloudNewsResults = (
+  processed: NewsItem[],
+  category?: any,
+  lastCreatedAt?: any,
+  limitOverride?: number,
+  now: number = Date.now()
+): NewsItem[] => {
+  let effectiveCategory = category;
+  let effectiveCursor = lastCreatedAt;
 
-  // Bypass cache if paginating (lastCreatedAt is present) or if we need more articles than cached
-  if (cachedRawNews && isCacheValid && !needsMoreThanCached && !lastCreatedAt) {
-    const processed = filterAndSortNews(cachedRawNews, includeFuture, now, includeJunk);
-    return category ? processed.filter(n => n.category === category) : processed;
+  if (category && typeof category === 'object' && !Array.isArray(category) && lastCreatedAt === undefined) {
+    effectiveCategory = undefined;
+    effectiveCursor = category;
   }
 
-  // Direct client-side Firestore fetch using standard Firebase SDK with a bounded 2.5s timeout
+  const categoryFiltered = (typeof effectiveCategory === 'string' && effectiveCategory.trim())
+    ? processed.filter(n => matchesNewsCategory(n.category, effectiveCategory))
+    : processed;
+
+  let startIndex = 0;
+  if (effectiveCursor !== undefined && effectiveCursor !== null) {
+    if (typeof effectiveCursor === 'object' && typeof effectiveCursor.__offset === 'number') {
+      startIndex = Math.max(0, effectiveCursor.__offset);
+    } else if (typeof effectiveCursor === 'string' && effectiveCursor.trim()) {
+      const idx = categoryFiltered.findIndex(n => n.id === effectiveCursor || n.slug === effectiveCursor);
+      if (idx >= 0) startIndex = idx + 1;
+    } else {
+      const cursorMs = toMs(effectiveCursor);
+      if (cursorMs > 0) {
+        const idx = categoryFiltered.findIndex(n => {
+          const nTime = toMs(n.createdAt) || getNewsSortTimestamp(n, now);
+          return nTime > 0 && nTime < cursorMs;
+        });
+        startIndex = idx >= 0 ? idx : categoryFiltered.length;
+      }
+    }
+  }
+
+  if (typeof limitOverride === 'number' && limitOverride > 0) {
+    return categoryFiltered.slice(startIndex, startIndex + limitOverride);
+  }
+  return startIndex > 0 ? categoryFiltered.slice(startIndex) : categoryFiltered;
+};
+
+const mergeWithLocalAndBookmarks = (cloudNews: NewsItem[]): NewsItem[] => {
+  const localPublished = getPublishedNews();
+  const bookmarkedArticles = Object.values(readBookmarkedArticles()).map(item => normalizeNewsRecord(item));
+  const filteredCloudNews = cloudNews.filter((c: any) =>
+    !localPublished.some((l: any) =>
+      l.id === c.id ||
+      (l.slug && c.slug && c.slug.toLowerCase() === l.slug.toLowerCase()) ||
+      (l.title && c.title && c.title.trim().toLowerCase() === c.title.trim().toLowerCase())
+    )
+  );
+  return [...localPublished, ...bookmarkedArticles, ...filteredCloudNews];
+};
+
+const persistPublicNewsCache = (mergedNews: NewsItem[], now: number) => {
+  try {
+    const publicCache = filterAndSortNews(mergedNews, {
+      includeFuture: false,
+      includeUnpublished: false,
+      includeJunk: false,
+      now,
+    }).slice(0, 30);
+    localStorage.setItem('campusai_cached_news', JSON.stringify(publicCache));
+  } catch {}
+};
+
+export const getCloudNews = async (includeFuture: boolean = false, includeJunk: boolean = false, category?: string, lastCreatedAt?: any, limitOverride?: number): Promise<NewsItem[]> => {
+  const now = Date.now();
+  const isCacheValid = cachedRawNews !== null && (now - lastRawFetchTime < RAW_CACHE_TTL_MS);
+
+  // Serve directly from complete cached pool without truncating or re-fetching
+  if (cachedRawNews !== null && isCacheValid) {
+    const processed = filterAndSortNews(cachedRawNews, includeFuture, now, includeJunk);
+    return sliceCloudNewsResults(processed, category, lastCreatedAt, limitOverride, now);
+  }
+
+  // Direct client-side Firestore fetch using standard Firebase SDK (without orderBy createdAt exclusion)
   if (db) {
     try {
-      const fetchLimit = effectiveLimit;
       const newsRef = collection(db, "news");
-      const constraints: any[] = [orderBy('createdAt', 'desc'), limit(fetchLimit)];
-      
-      if (lastCreatedAt !== undefined && lastCreatedAt !== null) {
-        try {
-          constraints.push(startAfter(lastCreatedAt));
-        } catch (err) {
-          console.warn("getCloudNews: Invalid startAfter cursor, ignoring cursor:", err);
-        }
-      }
-      
-      const q = query(newsRef, ...constraints);
+      const q = query(newsRef, limit(5000));
 
-      // Race getDocs against a 2500ms timeout to prevent hanging on slow network or offline states
       const querySnapshot = await Promise.race([
         getDocs(q),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore client fetch timeout")), 2500))
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore client fetch timeout")), 6000))
       ]) as any;
 
       const cloudNews: NewsItem[] = [];
       querySnapshot.forEach((docSnap: any) => {
         const data = docSnap.data();
-        cloudNews.push({
+        cloudNews.push(normalizeNewsRecord({
           id: docSnap.id,
           ...data,
-          isLive: data.isLive ?? true,
-          category: normalizeCategory(data.category || 'National', data.title || '')
-        });
+        }, { fallbackId: docSnap.id, defaultIsLive: true }));
       });
 
-      const localPublished = getPublishedNews();
-      const bookmarkedArticles = Object.values(readBookmarkedArticles());
-      
-      // Filter out mock news items that share title, slug, or ID with cloud articles
-      const uniqueMockNews = MOCK_NEWS.filter(m => 
-        !cloudNews.some((c: any) => 
-          c.id === m.id || 
-          (c.slug && m.slug && c.slug.toLowerCase() === m.slug.toLowerCase()) ||
-          (c.title && m.title && c.title.trim().toLowerCase() === m.title.trim().toLowerCase())
-        )
-      );
-
-      // Merge local posts, bookmarks, cloud news, and non-duplicate mock news
-      const filteredCloudNews = cloudNews.filter((c: any) => 
-        !localPublished.some((l: any) => 
-          l.id === c.id || 
-          (l.slug && c.slug && l.slug.toLowerCase() === c.slug.toLowerCase()) ||
-          (l.title && c.title && l.title.trim().toLowerCase() === c.title.trim().toLowerCase())
-        )
-      );
-      const mergedNews = lastCreatedAt ? cloudNews : [...localPublished, ...bookmarkedArticles, ...filteredCloudNews, ...uniqueMockNews];
-
-      if (!lastCreatedAt) {
-        cachedRawNews = mergedNews;
-        lastRawFetchTime = now;
-        try {
-          localStorage.setItem('campusai_cached_news', JSON.stringify(mergedNews.slice(0, 30)));
-        } catch {}
-      }
+      const mergedNews = mergeWithLocalAndBookmarks(cloudNews);
+      cachedRawNews = mergedNews;
+      lastRawFetchTime = now;
+      lastCloudFetchError = null;
+      persistPublicNewsCache(mergedNews, now);
 
       const processed = filterAndSortNews(mergedNews, includeFuture, now, includeJunk);
-      const filtered = category ? processed.filter(n => n.category === category) : processed;
-      return filtered;
+      return sliceCloudNewsResults(processed, category, lastCreatedAt, limitOverride, now);
     } catch (e: any) {
       console.debug?.("[Cloud News] Direct fetch note, using proxy/cached fallback:", e?.message || e);
     }
   }
 
-  // Proxy Fallback if direct db failed
+  // Proxy Fallback if direct db failed or is unavailable
   const apiUrl = getApiUrl('/api/fstore-query');
   try {
-    const fetchLimit = effectiveLimit;
-    const payload: any = { 
-        collectionName: 'news',
-        orderByField: 'createdAt',
-        orderDirection: 'desc',
-        limitCount: fetchLimit
-    };
-    if (lastCreatedAt) {
-      payload.startAfterValue = lastCreatedAt;
-    }
-    const res = await axios.post(apiUrl, payload, { timeout: 2000 });
-    if (res.data?.success && res.data?.data && res.data.data.length > 0) {
-      const cloudNews = res.data.data.map((item: any) => ({
-        ...item,
-        isLive: item.isLive ?? true,
-        category: normalizeCategory(item.category || 'National', item.title || '')
-      }));
-      const localPublished = getPublishedNews();
-      const bookmarkedArticles = Object.values(readBookmarkedArticles());
-      const uniqueMockNews = MOCK_NEWS.filter(m => 
-        !cloudNews.some((c: any) => 
-          c.id === m.id || 
-          (c.slug && m.slug && c.slug.toLowerCase() === m.slug.toLowerCase()) ||
-          (c.title && m.title && c.title.trim().toLowerCase() === m.title.trim().toLowerCase())
-        )
+    const res = await axios.post(apiUrl, {
+      collectionName: 'news',
+      limitCount: 5000,
+    }, { timeout: 6000 });
+
+    if (res.data?.success && Array.isArray(res.data?.data)) {
+      const cloudNews = res.data.data.map((item: any) =>
+        normalizeNewsRecord(item, { fallbackId: item?.id, defaultIsLive: true })
       );
-      const mergedNews = lastCreatedAt ? cloudNews : [...localPublished, ...bookmarkedArticles, ...cloudNews, ...uniqueMockNews];
-      
-      if (!lastCreatedAt) {
-        cachedRawNews = mergedNews;
-        lastRawFetchTime = now;
-        try {
-          localStorage.setItem('campusai_cached_news', JSON.stringify(mergedNews.slice(0, 30)));
-        } catch {}
-      }
+      const mergedNews = mergeWithLocalAndBookmarks(cloudNews);
+      cachedRawNews = mergedNews;
+      lastRawFetchTime = now;
+      lastCloudFetchError = null;
+      persistPublicNewsCache(mergedNews, now);
 
       const processed = filterAndSortNews(mergedNews, includeFuture, now, includeJunk);
-      return category ? processed.filter(n => n.category === category) : processed;
+      return sliceCloudNewsResults(processed, category, lastCreatedAt, limitOverride, now);
     }
   } catch (e: any) {
     console.debug?.("[Cloud News] Proxy fetch note:", e?.message || e);
   }
 
-  // Final fallback to MOCK_NEWS if DB/Proxy are completely offline
-  const localPublished = getPublishedNews();
-  const bookmarkedArticles = Object.values(readBookmarkedArticles());
-  const fallbackNews = [...localPublished, ...bookmarkedArticles, ...MOCK_NEWS];
-  const mockProcessed = filterAndSortNews(fallbackNews, includeFuture, now, includeJunk);
-  return category ? mockProcessed.filter(n => n.category === category) : mockProcessed;
+  // Cloud and proxy both failed: never substitute MOCK_NEWS
+  lastCloudFetchError = 'Unable to load news archive from cloud. Please try again.';
+  const localOnly = mergeWithLocalAndBookmarks([]);
+  const localProcessed = filterAndSortNews(localOnly, includeFuture, now, includeJunk);
+  return sliceCloudNewsResults(localProcessed, category, lastCreatedAt, limitOverride, now);
 };
 
 let cachedNewsCount: number | null = null;
 let lastCountFetchTime = 0;
 const COUNT_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
 
-export const getCloudNewsCount = async (): Promise<number> => {
+export const getCloudNewsCount = async (category?: string): Promise<number> => {
   const now = Date.now();
-  if (cachedNewsCount !== null && (now - lastCountFetchTime < COUNT_CACHE_TTL_MS)) {
-    return cachedNewsCount;
+  const normalizedCategory =
+    category && !['All', 'Latest', 'Hot', 'Bookmarks'].includes(category) ? category : undefined;
+
+  if (!cachedRawNews || (now - lastRawFetchTime >= RAW_CACHE_TTL_MS)) {
+    await getCloudNews(false, false, undefined, undefined, 5000);
   }
 
-  if (db) {
-    try {
-      const { getCountFromServer, collection } = await import("firebase/firestore");
-      const snap = await getCountFromServer(collection(db, "news"));
-      const count = snap.data().count;
-      cachedNewsCount = count;
-      lastCountFetchTime = now;
-      return count;
-    } catch (e) {
-      console.warn("Client count fetch failed, trying proxy fallback:", e);
-    }
+  const pool = cachedRawNews || mergeWithLocalAndBookmarks([]);
+  const eligible = filterAndSortNews(pool, {
+    includeFuture: false,
+    includeUnpublished: false,
+    includeJunk: false,
+    now,
+  });
+
+  if (!normalizedCategory) {
+    cachedNewsCount = eligible.length;
+    lastCountFetchTime = now;
+    return eligible.length;
   }
 
-  try {
-    const res = await axios.post(getApiUrl('/api/fstore-count'), { collectionName: 'news' }, { timeout: 8000 });
-    if (res.data?.success) {
-      cachedNewsCount = res.data.count;
-      lastCountFetchTime = now;
-      return res.data.count;
-    }
-  } catch (e) {
-    console.warn("Proxy count fetch failed:", e);
-  }
-
-  return MOCK_NEWS.length;
+  return eligible.filter(n => matchesNewsCategory(n.category, normalizedCategory)).length;
 };
 
-const filterAndSortNews = (items: NewsItem[], includeFuture: boolean, now: number, includeJunk: boolean = false): NewsItem[] => {
-  let bookmarkedIds: string[] = readBookmarkIds();
+export interface FilterAndSortNewsOptions {
+  includeFuture?: boolean;
+  includeUnpublished?: boolean;
+  includeJunk?: boolean;
+  now?: number;
+}
 
-  const liveItemsCount = items.filter(item => item.isLive).length;
+export const filterAndSortNews = (
+  items: NewsItem[],
+  includeFutureOrOptions: boolean | FilterAndSortNewsOptions = false,
+  nowArg: number = Date.now(),
+  includeJunkArg: boolean = false
+): NewsItem[] => {
+  const opts: FilterAndSortNewsOptions =
+    typeof includeFutureOrOptions === 'object' && includeFutureOrOptions !== null
+      ? includeFutureOrOptions
+      : {
+          includeFuture: Boolean(includeFutureOrOptions),
+          includeJunk: includeJunkArg,
+          includeUnpublished: Boolean(includeFutureOrOptions) && includeJunkArg,
+          now: nowArg,
+        };
+
+  const includeFuture = opts.includeFuture ?? false;
+  const includeJunk = opts.includeJunk ?? false;
+  const includeUnpublished = opts.includeUnpublished ?? (includeFuture && includeJunk);
+  const now = opts.now ?? nowArg ?? Date.now();
+  let bookmarkedIds: string[] = readBookmarkIds();
 
   const sorted = items
     .filter(item => {
@@ -656,12 +688,19 @@ const filterAndSortNews = (items: NewsItem[], includeFuture: boolean, now: numbe
         return false;
       }
 
-      // If user has explicitly bookmarked this item, let it bypass all filters (junk & future)
+      // Public visibility and future-publication checks apply before bookmark/junk exemptions
+      if (!includeUnpublished || !includeFuture) {
+        if (!isNewsArticlePubliclyVisible(item, { now, includeFuture, includeUnpublished })) {
+          return false;
+        }
+      }
+
+      // If user has explicitly bookmarked an eligible item, let it bypass junk filtering
       if (bookmarkedIds.includes(item.id)) {
         return true;
       }
 
-      // If we are showing junk/raw news, bypass subsequent filters
+      // Admin/moderation workflows requesting raw records bypass junk filtering
       if (includeJunk) {
         return true;
       }
@@ -669,7 +708,7 @@ const filterAndSortNews = (items: NewsItem[], includeFuture: boolean, now: numbe
       // Junk filtering
       const titleLower = (item.title || "").toLowerCase();
       const excerptLower = (item.excerpt || "").toLowerCase();
-      const contentLower = (item.fullContent || "").toLowerCase();
+      const contentLower = (item.fullContent || item.content || "").toLowerCase();
 
       if (titleLower.includes("raw data") || titleLower.includes("curation failed") || titleLower.includes("dictionary.com") || titleLower.includes("definition & meaning")) {
         return false;
@@ -718,7 +757,7 @@ export const archiveNewsItems = async (items: NewsItem[], defaultLiveStatus: boo
     if (!item || !item.title) return false;
     const titleLower = (item.title || "").toLowerCase();
     const excerptLower = (item.excerpt || "").toLowerCase();
-    const contentLower = (item.fullContent || "").toLowerCase();
+    const contentLower = (item.fullContent || item.content || "").toLowerCase();
 
     if (titleLower.includes("raw data") || titleLower.includes("curation failed") || titleLower.includes("dictionary.com")) {
       return false;
@@ -815,19 +854,20 @@ export const archiveNewsItems = async (items: NewsItem[], defaultLiveStatus: boo
 export const getPublishedNews = (): NewsItem[] => {
   try {
     const stored = typeof window !== 'undefined' ? localStorage.getItem(NEWS_KEY) : null;
-    return stored ? JSON.parse(stored) : [];
+    const parsed = stored ? JSON.parse(stored) : [];
+    return Array.isArray(parsed) ? parsed.map(item => normalizeNewsRecord(item)) : [];
   } catch (e) {
     return [];
   }
 };
 
 export const publishNewsUpdate = async (news: Omit<NewsItem, 'id'>) => {
+  const normalizedCategory = normalizeNewsCategory(news.category, news.title);
   const slug = news.slug || slugify(news.title);
   const todayStr = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "Africa/Lagos" });
-  let finalDate = news.date ? news.date.trim() : "";
-  if (!finalDate || finalDate.includes("[") || finalDate.includes("]") || finalDate.includes("Insert") || toMs(finalDate) === 0) {
-    finalDate = todayStr;
-  }
+  const parsedIncomingDate = normalizeNewsDate(news.date ?? news.publishDate ?? news.publishedAt);
+  const finalDate = parsedIncomingDate.isValid ? parsedIncomingDate.displayDate : todayStr;
+  const preparedNews = { ...news, category: normalizedCategory };
 
   let publishedId: string | null = null;
 
@@ -835,7 +875,7 @@ export const publishNewsUpdate = async (news: Omit<NewsItem, 'id'>) => {
     const headers = await getAuthHeaders();
     const response = await axios.post(getApiUrl('/api/admin/news/action'), {
       action: 'publish',
-      news
+      news: preparedNews
     }, { headers });
     if (response.data && response.data.success) {
       publishedId = response.data.id;
@@ -844,14 +884,16 @@ export const publishNewsUpdate = async (news: Omit<NewsItem, 'id'>) => {
     console.warn("publishNewsUpdate: Backend admin API call failed, falling back to direct client write:", err);
   }
 
+  const resolvedIsLive = typeof news.isLive === 'boolean' ? news.isLive : true;
+
   if (!publishedId && db) {
     try {
       const docRef = await addDoc(collection(db, "news"), {
-        ...news,
+        ...preparedNews,
         views: 0,
         date: finalDate,
         slug,
-        isLive: true,
+        isLive: resolvedIsLive,
         createdAt: Timestamp.now(),
         updatedAt: Timestamp.now()
       });
@@ -865,21 +907,22 @@ export const publishNewsUpdate = async (news: Omit<NewsItem, 'id'>) => {
     publishedId = Date.now().toString();
   }
 
-  const publishedItem: NewsItem = {
-    ...news,
+  const publishedItem: NewsItem = normalizeNewsRecord({
+    ...preparedNews,
     id: publishedId,
     date: finalDate,
     slug,
-    isLive: true,
+    isLive: resolvedIsLive,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
-  };
+  }, { fallbackId: publishedId, defaultIsLive: true });
 
   try {
     const current = getPublishedNews();
     const updated = [publishedItem, ...current.filter(n => n.id !== publishedId && n.slug !== slug)];
     localStorage.setItem(NEWS_KEY, stringify(updated));
-    localStorage.setItem('campusai_cached_news', stringify(updated.slice(0, 30)));
+    const publicCache = updated.filter(item => isNewsArticlePubliclyVisible(item)).slice(0, 30);
+    localStorage.setItem('campusai_cached_news', stringify(publicCache));
   } catch (e) {}
 
   clearNewsCache();
@@ -950,27 +993,21 @@ export const purgeAllNews = async () => {
 };
 
 export const updateNewsItem = async (id: string, updates: Partial<NewsItem>) => {
+  const normalizedUpdates: Partial<NewsItem> = updates.category !== undefined
+    ? {
+        ...updates,
+        category: normalizeNewsCategory(updates.category, { title: updates.title, inferFromTitle: false }) as UniversityCategory,
+      }
+    : updates;
+
   const syncLocal = () => {
     clearNewsCache();
 
-    // 1. Update in-memory MOCK_NEWS array
-    for (let i = 0; i < MOCK_NEWS.length; i++) {
-      if (MOCK_NEWS[i].id === id || MOCK_NEWS[i].slug === id) {
-        MOCK_NEWS[i] = { ...MOCK_NEWS[i], ...updates };
-      }
-    }
-
-    // 2. Update localStorage published news
+    // Update localStorage published news
     const current = getPublishedNews();
     if (current && current.length > 0) {
-      const updated = current.map(n => (n.id === id || n.slug === id) ? { ...n, ...updates } : n);
+      const updated = current.map(n => (n.id === id || n.slug === id) ? { ...n, ...normalizedUpdates } : n);
       localStorage.setItem(NEWS_KEY, stringify(updated));
-    } else {
-      // If local storage was empty, save this item into local storage
-      const existingItem = MOCK_NEWS.find(n => n.id === id || n.slug === id);
-      if (existingItem) {
-        localStorage.setItem(NEWS_KEY, stringify([{ ...existingItem, ...updates }]));
-      }
     }
   };
 
@@ -979,7 +1016,7 @@ export const updateNewsItem = async (id: string, updates: Partial<NewsItem>) => 
     const response = await axios.post(getApiUrl('/api/admin/news/action'), {
       action: 'update',
       id,
-      updates
+      updates: normalizedUpdates
     }, { headers });
     if (response.data && response.data.success) {
       syncLocal();
@@ -996,7 +1033,7 @@ export const updateNewsItem = async (id: string, updates: Partial<NewsItem>) => 
 
   try {
     const newsRef = doc(db, "news", id);
-    await setDoc(newsRef, { ...updates, updatedAt: Timestamp.now() }, { merge: true });
+    await setDoc(newsRef, { ...normalizedUpdates, updatedAt: Timestamp.now() }, { merge: true });
     syncLocal();
   } catch (e) {
     console.warn(`Direct update failed for ID ${id}, trying slug-based update...`, e);
@@ -1005,7 +1042,7 @@ export const updateNewsItem = async (id: string, updates: Partial<NewsItem>) => 
       const q = query(newsCollectionRef, where("slug", "==", id), limit(1));
       const querySnapshot = await getDocs(q);
       if (!querySnapshot.empty) {
-        await setDoc(querySnapshot.docs[0].ref, { ...updates, updatedAt: Timestamp.now() }, { merge: true });
+        await setDoc(querySnapshot.docs[0].ref, { ...normalizedUpdates, updatedAt: Timestamp.now() }, { merge: true });
         syncLocal();
       } else {
         syncLocal();

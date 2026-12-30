@@ -13,7 +13,7 @@ export default defineConfig({
     'process.env.VITE_FLUTTERWAVE_PUBLIC_KEY': JSON.stringify(process.env.VITE_FLUTTERWAVE_PUBLIC_KEY),
   },
   optimizeDeps: {
-    include: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-router-dom'],
+    include: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-router-dom'],
   },
   server: {
     proxy: {
@@ -24,6 +24,7 @@ export default defineConfig({
     },
   },
   resolve: {
+    dedupe: ['react', 'react-dom'],
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },

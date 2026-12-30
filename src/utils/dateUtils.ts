@@ -1,25 +1,12 @@
 import { NewsItem } from '../types';
+import { normalizeNewsDate } from './newsNormalization';
 
 /**
  * Normalizes any timestamp representation (Firestore Timestamp, Date, ISO string, epoch number, {seconds})
  * into milliseconds since Unix epoch. Returns 0 on failure.
  */
 export const normalizeToMs = (val: any): number => {
-  if (!val) return 0;
-  if (typeof val?.toMillis === 'function') return val.toMillis();
-  if (typeof val?.toDate === 'function') return val.toDate().getTime();
-  if (typeof val === 'object') {
-    if ('seconds' in val && typeof val.seconds === 'number') return val.seconds * 1000;
-    if ('_seconds' in val && typeof val._seconds === 'number') return val._seconds * 1000;
-  }
-  if (typeof val === 'number') return isNaN(val) ? 0 : val;
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (!trimmed || trimmed.includes('[') || trimmed.includes(']')) return 0;
-    const parsed = new Date(trimmed).getTime();
-    return isNaN(parsed) ? 0 : parsed;
-  }
-  return 0;
+  return normalizeNewsDate(val).timestampMs;
 };
 
 /**
@@ -42,12 +29,12 @@ export const getNewsItemTimestampMs = (item: NewsItem | null | undefined, now: n
     return archivedMs;
   }
 
-  // 3. Check publication date string
-  const dateStr = item.date ? item.date.trim() : '';
-  const isBracketed = dateStr.includes('[') || dateStr.includes(']');
-  const pubDateMs = (!isBracketed && dateStr) ? normalizeToMs(dateStr) : 0;
-  if (pubDateMs > 0 && pubDateMs <= maxAllowed) {
-    return pubDateMs;
+  // 3. Check publication date fields (date, publishDate, publishedAt)
+  for (const candidate of [item.date, item.publishDate, item.publishedAt]) {
+    const pubDateMs = normalizeToMs(candidate);
+    if (pubDateMs > 0 && pubDateMs <= maxAllowed) {
+      return pubDateMs;
+    }
   }
 
   // 4. Check updatedAt

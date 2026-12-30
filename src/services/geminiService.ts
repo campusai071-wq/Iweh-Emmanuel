@@ -1,6 +1,7 @@
 import { generateContent } from "./aiService";
 import { findMatchingSchoolRelease } from "../data/postUtmeData";
 import { getAuthHeaders } from "../lib/authHeaders";
+import { NEWS_CATEGORIES, normalizeNewsRecord } from "../utils/newsNormalization";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
 
@@ -643,6 +644,8 @@ STRICT VERIFICATION GUIDELINES:
    ### 🔗 Follow CampusAI
    * WhatsApp: [Join Channel](https://whatsapp.com/channel/0029VajWj0D7jZnl0I3hF32o)
 
+STRICT CATEGORY LIST: ${NEWS_CATEGORIES.map(c => `"${c}"`).join(', ')}.
+
 Return ONLY a valid JSON object matching this schema:
 { "news": [ { "id": "string", "title": "string", "category": "string", "date": "string", "excerpt": "string", "fullContent": "string", "sourceUrl": "string" } ] }`;
 
@@ -666,7 +669,7 @@ Return ONLY a valid JSON object matching this schema:
         const data = safeJsonParse(rawText, { news: [] });
         return (data.news || []).map((item: any) => {
           const slug = item.slug || slugify(item.title);
-          return { ...item, slug, id: item.id || `news-${slug}` };
+          return normalizeNewsRecord({ ...item, slug, id: item.id || `news-${slug}` }, { fallbackId: `news-${slug}` });
         });
       }
       throw apiError;
@@ -775,7 +778,7 @@ export const smartSearchAndVerifyNews = async (userQuery: string): Promise<Smart
            "reason": "string",
            "article": {
              "title": "string",
-             "category": "Federal" | "State" | "Private" | "JAMB" | "Polytechnic" | "COE" | "National" | "Jobs" | "Scholarships" | "NYSC",
+             "category": ${NEWS_CATEGORIES.map(c => `"${c}"`).join(' | ')},
              "date": "string",
              "excerpt": "string",
              "fullContent": "string",
@@ -800,7 +803,10 @@ export const smartSearchAndVerifyNews = async (userQuery: string): Promise<Smart
       const slug = slugify(parsed.article.title);
       const dateSlug = parsed.article.date ? slugify(parsed.article.date) : '';
       // New smart searched news should be pending approval by default
-      parsed.article = { ...parsed.article, id: `smart-news-${slug}${dateSlug ? '-' + dateSlug : ''}`, slug, isLive: false, isImportant: false };
+      parsed.article = normalizeNewsRecord(
+        { ...parsed.article, id: `smart-news-${slug}${dateSlug ? '-' + dateSlug : ''}`, slug, isLive: false, isImportant: false },
+        { fallbackId: `smart-news-${slug}${dateSlug ? '-' + dateSlug : ''}`, defaultIsLive: false }
+      );
     }
     return parsed;
   } catch (e: any) {

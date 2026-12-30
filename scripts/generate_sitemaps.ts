@@ -3,46 +3,21 @@ import fs from 'fs';
 import path from 'path';
 import { db } from '../src/services/firebaseConfig';
 import { collection, getDocs, limit, query } from 'firebase/firestore';
-import { MOCK_NEWS } from '../src/constants';
 import { UNIVERSITIES_DB } from '../src/data/universityData';
+import {
+  evaluateNewsPublicationTiming,
+  isNewsArticlePubliclyVisible,
+  normalizeNewsDate,
+  normalizeNewsRecord
+} from '../src/utils/newsNormalization';
 
 const BASE_DOMAIN = 'https://campusai.com.ng';
 const TWO_DAYS_MS = 48 * 60 * 60 * 1000;
 
 export function parseDateToIso(val: any): { isoDate: string; dateOnly: string; timestampMs: number } {
-  if (!val) {
-    const d = new Date();
-    return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-  }
-  if (typeof val.toDate === 'function') {
-    const d = val.toDate();
-    if (!isNaN(d.getTime())) {
-      return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-    }
-  }
-  if (typeof val.toMillis === 'function') {
-    const d = new Date(val.toMillis());
-    if (!isNaN(d.getTime())) {
-      return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-    }
-  }
-  if (typeof val === 'object') {
-    const sec = val.seconds ?? val._seconds;
-    if (typeof sec === 'number') {
-      const d = new Date(sec * 1000);
-      if (!isNaN(d.getTime())) {
-        return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-      }
-    }
-  }
-  if (typeof val === 'number') {
-    const d = new Date(val);
-    if (!isNaN(d.getTime())) {
-      return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-    }
-  }
-  if (typeof val === 'string' && val.trim()) {
-    const d = new Date(val.trim());
+  const parsed = normalizeNewsDate(val);
+  if (parsed.isValid && parsed.timestampMs > 0) {
+    const d = new Date(parsed.timestampMs);
     if (!isNaN(d.getTime())) {
       return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
     }
@@ -106,53 +81,71 @@ export const STATIC_INDEXABLE_PAGES: Array<[string, string, string]> = [
   ['/cookie-policy', '0.40', 'monthly']
 ];
 
-export async function fetchAllNewsArticles(): Promise<any[]> {
+export async function fetchAllNewsArticles(nowMs: number = Date.now()): Promise<any[]> {
   const articlesMap = new Map<string, any>();
 
-  // 1. Fetch from Firestore
+  // Fetch published articles strictly from Firestore (no MOCK_NEWS fallback)
   try {
     const q = query(collection(db, 'news'), limit(5000));
     const snap = await getDocs(q);
     snap.forEach(d => {
       const data = d.data();
-      const slug = (data.slug || d.id || '').toString().trim();
-      const title = (data.title || data.headline || '').toString().trim();
-      if (!slug || !title) return;
-      articlesMap.set(slug, { id: d.id, slug, title, ...data });
+      const rawSlug = (data.slug || d.id || '').toString().trim();
+      const rawTitle = (data.title || data.headline || '').toString().trim();
+      if (!rawSlug || !rawTitle) return;
+
+      const normalized = normalizeNewsRecord(
+        { id: d.id, slug: rawSlug, title: rawTitle, ...data },
+        { fallbackId: d.id, defaultIsLive: true }
+      );
+      if (!isNewsArticlePubliclyVisible(normalized, nowMs)) return;
+
+      const timing = evaluateNewsPublicationTiming(normalized, nowMs);
+      const updatedDate = normalizeNewsDate((data as any).updatedAt);
+      const pubTimestampMs = timing.effectiveTimestampMs || normalized.dateMs || (updatedDate.isValid ? updatedDate.timestampMs : 0);
+      if (!pubTimestampMs || pubTimestampMs <= 0) return;
+
+      const pubDateObj = new Date(pubTimestampMs);
+      if (isNaN(pubDateObj.getTime())) return;
+
+      const lastmodMs = updatedDate.isValid && updatedDate.timestampMs >= pubTimestampMs && updatedDate.timestampMs <= nowMs
+        ? updatedDate.timestampMs
+        : pubTimestampMs;
+      const lastmodObj = new Date(lastmodMs);
+
+      articlesMap.set(normalized.slug || d.id, {
+        ...normalized,
+        dateInfo: {
+          isoDate: pubDateObj.toISOString(),
+          dateOnly: pubDateObj.toISOString().split('T')[0],
+          lastmodDateOnly: (!isNaN(lastmodObj.getTime()) ? lastmodObj : pubDateObj).toISOString().split('T')[0],
+          timestampMs: pubTimestampMs
+        }
+      });
     });
-    console.log(`[Sitemaps] Loaded ${articlesMap.size} articles from Firestore.`);
+    console.log(`[Sitemaps] Loaded ${articlesMap.size} public articles from Firestore.`);
   } catch (err) {
     console.warn('[Sitemaps] Warning fetching Firestore articles:', err);
   }
 
-  // 2. Include seed MOCK_NEWS
-  if (Array.isArray(MOCK_NEWS)) {
-    MOCK_NEWS.forEach(m => {
-      const slug = (m.slug || m.id || '').toString().trim();
-      const title = (m.title || '').toString().trim();
-      if (!slug || !title) return;
-      if (!articlesMap.has(slug)) {
-        articlesMap.set(slug, { ...m, slug, title });
-      }
-    });
-  }
-
-  const articles: any[] = [];
-  for (const item of articlesMap.values()) {
-    const dateVal = item.updatedAt || item.createdAt || item.publishDate || item.date;
-    const dateInfo = parseDateToIso(dateVal);
-    articles.push({
-      ...item,
-      dateInfo
-    });
-  }
-
-  // Sort by freshest timestamp
+  const articles = Array.from(articlesMap.values());
   articles.sort((a, b) => b.dateInfo.timestampMs - a.dateInfo.timestampMs);
   return articles;
 }
 
-export function buildGeneralSitemapXml(articles: any[]): string {
+function isArticleVisibleForSitemap(article: any, referenceTimeMs: number): boolean {
+  if (!article || !article.slug) return false;
+  if (
+    article.status !== undefined ||
+    article.isLive !== undefined ||
+    article.publishAt !== undefined
+  ) {
+    return isNewsArticlePubliclyVisible(article, referenceTimeMs);
+  }
+  return true;
+}
+
+export function buildGeneralSitemapXml(articles: any[], referenceTimeMs: number = Date.now()): string {
   const todayStr = new Date().toISOString().split('T')[0];
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">`;
 
@@ -196,9 +189,9 @@ export function buildGeneralSitemapXml(articles: any[]): string {
 
   // 4. All Valid Published News Articles
   articles.forEach(a => {
+    if (!isArticleVisibleForSitemap(a, referenceTimeMs)) return;
     const slug = a.slug;
-    if (!slug) return;
-    const lastmod = a.dateInfo.dateOnly || todayStr;
+    const lastmod = a.dateInfo?.lastmodDateOnly || a.dateInfo?.dateOnly || todayStr;
     addUrl(`/news/${encodeURI(slug)}`, lastmod, 'weekly', '0.80');
   });
 
@@ -210,17 +203,22 @@ export function buildNewsSitemapXml(articles: any[], referenceTimeMs: number = D
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"\n        xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">`;
 
   const addedUrls = new Set<string>();
+  const publicArticles = articles.filter(a => isArticleVisibleForSitemap(a, referenceTimeMs));
 
   // Filter: Articles published or updated in the last 48 hours (Google News requirement)
-  let eligibleArticles = articles.filter(a => {
-    const age = referenceTimeMs - a.dateInfo.timestampMs;
-    // Within last 48 hours and not in the future by > 24 hours
-    return age >= -86400000 && age <= TWO_DAYS_MS;
+  let eligibleArticles = publicArticles.filter(a => {
+    const ts = Number(a.dateInfo?.timestampMs || 0);
+    if (!ts) return false;
+    const age = referenceTimeMs - ts;
+    // Within last 48 hours and not in the future
+    return age >= 0 && age <= TWO_DAYS_MS;
   });
 
-  // If fewer than 10 articles in the last 48 hours, fall back to the freshest 15 articles to ensure feed vitality
-  if (eligibleArticles.length < 10 && articles.length > 0) {
-    eligibleArticles = articles.slice(0, 15);
+  // If fewer than 10 articles in the last 48 hours, fall back to the freshest 15 public articles to ensure feed vitality
+  if (eligibleArticles.length < 10 && publicArticles.length > 0) {
+    eligibleArticles = publicArticles
+      .filter(a => Number(a.dateInfo?.timestampMs || 0) <= referenceTimeMs)
+      .slice(0, 15);
   }
 
   eligibleArticles.forEach(a => {

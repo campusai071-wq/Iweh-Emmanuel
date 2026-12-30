@@ -33,7 +33,7 @@ import {
   AdminTimestamp,
   type VerifiedCaller,
 } from "./firebaseAdmin.js";
-import { injectSEO as seoInject, clearSeoCache } from "./seo.js";
+import { injectSEO as seoInject, injectSEOWithStatus, clearSeoCache, type SeoInjectionResult } from "./seo.js";
 import { handleOgImageRequest, generateOgImageSvg } from "./ogImage.js";
 import { R2ConfigurationError, runR2SmokeTest } from "./r2.js";
 import {
@@ -55,15 +55,32 @@ import {
   listResearchDocuments,
   loadCanonicalInstitutions,
   negotiateDocumentAccess,
+  ResearchVaultError,
   restoreResearchDocument,
   sendResearchVaultError,
   softDeleteResearchDocument,
   updateResearchDocumentMetadata,
   updateResearchDocumentVerification,
 } from "./researchDocuments.js";
+import {
+  checkResearchVaultInventory,
+  getDocumentExtractionStatus,
+  getHistoricalKnowledgeBaseSummary,
+  processDocumentEvidenceForVault,
+  runHistoricalStrategistReasoning,
+  searchHistoricalEvidenceKnowledgeBase,
+} from "./historicalIntelligence.js";
 import { handleArticleImageRequest, clearArticleImageCache } from "./articleImage.js";
 import universityData from "../src/data/universities.js";
-import { MOCK_NEWS } from "../src/constants.js";
+import {
+  NEWS_CATEGORIES,
+  NON_PUBLIC_NEWS_STATUSES,
+  evaluateNewsPublicationTiming,
+  isNewsArticlePubliclyVisible,
+  normalizeNewsCategory,
+  normalizeNewsDate,
+  normalizeNewsRecord,
+} from "../src/utils/newsNormalization.js";
 import { savePdfToVault, getPdfFromVault, generateOrRecoverStudyPdf } from "./pdfVault.js";
 import { fileURLToPath } from "url";
 
@@ -1325,6 +1342,74 @@ const buildResearchVaultDeps = () => ({
   storage: createR2VaultStorageAdapter(),
 });
 
+const buildHistoricalIntelligenceDeps = () => ({
+  ...buildResearchVaultDeps(),
+  aiCaller: (opts: {
+    systemInstruction?: string;
+    messages: { role: "user" | "assistant"; content: string }[];
+    jsonMode?: boolean;
+    maxTokens?: number;
+    geminiModel?: string;
+    label?: string;
+    disableExternalTools?: boolean;
+    isolatedHistoricalMode?: boolean;
+  }) => callAIWithFallback(opts),
+});
+
+function isExplicitHistoricalMode(value: unknown): boolean {
+  return value === true || (typeof value === "string" && value.trim().toLowerCase() === "true");
+}
+
+function hasForbiddenExternalToolRequest(payload: any): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const checks = [payload, payload.params, payload.params?.config, payload.config];
+  for (const obj of checks) {
+    if (!obj || typeof obj !== "object") continue;
+    if (Array.isArray(obj.tools) && obj.tools.length > 0) return true;
+    if (obj.googleSearch || obj.webSearch || obj.useGrounding || obj.grounding === true || obj.enableWebSearch === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractStrictHistoricalFilters(rawFilters: any): Record<string, any> {
+  if (!rawFilters || typeof rawFilters !== "object") return {};
+  if (rawFilters.strictHistoricalDate === false || (typeof rawFilters.strictHistoricalDate === "string" && rawFilters.strictHistoricalDate.trim().toLowerCase() === "false")) {
+    throw new ResearchVaultError(
+      400,
+      "STRICT_HISTORICAL_DATE_REQUIRED",
+      "Strict historical date filtering cannot be disabled in historical mode."
+    );
+  }
+  if (rawFilters.strictHistoricalDate !== undefined && typeof rawFilters.strictHistoricalDate !== "boolean") {
+    throw new ResearchVaultError(
+      400,
+      "INVALID_DATE_FILTER",
+      "strictHistoricalDate must be a boolean when provided."
+    );
+  }
+
+  let simulationDate: string | undefined;
+  if (rawFilters.simulationDate !== undefined && rawFilters.simulationDate !== null) {
+    if (typeof rawFilters.simulationDate !== "string" || !rawFilters.simulationDate.trim()) {
+      throw new ResearchVaultError(
+        400,
+        "INVALID_DATE_FILTER",
+        "simulationDate must be a valid non-empty ISO date (YYYY-MM-DD) or ISO-8601 timestamp."
+      );
+    }
+    simulationDate = rawFilters.simulationDate.trim();
+  }
+
+  return {
+    ...rawFilters,
+    ...(simulationDate !== undefined ? { simulationDate, strictHistoricalDate: true } : {}),
+  };
+}
+
+const RESEARCH_DOC_ID_PATTERN = /^[A-Za-z0-9_-]{3,128}$/;
+
 app.get("/api/admin/research/documents/meta/registry", requireAdminAuth as any, async (_req: any, res: any) => {
   try {
     const db = requireAdminDb();
@@ -1527,6 +1612,285 @@ app.post("/api/admin/research/documents/:documentId/purge", requireAdminAuth as 
   }
 });
 
+// ─── Stage 2: Historical Evidence Extraction & Read-Only Inventory (Admin-Only) ─
+
+app.get("/api/admin/research/documents/meta/inventory", requireAdminAuth as any, async (_req: any, res: any) => {
+  try {
+    const report = await checkResearchVaultInventory(buildResearchVaultDeps());
+    return res.status(200).json({ success: true, ...report });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.post("/api/admin/research/documents/:documentId/extract-evidence", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const documentId = String(req.params.documentId || "").trim();
+    if (!RESEARCH_DOC_ID_PATTERN.test(documentId)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_DOCUMENT_ID",
+        error: "Invalid research document ID format.",
+      });
+    }
+
+    const rawVersion = req.body?.version;
+    const version =
+      rawVersion !== undefined && rawVersion !== null && rawVersion !== ""
+        ? Number(rawVersion)
+        : undefined;
+    if (version !== undefined && (!Number.isInteger(version) || version < 1)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_VERSION",
+        error: "version must be a positive integer.",
+      });
+    }
+
+    const forceRetry = req.body?.forceRetry === true;
+    const result = await processDocumentEvidenceForVault(
+      documentId,
+      req.authUser,
+      buildHistoricalIntelligenceDeps(),
+      { ...(version !== undefined ? { version } : {}), forceRetry }
+    );
+
+    const httpStatus =
+      result.status === "DUPLICATE_IN_PROGRESS"
+        ? 409
+        : result.status === "FAILED" || result.status === "NEEDS_OCR"
+          ? 422
+          : 200;
+
+    return res.status(httpStatus).json(result);
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.get("/api/admin/research/documents/:documentId/extraction-status", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const documentId = String(req.params.documentId || "").trim();
+    if (!RESEARCH_DOC_ID_PATTERN.test(documentId)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_DOCUMENT_ID",
+        error: "Invalid research document ID format.",
+      });
+    }
+
+    const includePages = req.query?.includePages === "true";
+    const includeEvidence = req.query?.includeEvidence !== "false";
+    const rawVersion = req.query?.version;
+    const version = rawVersion !== undefined && rawVersion !== "" ? Number(rawVersion) : undefined;
+    if (version !== undefined && (!Number.isInteger(version) || version < 1)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_VERSION",
+        error: "version query parameter must be a positive integer.",
+      });
+    }
+
+    const status = await getDocumentExtractionStatus(documentId, buildResearchVaultDeps(), {
+      includePages,
+      includeEvidence,
+      ...(version !== undefined ? { version } : {}),
+    });
+    return res.status(200).json({ success: true, ...status });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.get("/api/admin/research/evidence/summary", requireAdminAuth as any, async (_req: any, res: any) => {
+  try {
+    const summary = await getHistoricalKnowledgeBaseSummary(buildResearchVaultDeps());
+    return res.status(200).json({ success: true, ...summary });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+app.get("/api/admin/research/evidence", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const documentId = req.query?.documentId ? String(req.query.documentId).trim() : undefined;
+    if (documentId && !RESEARCH_DOC_ID_PATTERN.test(documentId)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_DOCUMENT_ID",
+        error: "Invalid documentId query parameter.",
+      });
+    }
+
+    const rawVersion = req.query?.documentVersion;
+    const documentVersion =
+      rawVersion !== undefined && rawVersion !== "" ? Number(rawVersion) : undefined;
+    if (documentVersion !== undefined && (!Number.isInteger(documentVersion) || documentVersion < 1)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_VERSION",
+        error: "documentVersion query parameter must be a positive integer.",
+      });
+    }
+
+    const rawScope = req.query?.sourceScope ? String(req.query.sourceScope).trim().toUpperCase() : undefined;
+    const allowedScopes = new Set(["NATIONAL_JAMB", "INSTITUTION_SPECIFIC", "MULTI_INSTITUTION"]);
+    if (rawScope && !allowedScopes.has(rawScope)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_SOURCE_SCOPE",
+        error: "sourceScope must be NATIONAL_JAMB, INSTITUTION_SPECIFIC, or MULTI_INSTITUTION.",
+      });
+    }
+
+    const rawStatus = req.query?.verificationStatus
+      ? String(req.query.verificationStatus)
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+    const strictHistoricalDate =
+      req.query?.strictHistoricalDate === "true"
+        ? true
+        : req.query?.strictHistoricalDate === "false"
+          ? false
+          : undefined;
+
+    const limit = Math.max(1, Math.min(100, Number(req.query?.limit) || 30));
+    const result = await searchHistoricalEvidenceKnowledgeBase(
+      {
+        documentId,
+        ...(documentVersion !== undefined ? { documentVersion } : {}),
+        institutionId: req.query?.institutionId ? String(req.query.institutionId).trim() : undefined,
+        academicSession: req.query?.academicSession ? String(req.query.academicSession).trim() : undefined,
+        departmentName: req.query?.departmentName ? String(req.query.departmentName).trim() : undefined,
+        evidenceCategory: req.query?.evidenceCategory ? String(req.query.evidenceCategory).trim() : undefined,
+        ...(rawStatus && rawStatus.length > 0 ? { verificationStatus: rawStatus as any } : {}),
+        sourceScope: rawScope as any,
+        simulationDate: req.query?.simulationDate ? String(req.query.simulationDate).trim() : undefined,
+        publishedFrom: req.query?.publishedFrom ? String(req.query.publishedFrom).trim() : undefined,
+        publishedTo: req.query?.publishedTo ? String(req.query.publishedTo).trim() : undefined,
+        ...(strictHistoricalDate !== undefined ? { strictHistoricalDate } : {}),
+        includeNationalContext: req.query?.includeNationalContext === "true",
+        queryText: req.query?.queryText ? String(req.query.queryText).trim() : undefined,
+        limit,
+      },
+      buildResearchVaultDeps()
+    );
+    return res.status(200).json({
+      success: true,
+      count: result.evidence.length,
+      ...result,
+    });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
+// ─── Stage 4: Historical AI Admission Strategist (Admin-Only, Isolated) ────────
+
+app.post("/api/admin/research/strategist/query", requireAdminAuth as any, async (req: any, res: any) => {
+  try {
+    const body = req.body || {};
+    if (body.historicalMode !== undefined && body.historicalMode !== true) {
+      return res.status(400).json({
+        success: false,
+        code: "HISTORICAL_MODE_REQUIRED",
+        error: "historicalMode must be true for the historical strategist endpoint.",
+      });
+    }
+
+    if (hasForbiddenExternalToolRequest(body)) {
+      return res.status(400).json({
+        success: false,
+        code: "EXTERNAL_TOOLS_FORBIDDEN_IN_HISTORICAL_MODE",
+        error: "Live web search, grounding, and external tools are forbidden in historical mode.",
+      });
+    }
+
+    const rawFilters = body.filters && typeof body.filters === "object" ? body.filters : body;
+    const strictFilters = extractStrictHistoricalFilters(rawFilters);
+    const documentId = strictFilters.documentId ? String(strictFilters.documentId).trim() : undefined;
+    if (documentId && !RESEARCH_DOC_ID_PATTERN.test(documentId)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_DOCUMENT_ID",
+        error: "Invalid documentId filter.",
+      });
+    }
+
+    const rawVersion = strictFilters.documentVersion;
+    const documentVersion =
+      rawVersion !== undefined && rawVersion !== null && rawVersion !== ""
+        ? Number(rawVersion)
+        : undefined;
+    if (documentVersion !== undefined && (!Number.isInteger(documentVersion) || documentVersion < 1)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_VERSION",
+        error: "documentVersion must be a positive integer.",
+      });
+    }
+
+    const rawScope = strictFilters.sourceScope ? String(strictFilters.sourceScope).trim().toUpperCase() : undefined;
+    const allowedScopes = new Set(["NATIONAL_JAMB", "INSTITUTION_SPECIFIC", "MULTI_INSTITUTION"]);
+    if (rawScope && !allowedScopes.has(rawScope)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_SOURCE_SCOPE",
+        error: "sourceScope must be NATIONAL_JAMB, INSTITUTION_SPECIFIC, or MULTI_INSTITUTION.",
+      });
+    }
+
+    const rawStatus = Array.isArray(strictFilters.verificationStatus)
+      ? strictFilters.verificationStatus.map((s: any) => String(s).trim()).filter(Boolean)
+      : strictFilters.verificationStatus
+        ? String(strictFilters.verificationStatus)
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+
+    // Stage 4.1: Intentionally do NOT forward caller systemInstruction or ordinary chat
+    // history into isolated historical reasoning.
+    const result = await runHistoricalStrategistReasoning(
+      {
+        question: String(body.question || body.prompt || ""),
+        historicalMode: true,
+        filters: {
+          documentId,
+          ...(documentVersion !== undefined ? { documentVersion } : {}),
+          institutionId: strictFilters.institutionId ? String(strictFilters.institutionId).trim() : undefined,
+          academicSession: strictFilters.academicSession ? String(strictFilters.academicSession).trim() : undefined,
+          departmentName: strictFilters.departmentName ? String(strictFilters.departmentName).trim() : undefined,
+          evidenceCategory: strictFilters.evidenceCategory ? String(strictFilters.evidenceCategory).trim() : undefined,
+          ...(rawStatus && rawStatus.length > 0 ? { verificationStatus: rawStatus as any } : {}),
+          sourceScope: rawScope as any,
+          simulationDate: strictFilters.simulationDate,
+          publishedFrom: strictFilters.publishedFrom ? String(strictFilters.publishedFrom).trim() : undefined,
+          publishedTo: strictFilters.publishedTo ? String(strictFilters.publishedTo).trim() : undefined,
+          ...(strictFilters.simulationDate !== undefined ? { strictHistoricalDate: true } : {}),
+          includeNationalContext: strictFilters.includeNationalContext === true,
+          queryText: strictFilters.queryText ? String(strictFilters.queryText).trim() : undefined,
+          limit: strictFilters.limit !== undefined ? Number(strictFilters.limit) : undefined,
+        },
+      },
+      buildHistoricalIntelligenceDeps()
+    );
+
+    return res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+    return sendResearchVaultError(res, err);
+  }
+});
+
 app.all("/api/health", (req, res) => {
   console.log(`[API Health] ${req.method} request received`);
   res.json({
@@ -1682,7 +2046,8 @@ app.post(["/api/proxy-firestore", "/api/fstore-query"], async (req: any, res: an
 
     console.log(`[Proxy] Fetching collection: ${collectionName}, Order: ${orderByField}, Limit: ${limitCount}, Filter: ${whereField} ${whereOperator} ${whereValue}, StartAfter: ${startAfterValue}`);
 
-    const safeLimit = Math.min(Number(limitCount) || 30, 100);
+    const maxLimit = !orderByField && collectionName === "news" ? 5000 : 100;
+    const safeLimit = Math.min(Math.max(1, Number(limitCount) || 30), maxLimit);
     const adb = getAdminDb();
     let data: any[] = [];
 
@@ -3459,16 +3824,7 @@ app.all(["/api/ibass/institution/programmes/:id", "/api/ibass/programmes/:id"], 
 });
 
 function toMs(val: any): number {
-  if (!val) return 0;
-  if (typeof val?.toMillis === 'function') return val.toMillis();
-  if (typeof val?.toDate === 'function') return val.toDate().getTime();
-  if (typeof val === 'object') {
-    if ('seconds' in val) return val.seconds * 1000;
-    if ('_seconds' in val) return val._seconds * 1000;
-  }
-  if (typeof val === 'number') return val;
-  const t = new Date(val).getTime();
-  return isNaN(t) ? 0 : t;
+  return normalizeNewsDate(val).timestampMs;
 }
 
 function slugify(text: string): string {
@@ -3521,18 +3877,29 @@ app.post("/api/admin/news/action", requireAdminAuth as any, async (req: any, res
       clearSeoCache(slug);
       clearArticleImageCache(slug);
       const todayStr = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "Africa/Lagos" });
-      let finalDate = news.date ? news.date.trim() : "";
-      if (!finalDate || finalDate.includes("[") || finalDate.includes("]") || finalDate.includes("Insert") || toMs(finalDate) === 0) {
-        finalDate = todayStr;
-      }
+      const parsedIncomingDate = normalizeNewsDate(news.date ?? news.publishDate ?? news.publishedAt);
+      const finalDate = parsedIncomingDate.isValid ? parsedIncomingDate.displayDate : todayStr;
+      const preparedCategory = normalizeNewsCategory(news.category, news.title);
+      const normalizedBody = news.fullContent || news.content || news.body || "";
 
+      const resolvedIsLive = typeof news.isLive === "boolean" ? news.isLive : true;
+      const rawStatus = typeof news.status === "string" ? news.status.trim() : "";
+      const rawStatusLower = rawStatus.toLowerCase();
+      const resolvedStatus = resolvedIsLive
+        ? (rawStatusLower === "scheduled"
+            ? "scheduled"
+            : (!rawStatus || NON_PUBLIC_NEWS_STATUSES.has(rawStatusLower) ? "published" : rawStatus))
+        : (rawStatus || "draft");
       const docRef = newsCollection.doc();
       const newsData = {
         ...news,
         id: docRef.id,
+        category: preparedCategory,
+        ...(normalizedBody && !news.fullContent ? { fullContent: normalizedBody } : {}),
         date: finalDate,
         slug,
-        isLive: true,
+        isLive: resolvedIsLive,
+        status: resolvedStatus,
         createdAt: AdminTimestamp.now(),
         updatedAt: AdminTimestamp.now()
       };
@@ -3560,8 +3927,24 @@ app.post("/api/admin/news/action", requireAdminAuth as any, async (req: any, res
           docSnap = qSnap.docs[0];
         }
       }
+
+      const existingData = docSnap.exists ? (docSnap.data() || {}) : {};
+      const existingStatusLower = typeof existingData.status === "string" ? existingData.status.trim().toLowerCase() : "";
+      const normalizedUpdates: Record<string, any> = updates.category !== undefined
+        ? {
+            ...updates,
+            category: normalizeNewsCategory(updates.category, { title: updates.title, inferFromTitle: false }),
+          }
+        : { ...updates };
+
+      if (normalizedUpdates.isLive === true && normalizedUpdates.status === undefined) {
+        if (!existingStatusLower || NON_PUBLIC_NEWS_STATUSES.has(existingStatusLower)) {
+          normalizedUpdates.status = "published";
+        }
+      }
+
       await targetRef.set({
-        ...updates,
+        ...normalizedUpdates,
         updatedAt: AdminTimestamp.now()
       }, { merge: true });
       console.log(`[Admin API] Successfully updated news doc via Admin SDK: ${targetRef.id}`);
@@ -3888,6 +4271,10 @@ interface AIFallbackOptions {
   geminiModel?: string;
   /** short tag included in logs, e.g. route name / doc id, for traceability */
   label?: string;
+  /** When true, explicitly strips/forbids live web search, grounding, URL context, and external tools. */
+  disableExternalTools?: boolean;
+  /** When true, fails closed on the isolated Gemini SDK path without unisolated third-party fallbacks. */
+  isolatedHistoricalMode?: boolean;
 }
 
 interface AIFallbackResult {
@@ -3895,9 +4282,19 @@ interface AIFallbackResult {
   provider: string;
 }
 
-async function callAIWithFallback(opts: AIFallbackOptions): Promise<AIFallbackResult | null> {
-  const { systemInstruction, messages, jsonMode = false, maxTokens = 3000, geminiModel = 'gemini-flash-latest', label = '' } = opts;
+export async function callAIWithFallback(opts: AIFallbackOptions): Promise<AIFallbackResult | null> {
+  const {
+    systemInstruction,
+    messages,
+    jsonMode = false,
+    maxTokens = 3000,
+    geminiModel = 'gemini-flash-latest',
+    label = '',
+    disableExternalTools = false,
+    isolatedHistoricalMode = false,
+  } = opts;
   const tag = label ? `[AI Fallback:${label}]` : '[AI Fallback]';
+  const forbidTools = disableExternalTools === true || isolatedHistoricalMode === true;
   const startTime = Date.now();
 
   const promptText = messages.map(m => m.content).join('\n') || "Hello";
@@ -3949,6 +4346,12 @@ async function callAIWithFallback(opts: AIFallbackOptions): Promise<AIFallbackRe
           const config: any = {};
           if (systemInstruction) config.systemInstruction = systemInstruction;
           if (jsonMode) config.responseMimeType = "application/json";
+          if (forbidTools) {
+            // Explicitly ensure zero external tools, live web search, or grounding are enabled.
+            delete config.tools;
+            delete config.toolConfig;
+            delete config.googleSearch;
+          }
           const formattedContents = messages.length > 0
             ? messages.map(m => ({
                 role: m.role === 'assistant' ? 'model' : 'user',
@@ -3965,6 +4368,25 @@ async function callAIWithFallback(opts: AIFallbackOptions): Promise<AIFallbackRe
             30000,
             "Gemini AIP timeout"
           );
+
+          if (forbidTools) {
+            const groundingMeta = result?.candidates?.[0]?.groundingMetadata;
+            const hasLiveGrounding = Boolean(
+              groundingMeta &&
+                ((Array.isArray(groundingMeta.webSearchQueries) && groundingMeta.webSearchQueries.length > 0) ||
+                  (Array.isArray(groundingMeta.groundingChunks) && groundingMeta.groundingChunks.length > 0) ||
+                  Boolean(groundingMeta.retrievalMetadata))
+            );
+            if (hasLiveGrounding) {
+              console.error(`${tag} Blocked response carrying live web grounding metadata in isolated mode.`);
+              throw new ResearchVaultError(
+                502,
+                "GROUNDING_NOT_ALLOWED_IN_HISTORICAL_MODE",
+                "AI provider returned live web-grounded output, which is forbidden in isolated historical mode."
+              );
+            }
+          }
+
           text = result.text || result.candidates?.[0]?.content?.parts?.[0]?.text || "";
 
           if (text && !isGibberishResponse(text)) {
@@ -3975,6 +4397,9 @@ async function callAIWithFallback(opts: AIFallbackOptions): Promise<AIFallbackRe
             return { text, provider: 'gemini' };
           }
         } catch (error: any) {
+          if (error instanceof ResearchVaultError) {
+            throw error;
+          }
           const errorMsg = error.message || error.response?.data?.error?.message || String(error);
           const isCapacityOrRateLimit =
             errorMsg.includes('503') ||
@@ -3994,6 +4419,13 @@ async function callAIWithFallback(opts: AIFallbackOptions): Promise<AIFallbackRe
     } else {
       console.warn(`${tag} GEMINI_API_KEY is not set.`);
     }
+  }
+
+  // Stage 4.1: Isolated historical mode must fail closed rather than falling back to
+  // third-party providers or ordinary current-day AI workflows.
+  if (isolatedHistoricalMode) {
+    console.error(`${tag} Isolated historical mode failing closed (Gemini unavailable; third-party fallbacks disabled).`);
+    return null;
   }
 
   // 2. Secondary Engine: Groq (Updated active models)
@@ -5061,6 +5493,56 @@ app.post("/api/gemini", async (req: any, res: any) => {
       return res.status(403).json({ error: "Origin not allowed" });
     }
 
+    // Explicit historicalMode must be authenticated as admin and never fall back
+    // to modern/2026 sovereign boilerplate. Normal student chats bypass this completely.
+    if (
+      isExplicitHistoricalMode(req.body?.historicalMode) ||
+      isExplicitHistoricalMode(params?.historicalMode) ||
+      isExplicitHistoricalMode(params?.config?.historicalMode)
+    ) {
+      return requireAdminAuth(req, res, async () => {
+        try {
+          if (hasForbiddenExternalToolRequest(req.body)) {
+            return res.status(400).json({
+              success: false,
+              code: "EXTERNAL_TOOLS_FORBIDDEN_IN_HISTORICAL_MODE",
+              error: "Live web search, grounding, and external tools are forbidden in historical mode.",
+            });
+          }
+          const rawFilters = req.body?.historicalFilters || params?.historicalFilters || {};
+          const strictFilters = extractStrictHistoricalFilters(rawFilters);
+          const rawQuestion =
+            typeof req.body?.prompt === "string"
+              ? req.body.prompt
+              : typeof params?.contents === "string"
+                ? params.contents
+                : Array.isArray(params?.contents)
+                  ? String(params.contents[params.contents.length - 1]?.parts?.[0]?.text || params.contents[params.contents.length - 1]?.text || "")
+                  : "";
+
+          // Stage 4.1: Intentionally do NOT forward caller systemInstruction or prior
+          // conversation turns into isolated historical reasoning.
+          const result = await runHistoricalStrategistReasoning(
+            {
+              question: rawQuestion,
+              historicalMode: true,
+              filters: strictFilters,
+            },
+            buildHistoricalIntelligenceDeps()
+          );
+          return res.status(200).json({
+            text: result.answer,
+            candidates: [{ content: { parts: [{ text: result.answer }] } }],
+            provider: result.provider,
+            historical: result,
+          });
+        } catch (err: any) {
+          if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+          return sendResearchVaultError(res, err);
+        }
+      });
+    }
+
     let promptText = "";
     const messages: { role: 'user' | 'assistant'; content: string }[] = [];
     let systemInstruction: string | undefined;
@@ -5134,10 +5616,47 @@ app.post("/api/gemini", async (req: any, res: any) => {
 
 app.post("/api/ai/generate", async (req: any, res: any) => {
   try {
-    const { prompt, history = [], systemInstruction } = req.body || {};
+    const { prompt, history = [], systemInstruction, historicalMode, historicalFilters } = req.body || {};
 
     if (!isAllowedOrigin(req)) {
       return res.status(403).json({ error: "Origin not allowed" });
+    }
+
+    // Explicit historicalMode is strictly admin-only and isolated from ordinary student traffic.
+    // Stray historicalFilters without historicalMode === true are ignored below.
+    if (isExplicitHistoricalMode(historicalMode)) {
+      return requireAdminAuth(req, res, async () => {
+        try {
+          if (hasForbiddenExternalToolRequest(req.body)) {
+            return res.status(400).json({
+              success: false,
+              code: "EXTERNAL_TOOLS_FORBIDDEN_IN_HISTORICAL_MODE",
+              error: "Live web search, grounding, and external tools are forbidden in historical mode.",
+            });
+          }
+          const strictFilters = extractStrictHistoricalFilters(
+            historicalFilters && typeof historicalFilters === "object" ? historicalFilters : {}
+          );
+          // Stage 4.1: Intentionally do NOT forward ordinary student systemInstruction or
+          // conversation history into isolated historical reasoning.
+          const result = await runHistoricalStrategistReasoning(
+            {
+              question: typeof prompt === "string" ? prompt : "",
+              historicalMode: true,
+              filters: strictFilters,
+            },
+            buildHistoricalIntelligenceDeps()
+          );
+          return res.status(200).json({
+            text: result.answer,
+            provider: result.provider,
+            historical: result,
+          });
+        } catch (err: any) {
+          if (isAdminUnavailableError(err)) return sendAdminUnavailable(res, err.message);
+          return sendResearchVaultError(res, err);
+        }
+      });
     }
 
     const safeHistory = Array.isArray(history) ? history : [];
@@ -5230,13 +5749,13 @@ ${searchContext || "No search results found."}
 
 Generate a high-quality, comprehensive, and engaging blog post or news update for Nigerian college students (CampusAI style).
 The generated article should contain rich details, clear sub-headings if appropriate, and should be highly readable and complete (at least 200-400 words).
-Ensure you classify it into an appropriate category (National, Institution, ASUU, Scholarship, or Admission).
+Ensure you classify it into one of these exact canonical categories: ${NEWS_CATEGORIES.join(', ')}.
 
 Return the output strictly as a JSON object with this exact shape:
 {
   "title": "An engaging, professional, and catchy headline",
   "fullContent": "The complete post/article written in clean Markdown.",
-  "category": "The selected category (National, Institution, ASUU, Scholarship, or Admission)",
+  "category": "One of: ${NEWS_CATEGORIES.join(', ')}",
   "excerpt": "A short, 1-2 sentence compelling summary of the article."
 }`;
 
@@ -5257,7 +5776,12 @@ Return the output strictly as a JSON object with this exact shape:
     return res.status(502).json({ error: "AI provider responded but content could not be parsed as valid JSON." });
   }
 
-  return res.json({ success: true, post: successPost, sources: urlsUsed, provider: aiResult.provider });
+  const normalizedPost = {
+    ...successPost,
+    category: normalizeNewsCategory(successPost.category, { title: successPost.title, inferFromTitle: true }),
+  };
+
+  return res.json({ success: true, post: normalizedPost, sources: urlsUsed, provider: aiResult.provider });
 });
 
 // AI & HD Graphics Cover Image Generator for News & Articles
@@ -6399,18 +6923,23 @@ Only output the JSON object or NO_UPDATES, no other text.`;
       return res.status(200).json({ success: true, message: "Processed: Could not parse updates" });
     }
 
+    const webhookBody = newsData.fullContent || newsData.content || "An update was detected on the monitored page.";
+    const webhookDate = new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
     const newsDoc = {
       title: newsData.title || "Post-UTME Update Detected",
-      content: newsData.content || "An update was detected on the monitored page.",
-      category: newsData.category || "Admission",
+      content: webhookBody,
+      fullContent: webhookBody,
+      category: normalizeNewsCategory(newsData.category || "Admission", { title: newsData.title, inferFromTitle: true }),
       tags: newsData.tags || ["Post-UTME"],
       universities: newsData.universities || [],
       sourceUrl: url,
       source: "Firecrawl Monitor",
-      publishDate: new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }),
+      date: webhookDate,
+      publishDate: webhookDate,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       status: "published",
+      isLive: true,
       author: "AI Monitor",
       isBreaking: true
     };
@@ -6515,16 +7044,18 @@ Do not invent figures or sources. If a formula or cut-off mark is not officially
     if (autoPublish && agentResult) {
       const markdownContent = agentResult.markdown || JSON.stringify(agentResult);
       const cleanTitle = `Official 2026/2027 Admission & Cut-Off Guidelines: ${targetUni}`;
+      const researchDate = new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
       const newsDoc = {
         title: cleanTitle,
         content: markdownContent,
         fullContent: markdownContent,
-        category: "Admission",
+        category: normalizeNewsCategory("Admission", { title: cleanTitle, inferFromTitle: false }),
         tags: [targetUni, "Cut-Off", "Post-UTME", "2026/2027"],
         universities: [targetUni],
         sourceUrl: agentResult.official_source_url || "https://campusai.com.ng",
         source: "Firecrawl Official Research",
-        publishDate: new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }),
+        date: researchDate,
+        publishDate: researchDate,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         status: "published",
@@ -7640,34 +8171,16 @@ app.post("/api/search", async (req: any, res: any) => {
     const adbSearch = getAdminDb();
 
     if (words.length > 0) {
-      const snap: any = adbSearch
-        ? await withTimeout(adbSearch.collection("news").orderBy("date", "desc").limit(50).get(), 4000, "Local news query")
-        : await withTimeout(db.collection("news").orderBy("date", "desc").limit(50).get(), 4000, "Local news query");
+      const searchCol = adbSearch ? adbSearch.collection("news") : db.collection("news");
+      const snap: any = typeof searchCol.limit === "function"
+        ? await withTimeout(searchCol.limit(5000).get(), 4000, "Local news query")
+        : await withTimeout(searchCol.orderBy("date", "desc").limit(5000).get(), 4000, "Local news query");
 
+      const rawDocs: Array<{ id: string; data: any }> = [];
       snap.forEach((doc: any) => {
-        const data = doc.data();
-        const title = (data.title || "").toLowerCase();
-        const content = (data.fullContent || "").toLowerCase();
-        const excerpt = (data.excerpt || "").toLowerCase();
-        const category = (data.category || "").toLowerCase();
-        const tags = Array.isArray(data.tags) ? data.tags.map((t: string) => t.toLowerCase()) : [];
-
-        const isMatch = words.some((word: string) =>
-          title.includes(word) || content.includes(word) || excerpt.includes(word) || category.includes(word) || tags.some((t: string) => t.includes(word))
-        );
-
-        if (isMatch) {
-          localMatches.push({
-            title: data.title,
-            url: `/news/${data.slug || doc.id}`,
-            content: data.excerpt || data.fullContent?.slice(0, 160),
-            isLocal: true,
-            source: "CampusAI News",
-            category: data.category,
-            date: data.date
-          });
-        }
+        rawDocs.push({ id: doc.id, data: doc.data() });
       });
+      localMatches.push(...filterPublicNewsSearchDocs(rawDocs, words));
     }
 
     if (localMatches.length > 0) {
@@ -7819,55 +8332,108 @@ app.post("/api/search", async (req: any, res: any) => {
   }
 });
 
+export function filterPublicNewsSearchDocs(
+  rawDocs: Array<{ id?: string; data: any }>,
+  words: string[],
+  now: number = Date.now()
+): any[] {
+  const matches: any[] = [];
+  if (!Array.isArray(rawDocs) || !Array.isArray(words) || words.length === 0) {
+    return matches;
+  }
+
+  for (const entry of rawDocs) {
+    const rawData = entry?.data;
+    if (!rawData || typeof rawData !== "object") continue;
+
+    const fallbackId = String(entry?.id || rawData?.id || rawData?.slug || "").trim();
+    const data = normalizeNewsRecord(rawData, { fallbackId, defaultIsLive: true });
+    if (!isNewsArticlePubliclyVisible(data, { now })) {
+      continue;
+    }
+
+    const title = (data.title || "").toLowerCase();
+    const content = (data.fullContent || "").toLowerCase();
+    const excerpt = (data.excerpt || "").toLowerCase();
+    const category = (data.category || "").toLowerCase();
+    const rawCategory = (typeof rawData?.category === "string" ? rawData.category : "").toLowerCase();
+    const tags = Array.isArray(data.tags) ? data.tags.map((t: string) => t.toLowerCase()) : [];
+
+    const isMatch = words.some((word: string) =>
+      title.includes(word) ||
+      content.includes(word) ||
+      excerpt.includes(word) ||
+      category.includes(word) ||
+      rawCategory.includes(word) ||
+      tags.some((t: string) => t.includes(word))
+    );
+
+    if (isMatch) {
+      const timing = evaluateNewsPublicationTiming(rawData, now);
+      const sortMs =
+        timing.effectiveTimestampMs ||
+        data.dateMs ||
+        normalizeNewsDate(rawData?.createdAt).timestampMs ||
+        0;
+      matches.push({
+        title: data.title,
+        url: `/news/${data.slug || fallbackId}`,
+        content: data.excerpt || data.fullContent?.slice(0, 160),
+        isLocal: true,
+        source: "CampusAI News",
+        category: data.category,
+        date: data.date,
+        _sortMs: sortMs,
+      });
+    }
+  }
+
+  matches.sort((a, b) => (b._sortMs || 0) - (a._sortMs || 0));
+  return matches.map(({ _sortMs, ...rest }) => rest);
+}
+
 // =============================================================================
 // SITEMAP & GOOGLE NEWS SITEMAP GENERATION (Data-backed & Google-compliant)
 // -----------------------------------------------------------------------------
 // - Canonical non-www domain strictly enforced (https://campusai.com.ng)
-// - Accurate lastmod dates parsed from Firestore timestamps/dates
-// - Google News sitemap strictly contains ONLY articles from the last 48 hours
+// - Accurate lastmod dates parsed from Firestore timestamps/dates (no synthetic now() dates)
+// - Excludes unpublished (isLive: false), draft/pending/archived, future-dated, and unarrived scheduled articles
+// - Excludes MOCK_NEWS/fabricated entries from sitemaps
+// - Google News sitemap strictly contains ONLY eligible articles from the last 48 hours
 // - In-memory caching (10 min TTL) with instant fallback to static sitemap files
 // =============================================================================
 
-function parseDateToIso(val: any): { isoDate: string; dateOnly: string; timestampMs: number } {
-  if (!val) {
-    const d = new Date();
-    return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-  }
-  if (typeof val.toDate === 'function') {
-    const d = val.toDate();
-    if (!isNaN(d.getTime())) {
-      return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
+function parseSitemapDateInfo(item: Record<string, any>): {
+  isoDate: string;
+  dateOnly: string;
+  timestampMs: number;
+  hasValidDate: boolean;
+} {
+  const candidates = [
+    item.publishAt,
+    item.updatedAt,
+    item.createdAt,
+    item.publishDate,
+    item.publishedAt,
+    item.date,
+  ];
+  for (const val of candidates) {
+    const parsed = normalizeNewsDate(val);
+    if (parsed.isValid) {
+      return {
+        isoDate: parsed.isoDate,
+        dateOnly: parsed.dateOnly,
+        timestampMs: parsed.timestampMs,
+        hasValidDate: true,
+      };
     }
   }
-  if (typeof val.toMillis === 'function') {
-    const d = new Date(val.toMillis());
-    if (!isNaN(d.getTime())) {
-      return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-    }
-  }
-  if (typeof val === 'object') {
-    const sec = val.seconds ?? val._seconds;
-    if (typeof sec === 'number') {
-      const d = new Date(sec * 1000);
-      if (!isNaN(d.getTime())) {
-        return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-      }
-    }
-  }
-  if (typeof val === 'number') {
-    const d = new Date(val);
-    if (!isNaN(d.getTime())) {
-      return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-    }
-  }
-  if (typeof val === 'string' && val.trim()) {
-    const d = new Date(val.trim());
-    if (!isNaN(d.getTime())) {
-      return { isoDate: d.toISOString(), dateOnly: d.toISOString().split('T')[0], timestampMs: d.getTime() };
-    }
-  }
-  const fallback = new Date();
-  return { isoDate: fallback.toISOString(), dateOnly: fallback.toISOString().split('T')[0], timestampMs: fallback.getTime() };
+  return {
+    isoDate: '',
+    dateOnly: '',
+    timestampMs: 0,
+    hasValidDate: false,
+  };
 }
 
 function escapeXml(str: string): string {
@@ -7929,8 +8495,48 @@ let cachedGeneralSitemapXml: { xml: string; timestamp: number } | null = null;
 let cachedNewsSitemapXml: { xml: string; timestamp: number } | null = null;
 const SITEMAP_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
-async function fetchAllNewsDocsForSitemap(): Promise<any[]> {
+export function filterSitemapEligibleNewsDocs(
+  rawDocs: Array<{ id?: string; data: any }>,
+  now: number = Date.now()
+): any[] {
   const articlesMap = new Map<string, any>();
+
+  for (const entry of rawDocs) {
+    const rawData = entry?.data;
+    if (!rawData || typeof rawData !== 'object') continue;
+    const fallbackId = String(entry?.id || rawData?.id || rawData?.slug || '').trim();
+    const normalized = normalizeNewsRecord(
+      { ...(fallbackId ? { id: fallbackId } : {}), ...rawData },
+      { fallbackId, defaultIsLive: true }
+    );
+    const slug = (normalized.slug || normalized.id || '').toString().trim();
+    const title = (normalized.title || '').toString().trim();
+    if (!slug || !title) continue;
+    if (!isNewsArticlePubliclyVisible(normalized, { now })) {
+      continue;
+    }
+
+    const dateInfo = parseSitemapDateInfo(normalized);
+    if (!dateInfo.hasValidDate || dateInfo.timestampMs > now) {
+      continue;
+    }
+    if (!articlesMap.has(slug)) {
+      articlesMap.set(slug, {
+        ...normalized,
+        slug,
+        title,
+        dateInfo,
+      });
+    }
+  }
+
+  const articles = Array.from(articlesMap.values());
+  articles.sort((a, b) => (b.dateInfo?.timestampMs || 0) - (a.dateInfo?.timestampMs || 0));
+  return articles;
+}
+
+async function fetchAllNewsDocsForSitemap(): Promise<any[]> {
+  const rawDocs: Array<{ id?: string; data: any }> = [];
 
   const adbSitemap = getAdminDb();
   if (adbSitemap) {
@@ -7938,11 +8544,7 @@ async function fetchAllNewsDocsForSitemap(): Promise<any[]> {
       const snap = await adbSitemap.collection("news").limit(5000).get();
       if (snap && !snap.empty) {
         snap.forEach((d: any) => {
-          const data = d.data();
-          const slug = (data.slug || d.id || '').toString().trim();
-          const title = (data.title || data.headline || '').toString().trim();
-          if (!slug || !title) return;
-          articlesMap.set(slug, { id: d.id, slug, title, ...data });
+          rawDocs.push({ id: d.id, data: d.data() });
         });
       }
     } catch (e) {
@@ -7950,50 +8552,24 @@ async function fetchAllNewsDocsForSitemap(): Promise<any[]> {
     }
   }
 
-  if (articlesMap.size === 0 && dbInstance) {
+  if (rawDocs.length === 0 && dbInstance) {
     try {
       const q = query(collection(dbInstance, 'news'), limit(5000));
       const querySnap = await getDocs(q);
       querySnap.forEach((d: any) => {
-        const data = d.data();
-        const slug = (data.slug || d.id || '').toString().trim();
-        const title = (data.title || data.headline || '').toString().trim();
-        if (!slug || !title) return;
-        articlesMap.set(slug, { id: d.id, slug, title, ...data });
+        rawDocs.push({ id: d.id, data: d.data() });
       });
     } catch (e) {
       console.warn("[Sitemap] DbInstance error:", e);
     }
   }
 
-  if (Array.isArray(MOCK_NEWS)) {
-    MOCK_NEWS.forEach((m: any) => {
-      const slug = (m.slug || m.id || '').toString().trim();
-      const title = (m.title || '').toString().trim();
-      if (!slug || !title) return;
-      if (!articlesMap.has(slug)) {
-        articlesMap.set(slug, { ...m, slug, title });
-      }
-    });
-  }
-
-  const articles: any[] = [];
-  for (const item of articlesMap.values()) {
-    const dateVal = item.updatedAt || item.createdAt || item.publishDate || item.date;
-    const dateInfo = parseDateToIso(dateVal);
-    articles.push({
-      ...item,
-      dateInfo
-    });
-  }
-
-  articles.sort((a, b) => b.dateInfo.timestampMs - a.dateInfo.timestampMs);
-  return articles;
+  return filterSitemapEligibleNewsDocs(rawDocs, Date.now());
 }
 
-function buildGeneralSitemap(articles: any[]): string {
+export function buildGeneralSitemap(articles: any[], referenceTimeMs: number = Date.now()): string {
   const baseDomain = "https://campusai.com.ng";
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = new Date(referenceTimeMs).toISOString().split('T')[0];
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">`;
 
   const addedUrls = new Set<string>();
@@ -8003,7 +8579,7 @@ function buildGeneralSitemap(articles: any[]): string {
     const fullUrl = `${baseDomain}${cleanPath === '/' ? '' : cleanPath}`;
     if (!addedUrls.has(fullUrl)) {
       addedUrls.add(fullUrl);
-      xml += `\n  <url>\n    <loc>${fullUrl}</loc>\n    <lastmod>${lastmod}</lastmod>\n    <changefreq>${changefreq}</changefreq>\n    <priority>${priority}</priority>\n  </url>`;
+      xml += `\n  <url>\n    <loc>${fullUrl}</loc>\n    ${lastmod ? `<lastmod>${lastmod}</lastmod>\n    ` : ''}<changefreq>${changefreq}</changefreq>\n    <priority>${priority}</priority>\n  </url>`;
     }
   };
 
@@ -8033,11 +8609,14 @@ function buildGeneralSitemap(articles: any[]): string {
     addUrl(`/${slug}-aggregate-calculator`, todayStr, "weekly", "0.85");
   });
 
-  // 4. Dynamic News Articles (/news/:slug) with accurate lastmod
+  // 4. Dynamic News Articles (/news/:slug) with accurate lastmod and strict visibility guard
   articles.forEach((data: any) => {
-    const slug = data.slug;
+    const slug = data?.slug;
     if (!slug) return;
-    const lastMod = data.dateInfo.dateOnly || todayStr;
+    if (!isNewsArticlePubliclyVisible(normalizeNewsRecord(data, { fallbackId: slug, defaultIsLive: true }), { now: referenceTimeMs })) {
+      return;
+    }
+    const lastMod = data.dateInfo?.dateOnly || '';
     addUrl(`/news/${encodeURI(slug)}`, lastMod, "weekly", "0.80");
   });
 
@@ -8045,22 +8624,32 @@ function buildGeneralSitemap(articles: any[]): string {
   return xml;
 }
 
-function buildNewsSitemap(articles: any[], referenceTimeMs: number = Date.now()): string {
+export function buildNewsSitemap(articles: any[], referenceTimeMs: number = Date.now()): string {
   const baseDomain = "https://campusai.com.ng";
   const twoDaysMs = 48 * 60 * 60 * 1000;
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"\n        xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">`;
 
   const addedUrls = new Set<string>();
 
-  // Google News Sitemap Requirement: Articles published/updated within the last 48 hours
-  let eligible = articles.filter((a: any) => {
-    const age = referenceTimeMs - a.dateInfo.timestampMs;
-    return age >= -86400000 && age <= twoDaysMs;
+  // Strict eligibility: must be publicly visible, have a real non-future date, and not fabricated
+  const eligibleArticles = articles.filter((a: any) => {
+    if (!a || !a.slug) return false;
+    const normalized = normalizeNewsRecord(a, { fallbackId: a.slug, defaultIsLive: true });
+    if (!isNewsArticlePubliclyVisible(normalized, { now: referenceTimeMs })) return false;
+    const ts = a.dateInfo?.timestampMs || 0;
+    if (ts <= 0 || ts > referenceTimeMs) return false;
+    return Boolean(a.dateInfo?.dateOnly);
   });
 
-  // If fewer than 10 articles in the last 48 hours, fall back to freshest 15 to ensure vitality
-  if (eligible.length < 10 && articles.length > 0) {
-    eligible = articles.slice(0, 15);
+  // Google News Sitemap Requirement: Articles published/updated within the last 48 hours
+  let eligible = eligibleArticles.filter((a: any) => {
+    const age = referenceTimeMs - a.dateInfo.timestampMs;
+    return age >= 0 && age <= twoDaysMs;
+  });
+
+  // If fewer than 10 articles in the last 48 hours, fall back to freshest 15 eligible published items
+  if (eligible.length < 10 && eligibleArticles.length > 0) {
+    eligible = eligibleArticles.slice(0, 15);
   }
 
   eligible.forEach((data: any) => {
@@ -8331,7 +8920,7 @@ ${searchResults[4]}
        *   **WhatsApp:** [Join Channel](https://whatsapp.com/channel/0029VajWj0D7jZnl0I3hF32o)
        *   **X:** [@CampusAI_NG](https://x.com/CampusAI_NG)
 
-    STRICT CATEGORY LIST: "Federal", "State", "Private", "JAMB", "Polytechnic", "COE", "National", "Jobs", "Scholarships", "NYSC", "WAEC".
+    STRICT CATEGORY LIST: ${NEWS_CATEGORIES.map(c => `"${c}"`).join(', ')}.
 
     SEARCH CONTEXT:
     ${combinedResults.substring(0, 6000)}
@@ -8360,8 +8949,16 @@ ${searchResults[4]}
       }
 
       if (newsList && newsList.length > 0) {
-        console.log(`[API News Sync] Success via ${aiResult.provider}! Curated ${newsList.length} articles.`);
-        return res.json({ news: newsList, provider: aiResult.provider });
+        const normalizedNewsList = newsList.map(item =>
+          item && typeof item === 'object'
+            ? {
+                ...item,
+                category: normalizeNewsCategory(item.category, { title: item.title, inferFromTitle: true }),
+              }
+            : item
+        );
+        console.log(`[API News Sync] Success via ${aiResult.provider}! Curated ${normalizedNewsList.length} articles.`);
+        return res.json({ news: normalizedNewsList, provider: aiResult.provider });
       }
     }
 
@@ -8770,8 +9367,8 @@ app.use("/api", (err: any, req: any, res: any, _next: any) => {
   });
 });
 
-async function injectSEO(html: string, reqPath: string): Promise<string> {
-  return await seoInject(html, reqPath, getAdminDb(), dbInstance);
+async function injectSEOResult(html: string, reqPath: string): Promise<SeoInjectionResult> {
+  return await injectSEOWithStatus(html, reqPath, getAdminDb(), dbInstance);
 }
 
 // Vite middleware and static serving for development and production
@@ -8806,8 +9403,8 @@ async function startServer() {
           const url = req.originalUrl.split('?')[0];
           let template = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf-8');
           template = await vite.transformIndexHtml(req.originalUrl, template);
-          const html = await injectSEO(template, url);
-          res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(html);
+          const seoResult = await injectSEOResult(template, url);
+          res.status(seoResult.statusCode).set({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }).end(seoResult.html);
         } catch (e) {
           vite.ssrFixStacktrace(e as Error);
           next(e);
@@ -8831,10 +9428,14 @@ async function startServer() {
         let indexPath = path.join(distPath, 'index.html');
         if (!fs.existsSync(indexPath)) indexPath = path.join(process.cwd(), 'index.html');
         let html = fs.readFileSync(indexPath, 'utf-8');
-        html = await injectSEO(html, req.path);
+        const seoResult = await injectSEOResult(html, req.path);
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=86400, stale-while-revalidate=604800');
-        res.send(html);
+        if (seoResult.statusCode === 404) {
+          res.setHeader('Cache-Control', 'no-store');
+        } else {
+          res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=86400, stale-while-revalidate=604800');
+        }
+        res.status(seoResult.statusCode).send(seoResult.html);
       } catch (err) {
         console.error("[Server HTML Error]", err);
         let indexPath = path.join(process.cwd(), 'index.html');

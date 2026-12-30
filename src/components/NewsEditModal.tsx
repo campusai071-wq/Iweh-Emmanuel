@@ -4,6 +4,7 @@ import { X, Save, AlertCircle, Type, FileText, Image as ImageIcon, Link as LinkI
 import { NewsItem, UniversityCategory } from '../types';
 import { ArticleImagesUploader } from './ArticleImagesUploader';
 import { compressImage } from '../services/utils';
+import { getNewsEditorCategories, normalizeNewsCategory, normalizeNewsRecord } from '../utils/newsNormalization';
 
 interface NewsEditModalProps {
   isOpen: boolean;
@@ -30,20 +31,21 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
 
   useEffect(() => {
     if (news) {
-      const existingImages = news.images && Array.isArray(news.images) && news.images.length > 0
-        ? news.images
-        : (news.image ? [news.image] : []);
+      const normalized = normalizeNewsRecord(news, { inferCategoryFromTitle: false });
+      const existingImages = normalized.images && Array.isArray(normalized.images) && normalized.images.length > 0
+        ? normalized.images
+        : (normalized.image ? [normalized.image] : []);
       setFormData({
-        title: news.title || '',
-        excerpt: news.excerpt || '',
-        fullContent: news.fullContent || '',
-        category: news.category || 'National',
-        image: news.image || (existingImages[0] || ''),
+        title: normalized.title || '',
+        excerpt: normalized.excerpt || '',
+        fullContent: normalized.fullContent || '',
+        category: normalized.category || 'National',
+        image: normalized.image || (existingImages[0] || ''),
         images: existingImages,
-        sourceUrl: news.sourceUrl || '',
-        tags: news.tags || [],
-        isImportant: Boolean(news.isImportant),
-        isTicker: Boolean(news.isTicker || news.isPinned)
+        sourceUrl: normalized.sourceUrl || '',
+        tags: normalized.tags || [],
+        isImportant: Boolean(normalized.isImportant),
+        isTicker: Boolean(normalized.isTicker || normalized.isPinned)
       });
     }
   }, [news]);
@@ -59,6 +61,7 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
 
     const payload: Partial<NewsItem> = {
       ...formData,
+      category: normalizeNewsCategory(formData.category, { inferFromTitle: false }) as UniversityCategory,
       image: finalImage,
       images: finalImages
     };
@@ -77,7 +80,7 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
     }
   };
 
-  const categories: UniversityCategory[] = ['Federal', 'State', 'Private', 'JAMB', 'Polytechnic', 'COE', 'National', 'Jobs', 'Scholarships', 'NYSC'];
+  const categories: UniversityCategory[] = getNewsEditorCategories(formData.category);
 
   if (!isOpen) return null;
 

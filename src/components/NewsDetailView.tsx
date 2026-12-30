@@ -25,11 +25,20 @@ import { NewsCard } from './NewsGrid';
 import { OfficialPdfDownloadCard } from './OfficialPdfDownloadCard';
 import { ResponsiveMarkdownTable, TableHead, TableBody, TableRow, TableHeaderCell, TableCell } from './ResponsiveMarkdownTable';
 import { formatNewsPostTime } from '../utils/dateUtils';
+import {
+  getNewsEditorCategories,
+  hasNewsStatusConflict,
+  isNewsArticlePubliclyVisible,
+  matchesNewsCategory,
+  normalizeNewsCategory,
+  normalizeNewsRecord,
+} from '../utils/newsNormalization';
 import AdUnit from './AdUnit';
 import { getAuthHeaders } from '../lib/authHeaders';
 
 interface NewsDetailViewProps {
   news?: NewsItem;
+  resolvedNotFound?: boolean;
   user: any;
   onClose: () => void;
   relatedNews: NewsItem[];
@@ -165,18 +174,24 @@ const XVideoEmbed: React.FC<{ tweetId: string; cleanHref: string }> = ({ tweetId
 };
 
 const NewsDetailView: React.FC<NewsDetailViewProps> = ({
-  news: initialNews, user, onClose, relatedNews, onSelectRelated, onLoginRequest, isAdmin
+  news: initialNews, resolvedNotFound = false, user, onClose, relatedNews, onSelectRelated, onLoginRequest, isAdmin
 }) => {
   const { slug }    = useParams();
   const location    = useLocation();
   const navigate    = useNavigate();
 
-  const [news, setNews]                   = useState<NewsItem | null>(initialNews || location.state?.article || null);
+  const [news, setNews]                   = useState<NewsItem | null>(() => {
+    const raw = initialNews || location.state?.article || null;
+    if (!raw) return null;
+    const normalized = normalizeNewsRecord(raw);
+    if (!isAdmin && !isNewsArticlePubliclyVisible(normalized)) return null;
+    return normalized;
+  });
   const [comments, setComments]           = useState<Comment[]>([]);
   const [commentText, setCommentText]     = useState('');
   const [isSubmitting, setIsSubmitting]   = useState(false);
   const [isLoadingComments, setIsLoadingComments] = useState(true);
-  const [isLoadingNews, setIsLoadingNews] = useState(!initialNews && !location.state?.article);
+  const [isLoadingNews, setIsLoadingNews] = useState(!initialNews && !location.state?.article && !resolvedNotFound);
   const [isExpanding, setIsExpanding]     = useState(false);
   const [related, setRelated]             = useState<{ title: string; url: string }[]>([]);
   const [expansionError, setExpansionError] = useState<string | null>(null);
@@ -227,10 +242,10 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
       if (!news) return;
       try {
         const { getCloudNews } = await import('../services/dbService');
-        const allNews = await getCloudNews(true, false, news.category, undefined, 10);
-        // Ensure we strictly exclude the CURRENT news item by ID and title
+        const allNews = await getCloudNews(false, false, news.category, undefined, 10);
+        // Ensure we strictly exclude the CURRENT news item by ID and title, and unpublished/future items
         const filtered = allNews
-          .filter(n => n.id !== news.id && n.title !== news.title && n.category === news.category)
+          .filter(n => n.id !== news.id && n.title !== news.title && matchesNewsCategory(n.category, news.category) && isNewsArticlePubliclyVisible(n))
           .slice(0, 3);
         setLocalRelatedNews(filtered);
       } catch (err) {
@@ -292,7 +307,7 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
       const updatedFields: Partial<NewsItem> = {
         ...news,
         title: editableTitle.trim() || news.title,
-        category: (editableCategory as any) || news.category || 'National',
+        category: (normalizeNewsCategory(editableCategory || news.category || 'National', { inferFromTitle: false }) as any),
         excerpt: editableExcerpt.trim() || news.excerpt,
         date: editableDate.trim() || news.date,
         sourceUrl: editableSourceUrl.trim() || news.sourceUrl || '',
@@ -300,6 +315,7 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
         images: editableImages,
         image: editableFeaturedImage || editableImages[0] || news.image || '',
         isLive: true,
+        status: typeof news.status === 'string' && news.status.trim().toLowerCase() === 'scheduled' ? 'scheduled' : 'published',
         updatedAt: new Date().toISOString()
       };
       await updateNewsItem(targetId, updatedFields);
@@ -348,7 +364,7 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
   // ── Log activity when article is loaded ──────────────────────────────────
   useEffect(() => {
     if (!news) return;
-    const contentForTime = news.fullContent || (news as any).content || (news as any).content || news.excerpt || "";
+    const contentForTime = news.fullContent || news.content || news.excerpt || "";
     const readTime = Math.max(3, Math.ceil(contentForTime.split(' ').length / 200));
     logUserActivity({
       userId: user?.uid || '',
@@ -364,58 +380,40 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
     if (!slug) return;
     setIsLoadingNews(true);
     try {
-      const data = await getNewsItemBySlug(slug);
-      setNews(data);
+      const data = await getNewsItemBySlug(slug, {
+        includeUnpublished: Boolean(isAdmin),
+        includeFuture: Boolean(isAdmin),
+      });
+      const normalized = data ? normalizeNewsRecord(data) : null;
+      const visible = normalized && (isAdmin || isNewsArticlePubliclyVisible(normalized)) ? normalized : null;
+      setNews(visible);
+    } catch {
+      setNews(null);
     } finally {
       setIsLoadingNews(false);
     }
-  }, [slug]);
+  }, [slug, isAdmin]);
 
   const handleRetrySync = async () => {
     if (!slug) return;
-    
+
     setIsLoadingNews(true);
     setRestoreError(null);
     try {
-      // Step 1: Normal Sync Attempt
-      const data = await getNewsItemBySlug(slug);
-      if (data) {
-        setNews(data);
-        setIsLoadingNews(false);
-        return;
-      }
-      
-      // Step 2: Seamless Background Reconstruction if missing from DB
-      const formattedQuery = slug
-        .split('-')
-        .map(word => {
-          const wLower = word.toLowerCase();
-          if (['ae', 'funai', 'jamb', 'utme', 'post', 'oau', 'lasu', 'unn', 'unilag', 'unilorin', 'ui', 'nuc', 'waec'].includes(wLower)) {
-            return word.toUpperCase();
-          }
-          return word.charAt(0).toUpperCase() + word.slice(1);
-        })
-        .join(' ');
-
-      const { smartSearchAndVerifyNews } = await import('../services/geminiService');
-      const { publishNewsUpdate } = await import('../services/dbService');
-
-      const result = await smartSearchAndVerifyNews(formattedQuery);
-      if (result.verified && result.article) {
-        const newArticle = result.article;
-        newArticle.slug = slug;
-        
-        const docId = await publishNewsUpdate(newArticle);
-        const savedArticle = { ...newArticle, id: docId };
-        
-        setNews(savedArticle);
-        window.dispatchEvent(new Event('campusai_news_updated'));
+      const data = await getNewsItemBySlug(slug, {
+        includeUnpublished: Boolean(isAdmin),
+        includeFuture: Boolean(isAdmin),
+      });
+      const normalized = data ? normalizeNewsRecord(data) : null;
+      const visible = normalized && (isAdmin || isNewsArticlePubliclyVisible(normalized)) ? normalized : null;
+      if (visible) {
+        setNews(visible);
       } else {
-        setRestoreError("The official database connection timed out. Please try again to synchronize this report.");
+        setRestoreError("This article does not exist, has not been published yet, or has been archived.");
       }
     } catch (err: any) {
-      console.error("Seamless sync error:", err);
-      setRestoreError("A synchronization error occurred. Please verify your connection and try again.");
+      console.error("Retry fetch error:", err);
+      setRestoreError("A connection error occurred while checking this article. Please try again.");
     } finally {
       setIsLoadingNews(false);
     }
@@ -423,22 +421,28 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
 
   useEffect(() => {
     if (initialNews) {
-      setNews(initialNews);
+      const normalized = normalizeNewsRecord(initialNews);
+      setNews(isAdmin || isNewsArticlePubliclyVisible(normalized) ? normalized : null);
+      setIsLoadingNews(false);
+    } else if (resolvedNotFound) {
+      setNews(null);
       setIsLoadingNews(false);
     } else if (slug) {
       setNews(null); // Clear state to show loader and reset related news
       loadNews();
+    } else {
+      setIsLoadingNews(false);
     }
 
     // Listen for global news updates (from Admin Panel)
     const handleNewsUpdated = () => {
-      if (slug) loadNews();
+      if (slug && !initialNews) loadNews();
     };
     window.addEventListener('campusai_news_updated', handleNewsUpdated);
     return () => {
       window.removeEventListener('campusai_news_updated', handleNewsUpdated);
     };
-  }, [slug, loadNews, initialNews]);
+  }, [slug, loadNews, initialNews, resolvedNotFound, isAdmin]);
 
   // ── Load comments + bookmark state when article id is available ───────────
   const loadComments = useCallback(async (newsId: string) => {
@@ -647,13 +651,19 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
   if (!news) {
     return (
       <div className="bg-white dark:bg-gray-950 text-gray-900 dark:text-gray-100 min-h-screen w-full flex flex-col items-center justify-center space-y-6 p-6">
+        <SEO
+          title="Article Not Found | CampusAI News"
+          description="The requested CampusAI news article could not be found or is no longer publicly available. Browse verified Nigerian admission news on CampusAI."
+          canonical={slug ? `/news/${slug.trim()}` : '/news'}
+          noindex={true}
+        />
         <div className="w-20 h-20 bg-gray-100 dark:bg-gray-900 rounded-[32px] flex items-center justify-center text-gray-400">
           <ShieldCheck size={40} />
         </div>
         <div className="text-center max-w-lg">
-          <h2 className="text-2xl font-black dark:text-white uppercase tracking-tight mb-2">Intelligence Not Found</h2>
-          <p className="text-gray-500 dark:text-slate-300 font-bold">The requested report does not exist or has been archived.</p>
-          <p className="text-[10px] text-gray-400 dark:text-gray-500 mt-2 uppercase font-black tracking-widest">Slug: {slug}</p>
+          <h2 className="text-2xl font-black dark:text-white uppercase tracking-tight mb-2">Article Not Found</h2>
+          <p className="text-gray-500 dark:text-slate-300 font-bold">The requested report does not exist, has not been published yet, or has been archived.</p>
+          {slug && <p className="text-[10px] text-gray-400 dark:text-gray-500 mt-2 uppercase font-black tracking-widest">Slug: {slug}</p>}
         </div>
 
         {restoreError && (
@@ -663,15 +673,15 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
         )}
 
         <div className="flex flex-wrap gap-4 justify-center">
-          <button onClick={() => navigate('/')} className="px-8 py-4 bg-gray-900 dark:bg-white text-white dark:text-black rounded-2xl font-black uppercase text-[10px] tracking-widest shadow-xl">
-            Return to Feed
+          <button onClick={() => { onClose(); navigate('/news'); }} className="px-8 py-4 bg-gray-900 dark:bg-white text-white dark:text-black rounded-2xl font-black uppercase text-[10px] tracking-widest shadow-xl">
+            Return to News Feed
           </button>
           <button 
             onClick={handleRetrySync} 
             className="px-8 py-4 rounded-2xl font-black uppercase text-[10px] tracking-widest shadow-xl flex items-center gap-2 text-white bg-blue-600 hover:bg-blue-700 transition-all"
           >
             <RefreshCw size={14} /> 
-            Retry Sync
+            Retry Lookup
           </button>
         </div>
       </div>
@@ -710,7 +720,7 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
     return text.trim();
   };
 
-  const contentForTime = news.fullContent || (news as any).content || (news as any).content || news.excerpt || "";
+  const contentForTime = news.fullContent || news.content || news.excerpt || "";
   const readTime = Math.max(3, Math.ceil(contentForTime.split(' ').length / 200));
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -766,6 +776,33 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
             {news.title}
           </span>
         </nav>
+
+        {/* Admin Preview Banner for Unpublished / Conflicted / Scheduled / Future Articles */}
+        {isAdmin && (!isNewsArticlePubliclyVisible(news) || hasNewsStatusConflict(news)) && (
+          <div
+            data-testid="admin-article-status-banner"
+            className="mt-4 mb-2 px-4 py-3 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-800 dark:text-amber-300 text-xs font-bold flex flex-wrap items-center justify-between gap-2"
+          >
+            <div className="flex items-center gap-2">
+              <ShieldCheck size={16} className="text-amber-500 shrink-0" />
+              <span>
+                Admin Preview Only (Hidden from Public):{' '}
+                {hasNewsStatusConflict(news)
+                  ? `Status Conflict (isLive: true, status: "${news.status}")`
+                  : news.status
+                    ? `status: "${news.status}" / isLive: ${String(Boolean(news.isLive))}`
+                    : `isLive: ${String(Boolean(news.isLive))} (Unpublished / Future-dated)`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={startEditing}
+              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-[10px] font-black uppercase tracking-widest cursor-pointer"
+            >
+              Edit / Publish
+            </button>
+          </div>
+        )}
 
         {/* Back button */}
         <button
@@ -1156,7 +1193,7 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
                       onChange={(e) => setEditableCategory(e.target.value)}
                       className="w-full px-4 py-3 bg-white dark:bg-gray-950 border border-gray-300 dark:border-gray-800 rounded-2xl text-xs font-bold text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
                     >
-                      {['National', 'State', 'Federal', 'Private', 'JAMB', 'Scholarships', 'Jobs', 'Polytechnic', 'COE', 'NYSC', 'WAEC', 'NECO'].map(cat => (
+                      {getNewsEditorCategories(editableCategory).map(cat => (
                         <option key={cat} value={cat}>{cat}</option>
                       ))}
                     </select>

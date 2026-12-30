@@ -18,6 +18,7 @@ interface SEOProps {
   publishedTime?: string;
   modifiedTime?: string;
   section?: string;
+  noindex?: boolean;
 }
 
 const SEO: React.FC<SEOProps> = ({
@@ -32,7 +33,8 @@ const SEO: React.FC<SEOProps> = ({
   author = "Emmanuel Iweh",
   publishedTime,
   modifiedTime,
-  section = "JAMB News"
+  section = "JAMB News",
+  noindex = false
 }) => {
   const siteName = "CampusAI Nigeria";
   const defaultDescription = "Nigeria's premier 2027 JAMB prep & 2026 admission intelligence platform: CBT simulator, university aggregate calculators, cutoff marks, and school portals.";
@@ -196,7 +198,7 @@ const SEO: React.FC<SEOProps> = ({
       <link rel="canonical" href={fullUrl} />
 
       {/* Open Graph / Facebook / WhatsApp / Telegram / LinkedIn / Discord */}
-      <meta property="og:type" content={article ? "article" : "website"} />
+      <meta property="og:type" content={article && !noindex ? "article" : "website"} />
       <meta property="og:url" content={fullUrl} />
       <meta property="og:title" content={cleanTitle} />
       <meta property="og:description" content={cleanDescription} />
@@ -209,10 +211,10 @@ const SEO: React.FC<SEOProps> = ({
       <meta property="og:site_name" content={siteName} />
       <meta property="og:locale" content="en_NG" />
 
-      {article && <meta property="article:published_time" content={pubIso} />}
-      {article && <meta property="article:modified_time" content={modIso} />}
-      {article && <meta property="article:author" content={author} />}
-      {article && <meta property="article:section" content={section} />}
+      {article && !noindex && <meta property="article:published_time" content={pubIso} />}
+      {article && !noindex && <meta property="article:modified_time" content={modIso} />}
+      {article && !noindex && <meta property="article:author" content={author} />}
+      {article && !noindex && <meta property="article:section" content={section} />}
 
       {/* Twitter Card Tags */}
       <meta name="twitter:card" content="summary_large_image" />
@@ -226,19 +228,21 @@ const SEO: React.FC<SEOProps> = ({
 
       {/* Authority Meta Tags */}
       <meta name="google-site-verification" content="n07lx2H6ou5qr0uS9BwlEYwX-27Jt2E27QYnJpD0jHQ" />
-      <meta name="robots" content="index, follow, max-image-preview:large" />
+      <meta name="robots" content={noindex ? "noindex, nofollow" : "index, follow, max-image-preview:large"} />
 
       {/* Geotargeting */}
       <meta name="geo.region" content="NG" />
       <meta name="geo.placename" content="Nigeria" />
 
-      {originalSource && <link rel="original-source" href={originalSource} />}
+      {originalSource && !noindex && <link rel="original-source" href={originalSource} />}
 
       {/* Structured Data */}
-      <script type="application/ld+json">
-        {stringify(sanitizeUnicodeForJsonLd(structuredData))}
-      </script>
-      {breadcrumbData && (
+      {!noindex && (
+        <script type="application/ld+json">
+          {stringify(sanitizeUnicodeForJsonLd(structuredData))}
+        </script>
+      )}
+      {!noindex && breadcrumbData && (
         <script type="application/ld+json">
           {stringify(sanitizeUnicodeForJsonLd(breadcrumbData))}
         </script>

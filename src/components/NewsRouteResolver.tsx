@@ -7,6 +7,7 @@ import { NewsItem } from '../types';
 import { slugify } from '../services/utils';
 import { truncateCleanPlainText } from '../utils/seoSanitizer';
 import { getNewsItemBySlug } from '../services/dbService';
+import { isNewsArticlePubliclyVisible, matchesNewsCategory, normalizeNewsRecord, resolveNewsCategoryFromSlug } from '../utils/newsNormalization';
 
 interface NewsRouteResolverProps {
   user: any;
@@ -16,69 +17,6 @@ interface NewsRouteResolverProps {
   closeArticle: () => void;
   openArticle: (article: NewsItem) => void;
 }
-
-const CATEGORY_MAP: Record<string, { name: string; title: string; desc: string }> = {
-  jamb: {
-    name: 'JAMB',
-    title: 'JAMB Directives, CAPS Updates & UTME News (2026/2027)',
-    desc: 'Official JAMB announcements, CAPS admission status updates, and UTME policy directives for Nigerian scholars.'
-  },
-  federal: {
-    name: 'Federal',
-    title: 'Federal Universities Admission News & Post-UTME Updates',
-    desc: 'Screening forms, departmental cutoff marks, and merit lists for all Federal Universities in Nigeria.'
-  },
-  state: {
-    name: 'State',
-    title: 'State Universities Admission & Cutoff Updates 2026',
-    desc: 'Post-UTME updates, catchment quota criteria, and screening releases for State Universities across Nigeria.'
-  },
-  private: {
-    name: 'Private',
-    title: 'Private Universities Admission & Scholarship Notices',
-    desc: 'Screening schedules, tuition guides, and admission announcements for top Private Universities in Nigeria.'
-  },
-  polytechnic: {
-    name: 'Polytechnic',
-    title: 'Polytechnic ND/HND Admission News & ND Screening',
-    desc: 'Official ND/HND Post-UTME forms, cut-off marks, and portal announcements for Nigerian Polytechnics.'
-  },
-  coe: {
-    name: 'COE',
-    title: 'Colleges of Education Admission News & NCE Updates',
-    desc: 'NCE admission screening forms, cut-off benchmarks, and directives for Colleges of Education.'
-  },
-  nysc: {
-    name: 'NYSC',
-    title: 'NYSC Call-Up & Mobilization Updates 2026',
-    desc: 'Official NYSC Senate list verification, orientation camp dates, and mobilization news for graduates.'
-  },
-  scholarships: {
-    name: 'Scholarships',
-    title: 'Undergraduate Scholarships & Bursary Opportunities',
-    desc: 'Verified federal, state, corporate, and international scholarship grants for Nigerian students.'
-  },
-  jobs: {
-    name: 'Jobs',
-    title: 'Graduate Trainee & Student Job Opportunities in Nigeria',
-    desc: 'Verified graduate trainee positions, internships, and entry-level career openings across Nigeria.'
-  },
-  national: {
-    name: 'National',
-    title: 'National Academic Policies, ASUU & Higher Education News',
-    desc: 'National higher education policies, NUC directives, and academic calendar updates.'
-  },
-  waec: {
-    name: 'WAEC',
-    title: 'WAEC SSCE Results, Verification & Registration Updates',
-    desc: 'Official WAEC SSCE release dates, result verification PIN guides, and GCE registration updates.'
-  },
-  neco: {
-    name: 'NECO',
-    title: 'NECO SSCE Results & Portal Registration Updates',
-    desc: 'Official NECO SSCE result releases, result token guides, and national examination updates.'
-  }
-};
 
 export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
   user,
@@ -91,23 +29,65 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
   const { slug } = useParams<{ slug: string }>();
   const navigate = useNavigate();
   const [fetchedArticle, setFetchedArticle] = useState<NewsItem | null>(null);
+  const [resolvedSlugState, setResolvedSlugState] = useState<{ slug: string; found: boolean } | null>(null);
 
-  const slugClean = (slug || '').toLowerCase().trim();
+  const slugTrimmed = (slug || '').trim();
+  const slugClean = slugTrimmed.toLowerCase();
+  const resolvedCategory = useMemo(() => resolveNewsCategoryFromSlug(slugClean), [slugClean]);
 
-  const currentNews = useMemo(() => {
-    return news.find((n: NewsItem) => n.id === slug || n.slug === slug || n.title?.toLowerCase().split(' ').join('-') === slugClean) || fetchedArticle;
-  }, [news, slug, slugClean, fetchedArticle]);
+  const directMatch = useMemo(() => {
+    if (!slugTrimmed || resolvedCategory) return null;
+    const match = news.find(
+      (n: NewsItem) =>
+        n.id === slugTrimmed ||
+        n.slug === slugTrimmed ||
+        (n.slug && n.slug.toLowerCase() === slugClean) ||
+        n.title?.toLowerCase().split(' ').join('-') === slugClean
+    );
+    if (!match) return null;
+    const normalized = normalizeNewsRecord(match);
+    return isAuthorizedAdmin || isNewsArticlePubliclyVisible(normalized) ? normalized : null;
+  }, [news, slugTrimmed, slugClean, resolvedCategory, isAuthorizedAdmin]);
+
+  const currentNews = directMatch || (fetchedArticle && resolvedSlugState?.slug === slugTrimmed ? fetchedArticle : null);
 
   useEffect(() => {
-    if (!slug || CATEGORY_MAP[slugClean]) return;
-    if (!currentNews) {
-      getNewsItemBySlug(slugClean).then(art => {
-        if (art) setFetchedArticle(art);
-      }).catch(() => {});
+    if (!slugTrimmed || resolvedCategory || directMatch) {
+      setFetchedArticle(null);
+      setResolvedSlugState(null);
+      return;
     }
-  }, [slug, slugClean, currentNews]);
 
-  if (!slug) {
+    let cancelled = false;
+    setFetchedArticle(null);
+    setResolvedSlugState(null);
+
+    getNewsItemBySlug(slugTrimmed, {
+      includeUnpublished: Boolean(isAuthorizedAdmin),
+      includeFuture: Boolean(isAuthorizedAdmin),
+    })
+      .then(art => {
+        if (cancelled) return;
+        const normalized = art ? normalizeNewsRecord(art) : null;
+        const visibleArticle =
+          normalized && (isAuthorizedAdmin || isNewsArticlePubliclyVisible(normalized))
+            ? normalized
+            : null;
+        setFetchedArticle(visibleArticle);
+        setResolvedSlugState({ slug: slugTrimmed, found: Boolean(visibleArticle) });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setFetchedArticle(null);
+        setResolvedSlugState({ slug: slugTrimmed, found: false });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [slugTrimmed, resolvedCategory, directMatch, isAuthorizedAdmin]);
+
+  if (!slugTrimmed) {
     return (
       <div className="container mx-auto px-4 md:px-8 pt-4 sm:pt-6 md:pt-8 pb-20 min-h-screen">
         <SEO 
@@ -120,14 +100,13 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
     );
   }
 
-  // Check if `:slug` is a known category (e.g. /news/jamb, /news/federal, /news/state, etc.)
-  if (CATEGORY_MAP[slugClean]) {
-    const categoryInfo = CATEGORY_MAP[slugClean];
+  // Check if `:slug` is a known category (e.g. /news/jamb, /news/federal, /news/waec, /news/admission, etc.)
+  if (resolvedCategory) {
     return (
       <div className="container mx-auto px-4 md:px-8 pt-4 sm:pt-6 md:pt-8 pb-20 min-h-screen">
         <SEO 
-          title={`${categoryInfo.title} | CampusAI.ng`} 
-          description={categoryInfo.desc}
+          title={`${resolvedCategory.meta.title} | CampusAI.ng`} 
+          description={resolvedCategory.meta.description}
           canonical={`/news/${slugClean}`}
         />
 
@@ -139,10 +118,10 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
             <span>Category Hub</span>
           </div>
           <h1 className="text-2xl md:text-4xl font-black tracking-tight text-white mb-2">
-            {categoryInfo.name} News & Official Bulletins
+            {resolvedCategory.headingName} News & Official Bulletins
           </h1>
           <p className="text-xs md:text-sm text-slate-300 font-medium max-w-2xl leading-relaxed">
-            {categoryInfo.desc}
+            {resolvedCategory.meta.description}
           </p>
         </div>
 
@@ -150,15 +129,20 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
           user={user} 
           onReadArticle={openArticle} 
           onLoginRequest={() => navigate('/login')} 
-          initialFilter={categoryInfo.name as any}
+          initialFilter={resolvedCategory.category as any}
         />
       </div>
     );
   }
 
+  const isResolvingArticle = !currentNews && resolvedSlugState?.slug !== slugTrimmed;
+  const isConfirmedNotFound = !currentNews && resolvedSlugState?.slug === slugTrimmed && !resolvedSlugState.found;
+
   // Otherwise, treat `:slug` as an individual article slug (e.g., /news/unilag-post-utme-2026)
   const filteredRelated = currentNews 
-    ? news.filter((n: NewsItem) => n.category === currentNews.category && n.id !== currentNews.id).slice(0, 3)
+    ? news
+        .filter((n: NewsItem) => matchesNewsCategory(n.category, currentNews.category) && n.id !== currentNews.id && isNewsArticlePubliclyVisible(n))
+        .slice(0, 3)
     : [];
 
   const handleSelectRelated = (article: NewsItem) => {
@@ -175,18 +159,27 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
           description={currentNews.excerpt || truncateCleanPlainText(currentNews.fullContent || (currentNews as any).content || '', 155)} 
           image={currentNews.image}
           article={true}
-          canonical={`/news/${slugClean}`}
+          canonical={`/news/${currentNews.slug || slugTrimmed}`}
         />
       )}
-      <NewsDetailView 
-        news={currentNews || undefined}
-        user={user} 
-        isAdmin={isAuthorizedAdmin}
-        onClose={closeArticle} 
-        onLoginRequest={() => navigate('/login')}
-        relatedNews={filteredRelated} 
-        onSelectRelated={handleSelectRelated} 
-      />
+      {isResolvingArticle ? (
+        <div className="bg-white dark:bg-gray-950 text-gray-900 dark:text-gray-100 min-h-screen w-full flex flex-col items-center justify-center space-y-4 p-6">
+          <div className="w-10 h-10 rounded-full border-4 border-blue-600 border-t-transparent animate-spin" />
+          <p className="text-sm font-black uppercase tracking-widest text-gray-500 dark:text-slate-300">Decrypting Intelligence...</p>
+        </div>
+      ) : (
+        <NewsDetailView 
+          key={slugTrimmed}
+          news={currentNews || undefined}
+          resolvedNotFound={isConfirmedNotFound}
+          user={user} 
+          isAdmin={isAuthorizedAdmin}
+          onClose={closeArticle} 
+          onLoginRequest={() => navigate('/login')}
+          relatedNews={filteredRelated} 
+          onSelectRelated={handleSelectRelated} 
+        />
+      )}
     </div>
   );
 };

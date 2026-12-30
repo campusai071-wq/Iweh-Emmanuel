@@ -9,10 +9,9 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { UniversityCategory, NewsItem } from '../types';
-import { MOCK_NEWS } from '../constants';
 import { fetchLiveNews, smartSearchAndVerifyNews } from '../services/geminiService';
 import { 
-  getCloudNews, archiveNewsItems, getGlobalSyncMetadata, 
+  getCloudNews, getLastCloudNewsError, archiveNewsItems, getGlobalSyncMetadata, 
   updateGlobalSyncMetadata, updateNewsItem, deleteNewsUpdate,
   logUserActivity, getStableNewsKey, normalizeCategory,
   getCloudNewsCount, getUserActivities, getSyncTime,
@@ -23,6 +22,13 @@ import {
 } from '../services/dbService';
 import { getLocalProfile } from '../services/userService';
 import { formatNewsPostTime } from '../utils/dateUtils';
+import {
+  NEWS_CATEGORIES,
+  getNewsCategorySlug,
+  isNewsArticlePubliclyVisible,
+  matchesNewsCategory,
+  normalizeNewsRecord,
+} from '../utils/newsNormalization';
 import AdUnit from './AdUnit';
 import QuotaModal from './QuotaModal';
 import NewsEditModal from './NewsEditModal';
@@ -43,23 +49,6 @@ const getNigerianDateDisplay = () =>
     timeZone: 'Africa/Lagos',
   }).toUpperCase();
 
-// ─── Timestamp normaliser ─────────────────────────────────────────────────────
-// Handles Firestore Timestamps, Date objects, ISO strings, and epoch numbers.
-// Returns 0 on failure — never throws.
-
-const toMs = (val: any): number => {
-  if (!val) return 0;
-  if (typeof val?.toMillis === 'function') return val.toMillis();
-  if (typeof val?.toDate   === 'function') return val.toDate().getTime();
-  if (typeof val === 'object') {
-    if ('seconds' in val) return val.seconds * 1000;
-    if ('_seconds' in val) return val._seconds * 1000;
-  }
-  if (typeof val === 'number') return val;
-  const t = new Date(val).getTime();
-  return isNaN(t) ? 0 : t;
-};
-
 // ─── Sort / Score helpers ─────────────────────────────────────────────────────
 
 const formatFallbackDate = (item: NewsItem): string => {
@@ -70,7 +59,7 @@ const formatFallbackDate = (item: NewsItem): string => {
 const getHotIndexScore = (item: NewsItem): number => {
   let score = 0;
 
-  const highPriority = ['JAMB', 'National', 'Federal', 'NYSC', 'Scholarships'];
+  const highPriority = ['JAMB', 'National', 'Federal', 'Admission', 'WAEC / NECO', 'NYSC', 'Scholarships'];
   if (highPriority.includes(item.category)) score += 40;
 
   const hotKeywords = [
@@ -102,17 +91,20 @@ const getHotIndexScore = (item: NewsItem): number => {
 
 export const UniversityAvatar: React.FC<{ category: string; title?: string }> = ({ category, title }) => {
   const gradient: Record<string, string> = {
-    Federal:      'from-blue-900 via-indigo-950 to-slate-950 text-blue-200 border-blue-500/30',
-    State:        'from-emerald-900 via-teal-950 to-slate-950 text-emerald-200 border-emerald-500/30',
-    Private:      'from-purple-900 via-fuchsia-950 to-slate-950 text-purple-200 border-purple-500/30',
-    JAMB:         'from-rose-900 via-red-950 to-slate-950 text-rose-200 border-rose-500/30',
-    Polytechnic:  'from-amber-900 via-orange-950 to-slate-950 text-amber-200 border-amber-500/30',
-    COE:          'from-cyan-900 via-blue-950 to-slate-950 text-cyan-200 border-cyan-500/30',
-    National:     'from-slate-900 via-gray-900 to-black text-gray-200 border-gray-700/30',
-    Jobs:         'from-emerald-900 via-green-950 to-slate-950 text-emerald-200 border-emerald-500/30',
-    Scholarships: 'from-amber-900 via-yellow-950 to-slate-950 text-yellow-200 border-yellow-500/30',
-    NYSC:         'from-green-900 via-emerald-950 to-slate-950 text-emerald-200 border-emerald-500/30',
-    Update:       'from-blue-900 via-indigo-950 to-slate-950 text-blue-200 border-blue-500/30',
+    Federal:             'from-blue-900 via-indigo-950 to-slate-950 text-blue-200 border-blue-500/30',
+    State:               'from-emerald-900 via-teal-950 to-slate-950 text-emerald-200 border-emerald-500/30',
+    Private:             'from-purple-900 via-fuchsia-950 to-slate-950 text-purple-200 border-purple-500/30',
+    JAMB:                'from-rose-900 via-red-950 to-slate-950 text-rose-200 border-rose-500/30',
+    Polytechnic:         'from-amber-900 via-orange-950 to-slate-950 text-amber-200 border-amber-500/30',
+    COE:                 'from-cyan-900 via-blue-950 to-slate-950 text-cyan-200 border-cyan-500/30',
+    Admission:           'from-sky-900 via-blue-950 to-slate-950 text-sky-200 border-sky-500/30',
+    'University Update': 'from-indigo-900 via-slate-900 to-slate-950 text-indigo-200 border-indigo-500/30',
+    'WAEC / NECO':       'from-teal-900 via-cyan-950 to-slate-950 text-teal-200 border-teal-500/30',
+    National:            'from-slate-900 via-gray-900 to-black text-gray-200 border-gray-700/30',
+    Jobs:                'from-emerald-900 via-green-950 to-slate-950 text-emerald-200 border-emerald-500/30',
+    Scholarships:        'from-amber-900 via-yellow-950 to-slate-950 text-yellow-200 border-yellow-500/30',
+    NYSC:                'from-green-900 via-emerald-950 to-slate-950 text-emerald-200 border-emerald-500/30',
+    Update:              'from-blue-900 via-indigo-950 to-slate-950 text-blue-200 border-blue-500/30',
   };
 
   const bgStyle = gradient[category || 'Update'] || gradient['Update'];
@@ -366,10 +358,10 @@ const readBookmarks = readBookmarkIds;
 // ─── Relevant categories per role ────────────────────────────────────────────
 
 const getRelevantCategories = (role?: string): UniversityCategory[] => {
-  if (role === 'Pre-Admission')      return ['JAMB', 'Federal', 'State', 'National', 'Scholarships'];
-  if (role === 'In-Campus')          return ['Federal', 'State', 'Private', 'Polytechnic', 'COE', 'Scholarships', 'Jobs'];
+  if (role === 'Pre-Admission')      return ['JAMB', 'Admission', 'WAEC / NECO', 'Federal', 'State', 'National', 'Scholarships'];
+  if (role === 'In-Campus')          return ['Federal', 'State', 'Private', 'Polytechnic', 'COE', 'University Update', 'Scholarships', 'Jobs'];
   if (role === 'Graduate/Alumni')    return ['National', 'Private', 'Jobs', 'NYSC'];
-  if (role === 'School/Institution') return ['National', 'Federal', 'State', 'Jobs'];
+  if (role === 'School/Institution') return ['National', 'Federal', 'State', 'University Update', 'Jobs'];
   return [];
 };
 
@@ -393,19 +385,25 @@ const NewsGrid: React.FC<NewsGridProps> = ({
   const [filter, setFilter] = useState<UniversityCategory | 'Bookmarks' | 'Latest' | 'Hot'>(
     isMiniPreview ? 'Latest' : initialFilter
   );
-  const [newsList, setNewsList]             = useState<NewsItem[]>(() => {
+  const initialCachedNews = useMemo(() => {
     try {
       const stored = localStorage.getItem('campusai_cached_news');
       if (stored) {
         const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed
+            .map(item => normalizeNewsRecord(item))
+            .filter(item => isNewsArticlePubliclyVisible(item));
+        }
       }
     } catch {}
-    return MOCK_NEWS;
-  });
+    return [] as NewsItem[];
+  }, []);
+
+  const [newsList, setNewsList]             = useState<NewsItem[]>(initialCachedNews);
   const [isLoading, setIsLoading]           = useState(false);
-  const [isLocalLoading, setIsLocalLoading] = useState(false);
-  const [lastCreatedAt, setLastCreatedAt] = useState<any>(null);
+  const [isLocalLoading, setIsLocalLoading] = useState<boolean>(() => initialCachedNews.length === 0);
+  const [archiveError, setArchiveError]     = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(true);
   const [isFetchingMore, setIsFetchingMore] = useState(false);
   const [bookmarks, setBookmarks]           = useState<string[]>(readBookmarks);
@@ -478,16 +476,8 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     } catch {}
     return 'Verified Archive';
   });
-  const [totalArchivedCount, setTotalArchivedCount] = useState<number>(() => {
-    try {
-      const stored = localStorage.getItem('campusai_cached_news');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed.length;
-      }
-    } catch {}
-    return MOCK_NEWS.length;
-  });
+  const [totalArchivedCount, setTotalArchivedCount] = useState<number>(initialCachedNews.length);
+  const [categoryTotalCount, setCategoryTotalCount] = useState<number>(initialCachedNews.length);
   const [isStale, setIsStale]               = useState(false);
   const [newlySyncedIds, setNewlySyncedIds] = useState<Set<string>>(new Set());
 
@@ -509,24 +499,48 @@ const NewsGrid: React.FC<NewsGridProps> = ({
   // ── Load from cloud DB ──────────────────────────────────────────────────────
 
   const loadLocalNews = useCallback(async (categoryFilter?: string, limitOverride?: number) => {
+    setArchiveError(null);
+    if (newsListRef.current.length === 0) {
+      setIsLocalLoading(true);
+    }
     try {
       const category = categoryFilter && ['Latest', 'Hot', 'All', 'Bookmarks'].includes(categoryFilter) ? undefined : categoryFilter;
-      const targetLimit = limitOverride || 50;
-      const cloudNews = await getCloudNews(false, false, category, undefined, targetLimit);
-      if (cloudNews && cloudNews.length > 0) {
-        const sorted = [...cloudNews].sort(sortNewsBySyncAndDate);
-        setNewsList(sorted);
-        setVisibleCount(INITIAL_VISIBLE_COUNT);
-        setLastCreatedAt(sorted[sorted.length - 1]?.createdAt || null);
-        setHasMore(sorted.length >= 10);
-        setTotalArchivedCount(prev => Math.max(prev, sorted.length));
+      const pageSize = limitOverride ?? (searchQueryRef.current.trim().length > 0 ? 5000 : 100);
+      const cloudNews = await getCloudNews(false, false, category, undefined, pageSize);
+      const fetchErr = typeof getLastCloudNewsError === 'function' ? getLastCloudNewsError() : null;
+      const sorted = [...(Array.isArray(cloudNews) ? cloudNews : [])].sort(sortNewsBySyncAndDate);
+
+      setNewsList(sorted);
+      setVisibleCount(INITIAL_VISIBLE_COUNT);
+
+      if (fetchErr && sorted.length === 0) {
+        setArchiveError(fetchErr);
+        setHasMore(false);
+        setCategoryTotalCount(0);
+      } else {
+        let overallCount = sorted.length;
+        let catCount = sorted.length;
+        try {
+          const [allEligibleCount, activeCatCount] = await Promise.all([
+            getCloudNewsCount(),
+            category ? getCloudNewsCount(category) : Promise.resolve(-1),
+          ]);
+          if (typeof allEligibleCount === 'number' && allEligibleCount >= 0) {
+            overallCount = category ? allEligibleCount : Math.max(allEligibleCount, sorted.length);
+            if (category && typeof activeCatCount === 'number' && activeCatCount >= 0) {
+              catCount = activeCatCount;
+            } else if (!category) {
+              catCount = overallCount;
+            }
+          }
+        } catch {}
+
+        const moreAvailable = sorted.length >= pageSize && catCount > sorted.length;
+        setHasMore(moreAvailable);
+        setTotalArchivedCount(prev => (overallCount > 0 ? overallCount : (sorted.length > 0 ? Math.max(prev, sorted.length) : 0)));
+        setCategoryTotalCount(moreAvailable ? catCount : sorted.length);
       }
-      
-      try {
-        const liveCount = await getCloudNewsCount();
-        setTotalArchivedCount(prev => Math.max(prev, liveCount));
-      } catch (e) {}
-      
+
       setBookmarks(readBookmarks());
 
       const lastSync = localStorage.getItem('campusai_last_auto_sync_ts');
@@ -543,19 +557,23 @@ const NewsGrid: React.FC<NewsGridProps> = ({
       if (!profile.is_premium) {
         setUsagePercent(Math.min(100, ((profile.daily_requests || 0) / 10) * 100));
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error("NewsGrid: loadLocalNews error:", e);
+      if (newsListRef.current.length === 0) {
+        setArchiveError(e?.message || 'Unable to load news archive from cloud.');
+      }
+      setHasMore(false);
     } finally {
       setIsLocalLoading(false);
     }
   }, []);
 
-  // Trigger slightly larger cloud fetch when user starts searching across records
+  // Trigger full cloud search pool when user enters a query
   useEffect(() => {
     if (searchQuery.trim().length > 0) {
       if (!hasFetchedAllForSearch) {
         setHasFetchedAllForSearch(true);
-        loadLocalNews(filter, 100);
+        loadLocalNews(filter, 5000);
       }
     } else {
       if (hasFetchedAllForSearch) {
@@ -570,29 +588,32 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     setIsFetchingMore(true);
     try {
       const category = categoryFilter && ['Latest', 'Hot', 'All', 'Bookmarks'].includes(categoryFilter) ? undefined : categoryFilter;
-      const newNews = await getCloudNews(false, false, category, lastCreatedAt, 100);
-      
+      const pageSize = 100;
+      const currentLoaded = newsListRef.current.length;
+      const newNews = await getCloudNews(false, false, category, { __offset: currentLoaded }, pageSize);
+
       if (!newNews || newNews.length === 0) {
         setHasMore(false);
       } else {
+        let addedCount = 0;
         setNewsList(prev => {
-          const existingIds = new Set(prev.map(n => n.id || n.slug));
-          const uniqueNew = newNews.filter(n => !existingIds.has(n.id || n.slug));
+          const existingKeys = new Set(prev.map(n => n.id || n.slug));
+          const uniqueNew = newNews.filter(n => !existingKeys.has(n.id || n.slug));
+          addedCount = uniqueNew.length;
           if (uniqueNew.length === 0) {
-            setHasMore(false);
             return prev;
           }
           return [...prev, ...uniqueNew];
         });
-        setLastCreatedAt(newNews[newNews.length - 1].createdAt);
-        setHasMore(newNews.length >= 25);
+        const newTotalLoaded = currentLoaded + addedCount;
+        setHasMore(addedCount > 0 && newNews.length >= pageSize && (categoryTotalCount === 0 || newTotalLoaded < categoryTotalCount));
       }
     } catch (e) {
       console.error("NewsGrid: fetchMoreNews error:", e);
     } finally {
       setIsFetchingMore(false);
     }
-  }, [lastCreatedAt, hasMore, isFetchingMore]);
+  }, [hasMore, isFetchingMore, categoryTotalCount]);
 
   // ── Sync live news from AI ──────────────────────────────────────────────────
   // FIX: Replaced permanent sessionStorage lock with a concurrent-only guard
@@ -857,8 +878,8 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     };
     
     const handleNewsUpdate = () => {
-      // If a search is currently active, re-fetch the search pool with a capped limit
-      loadLocalNews(filter, searchQueryRef.current.trim().length > 0 ? 100 : undefined);
+      // If a search is currently active, re-fetch the full search pool
+      loadLocalNews(filter, searchQueryRef.current.trim().length > 0 ? 5000 : undefined);
     };
 
     window.addEventListener('campusai_news_updated', handleNewsUpdate);
@@ -885,14 +906,15 @@ const NewsGrid: React.FC<NewsGridProps> = ({
       const catMatch =
         filter === 'All' || filter === 'Latest' ? true :
         filter === 'Bookmarks' ? bookmarks.includes(item.id) :
-        item.category === filter;
+        matchesNewsCategory(item.category, filter);
 
+      const q = searchQuery.toLowerCase();
       const searchMatch =
         !searchQuery.trim() ||
-        item.title?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (item.excerpt && item.excerpt.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (item.fullContent && item.fullContent.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (item.tags?.some(t => t.toLowerCase().includes(searchQuery.toLowerCase())));
+        item.title?.toLowerCase().includes(q) ||
+        (item.excerpt && item.excerpt.toLowerCase().includes(q)) ||
+        ((item.fullContent || item.content || '').toLowerCase().includes(q)) ||
+        (item.tags?.some(t => t.toLowerCase().includes(q)));
 
       return catMatch && searchMatch;
     });
@@ -917,25 +939,63 @@ const NewsGrid: React.FC<NewsGridProps> = ({
           </p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 md:gap-8">
-          {filteredNews.slice(0, 4).map((news, index) => {
-            const rel = getRelevantCategories(user?.role);
-            return (
-              <NewsCard
-                key={`${news.id}-${index}`}
-                news={news}
-                onRead={() => onReadArticle(news)}
-                onDiscuss={() => handleDiscussAi(news)}
-                isBookmarked={bookmarks.includes(news.id)}
-                isRelevant={rel.includes(news.category)}
-                onToggleBookmark={toggleBookmark}
-                isAdmin={isUserAdmin}
-                onEdit={() => handleEditNews(news)}
-                onDelete={() => handleDeleteNews(news)}
-              />
-            );
-          })}
-        </div>
+        {isLocalLoading && filteredNews.length === 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 md:gap-8">
+            {[1, 2, 3, 4].map(i => (
+              <div key={i} className="animate-pulse bg-white dark:bg-gray-900 border border-gray-150 dark:border-gray-800 rounded-[32px] p-6 h-80 flex flex-col justify-between shadow-xs">
+                <div className="space-y-4">
+                  <div className="h-4 bg-gray-200 dark:bg-gray-800 rounded-full w-1/3" />
+                  <div className="h-7 bg-gray-200 dark:bg-gray-800 rounded-2xl w-full" />
+                  <div className="h-3 bg-gray-200 dark:bg-gray-800 rounded-full w-5/6" />
+                </div>
+                <div className="h-10 bg-gray-200 dark:bg-gray-800 rounded-xl w-full mt-4" />
+              </div>
+            ))}
+          </div>
+        ) : archiveError && filteredNews.length === 0 ? (
+          <div className="max-w-xl mx-auto py-10 text-center space-y-4 bg-amber-500/5 border border-amber-500/20 rounded-3xl p-6">
+            <p className="text-xs font-black uppercase tracking-widest text-amber-600 dark:text-amber-400">
+              Unable to Load Live Updates
+            </p>
+            <p className="text-xs text-gray-500 dark:text-slate-300 font-semibold">{archiveError}</p>
+            <button
+              type="button"
+              onClick={() => loadLocalNews(filter)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl text-[10px] font-black uppercase tracking-widest cursor-pointer"
+            >
+              <RefreshCw size={12} /> Retry
+            </button>
+          </div>
+        ) : filteredNews.length === 0 ? (
+          <div className="max-w-xl mx-auto py-10 text-center space-y-3 bg-gray-50 dark:bg-gray-900/50 border border-gray-200 dark:border-gray-800 rounded-3xl p-6">
+            <p className="text-xs font-black uppercase tracking-widest text-gray-600 dark:text-slate-300">
+              No Published Reports Available Yet
+            </p>
+            <p className="text-xs text-gray-500 dark:text-slate-400 font-medium">
+              Verified admission bulletins and campus dispatches will appear here as soon as they are published.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 md:gap-8">
+            {filteredNews.slice(0, 4).map((news, index) => {
+              const rel = getRelevantCategories(user?.role);
+              return (
+                <NewsCard
+                  key={`${news.id}-${index}`}
+                  news={news}
+                  onRead={() => onReadArticle(news)}
+                  onDiscuss={() => handleDiscussAi(news)}
+                  isBookmarked={bookmarks.includes(news.id)}
+                  isRelevant={rel.some(cat => matchesNewsCategory(news.category, cat))}
+                  onToggleBookmark={toggleBookmark}
+                  isAdmin={isUserAdmin}
+                  onEdit={() => handleEditNews(news)}
+                  onDelete={() => handleDeleteNews(news)}
+                />
+              );
+            })}
+          </div>
+        )}
 
         <div className="mt-12 text-center">
           <button
@@ -943,7 +1003,9 @@ const NewsGrid: React.FC<NewsGridProps> = ({
             onClick={() => { window.scrollTo(0, 0); navigate('/news'); }}
             className="inline-flex items-center gap-2.5 px-8 py-4 bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-blue-500 hover:to-cyan-400 text-white rounded-[24px] font-black text-xs uppercase tracking-widest shadow-xl transition-all hover:scale-105 active:scale-95 cursor-pointer"
           >
-            Open Full News & Updates Portal ({totalArchivedCount}+ Reports) <ArrowRight size={14} />
+            {totalArchivedCount > 0
+              ? `Open Full News & Updates Portal (${totalArchivedCount} Reports)`
+              : 'Open Full News & Updates Portal'} <ArrowRight size={14} />
           </button>
         </div>
       </section>
@@ -965,7 +1027,11 @@ const NewsGrid: React.FC<NewsGridProps> = ({
           <div className="flex flex-col gap-2.5">
             <div className="inline-flex items-center gap-2.5 px-5 py-2 bg-black/10 dark:bg-black/40 border border-gray-100 dark:border-white/10 rounded-full w-fit shadow-sm">
               <Box size={16} className="text-cyan-400" />
-              <span className="text-sm font-black dark:text-white uppercase tracking-widest">{totalArchivedCount}+ ARCHIVED</span>
+              <span className="text-sm font-black dark:text-white uppercase tracking-widest">
+                {archiveError && totalArchivedCount === 0
+                  ? 'ARCHIVE UNAVAILABLE'
+                  : `${totalArchivedCount} ARCHIVED`}
+              </span>
             </div>
 
             <div className="inline-flex items-center gap-2 px-4 py-1.5 bg-emerald-500/5 border border-emerald-500/10 rounded-full w-fit">
@@ -1051,7 +1117,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
               <Timer size={11} /> Latest
             </button>
             <div className="w-px bg-gray-100 dark:bg-gray-700 mx-1 my-1.5 shrink-0" />
-            {['All', 'Federal', 'State', 'Private', 'JAMB', 'Polytechnic', 'COE', 'National', 'Jobs', 'Scholarships', 'NYSC', 'Bookmarks'].map(cat => (
+            {['All', ...NEWS_CATEGORIES, 'Bookmarks'].map(cat => (
               <button 
                 key={cat} 
                 onClick={() => {
@@ -1059,10 +1125,14 @@ const NewsGrid: React.FC<NewsGridProps> = ({
                   if (cat === 'All' || cat === 'Bookmarks') {
                     navigate('/news');
                   } else {
-                    navigate(`/news/${cat.toLowerCase()}`);
+                    navigate(`/news/${getNewsCategorySlug(cat)}`);
                   }
                 }} 
-                className={`px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all whitespace-nowrap cursor-pointer ${filter === cat ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/20' : 'text-gray-500 hover:text-blue-600'}`}
+                className={`px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all whitespace-nowrap cursor-pointer ${
+                  filter === cat || (filter !== 'All' && filter !== 'Bookmarks' && filter !== 'Hot' && filter !== 'Latest' && cat !== 'All' && cat !== 'Bookmarks' && matchesNewsCategory(filter, cat))
+                    ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/20'
+                    : 'text-gray-500 hover:text-blue-600'
+                }`}
               >
                 {cat}
               </button>
@@ -1142,7 +1212,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
                   onRead={() => onReadArticle(news)}
                   onDiscuss={() => handleDiscussAi(news)}
                   isBookmarked={bookmarks.includes(news.id)}
-                  isRelevant={rel.includes(news.category)}
+                  isRelevant={rel.some(cat => matchesNewsCategory(news.category, cat))}
                   onTagClick={tag => setSearchQuery(tag)}
                   onToggleBookmark={toggleBookmark}
                   isAdmin={isUserAdmin}
@@ -1197,6 +1267,26 @@ const NewsGrid: React.FC<NewsGridProps> = ({
                   </button>
                 </div>
               </div>
+            ) : archiveError && filteredNews.length === 0 ? (
+              <div className="space-y-6 bg-amber-500/5 border border-amber-500/20 rounded-3xl p-8">
+                <div className="w-16 h-16 bg-amber-500/10 rounded-[24px] flex items-center justify-center mx-auto border border-amber-500/20">
+                  <Database size={28} className="text-amber-500" />
+                </div>
+                <div className="space-y-1.5">
+                  <p className="text-sm font-black text-gray-900 dark:text-white uppercase tracking-widest">
+                    Unable to Load News Archive
+                  </p>
+                  <p className="text-xs text-gray-500 dark:text-slate-300 font-bold max-w-sm mx-auto leading-relaxed">
+                    {archiveError}
+                  </p>
+                </div>
+                <button
+                  onClick={() => loadLocalNews(filter)}
+                  className="inline-flex items-center gap-2 px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all shadow-md active:scale-95 cursor-pointer"
+                >
+                  <RefreshCw size={12} /> Retry Loading Archive
+                </button>
+              </div>
             ) : filteredNews.length === 0 ? (
               <div className="space-y-6">
                 <div className="w-20 h-20 bg-amber-500/10 dark:bg-amber-500/5 rounded-[32px] flex items-center justify-center mx-auto border border-amber-500/20">
@@ -1204,12 +1294,18 @@ const NewsGrid: React.FC<NewsGridProps> = ({
                 </div>
                 <div className="space-y-1.5">
                   <p className="text-sm font-black text-gray-900 dark:text-white uppercase tracking-widest">
-                    {filter === 'Bookmarks' ? 'No Bookmarked Articles Yet' : 'No Matches in Internal Index'}
+                    {filter === 'Bookmarks'
+                      ? 'No Bookmarked Articles Yet'
+                      : searchQuery.trim()
+                        ? 'No Matching Articles Found'
+                        : 'No Published Articles in This Feed Yet'}
                   </p>
                   <p className="text-xs text-gray-400 font-bold max-w-sm mx-auto leading-relaxed">
                     {filter === 'Bookmarks'
                       ? 'You have not saved any articles to your bookmarks. Tap the bookmark icon on any news card to save it for instant reading.'
-                      : "This news isn't in your offline synchronization index. Let the AI agent scan live internet feeds directly?"}
+                      : searchQuery.trim()
+                        ? 'No published reports matched your search terms. Try another keyword or run an AI Factcheck.'
+                        : 'No published articles match this category right now.'}
                   </p>
                 </div>
                 {filter === 'Bookmarks' ? (
@@ -1254,45 +1350,51 @@ const NewsGrid: React.FC<NewsGridProps> = ({
       </AnimatePresence>
 
       {/* Load more */}
-      {(!isLocalLoading && filteredNews.length > 0) && (
-        <div className="mt-12 text-center pb-12 flex flex-col items-center justify-center gap-3">
-          <div className="text-xs font-bold text-gray-500 dark:text-slate-300">
-            Showing <span className="text-blue-600 dark:text-cyan-400 font-black">{Math.min(visibleCount, filteredNews.length)}</span> of <span className="font-black text-gray-900 dark:text-white">{filteredNews.length}</span> reports {totalArchivedCount > filteredNews.length ? `(${totalArchivedCount}+ total in database)` : ''}
-          </div>
-
-          {filteredNews.length > visibleCount || hasMore ? (
-            <button 
-              onClick={() => {
-                const nextVisible = visibleCount + REVEAL_STEP;
-                setVisibleCount(nextVisible);
-                if (nextVisible >= filteredNews.length && hasMore && !isFetchingMore) {
-                  fetchMoreNews(filter);
-                }
-              }} 
-              disabled={isFetchingMore}
-              className="inline-flex items-center gap-2 px-10 py-4 bg-gray-900 dark:bg-white text-white dark:text-gray-900 border-2 border-transparent rounded-3xl font-black text-[11px] uppercase tracking-widest hover:bg-blue-600 dark:hover:bg-cyan-400 dark:hover:text-black transition-all cursor-pointer disabled:opacity-50 shadow-xl"
-            >
-              {isFetchingMore ? (
-                <>
-                  <RefreshCw size={16} className="animate-spin" /> Fetching More Reports...
-                </>
-              ) : filteredNews.length > visibleCount ? (
-                <>
-                  Reveal More Articles ({filteredNews.length - visibleCount} in feed) <Plus size={16} />
-                </>
-              ) : (
-                <>
-                  Load Next Page from Cloud Archive <Plus size={16} />
-                </>
-              )}
-            </button>
-          ) : (
-            <div className="text-gray-400 dark:text-gray-500 font-bold text-[10px] uppercase tracking-widest py-2">
-              ✓ All {filteredNews.length} reports loaded from Archive
+      {(!isLocalLoading && filteredNews.length > 0) && (() => {
+        const displayTotal =
+          searchQuery.trim() || filter === 'Bookmarks' || !hasMore
+            ? filteredNews.length
+            : Math.max(filteredNews.length, categoryTotalCount);
+        return (
+          <div className="mt-12 text-center pb-12 flex flex-col items-center justify-center gap-3">
+            <div className="text-xs font-bold text-gray-500 dark:text-slate-300">
+              Showing <span className="text-blue-600 dark:text-cyan-400 font-black">{Math.min(visibleCount, filteredNews.length)}</span> of <span className="font-black text-gray-900 dark:text-white">{displayTotal}</span> reports {totalArchivedCount > displayTotal ? `(${totalArchivedCount} total eligible in archive)` : ''}
             </div>
-          )}
-        </div>
-      )}
+
+            {filteredNews.length > visibleCount || hasMore ? (
+              <button 
+                onClick={() => {
+                  const nextVisible = visibleCount + REVEAL_STEP;
+                  setVisibleCount(nextVisible);
+                  if (nextVisible >= filteredNews.length && hasMore && !isFetchingMore) {
+                    fetchMoreNews(filter);
+                  }
+                }} 
+                disabled={isFetchingMore}
+                className="inline-flex items-center gap-2 px-10 py-4 bg-gray-900 dark:bg-white text-white dark:text-gray-900 border-2 border-transparent rounded-3xl font-black text-[11px] uppercase tracking-widest hover:bg-blue-600 dark:hover:bg-cyan-400 dark:hover:text-black transition-all cursor-pointer disabled:opacity-50 shadow-xl"
+              >
+                {isFetchingMore ? (
+                  <>
+                    <RefreshCw size={16} className="animate-spin" /> Fetching More Reports...
+                  </>
+                ) : filteredNews.length > visibleCount ? (
+                  <>
+                    Reveal More Articles ({filteredNews.length - visibleCount} loaded) <Plus size={16} />
+                  </>
+                ) : (
+                  <>
+                    Load Next Page from Cloud Archive <Plus size={16} />
+                  </>
+                )}
+              </button>
+            ) : (
+              <div className="text-gray-400 dark:text-gray-500 font-bold text-[10px] uppercase tracking-widest py-2">
+                ✓ All {filteredNews.length} reports loaded from Archive
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <QuotaModal
         isOpen={isQuotaModalOpen}

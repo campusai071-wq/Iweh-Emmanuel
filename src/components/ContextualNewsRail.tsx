@@ -8,9 +8,9 @@ import {
 } from 'lucide-react';
 import { NewsItem } from '../types';
 import { getCloudNews } from '../services/dbService';
-import { MOCK_NEWS } from '../constants';
 import { formatNewsPostTime } from '../utils/dateUtils';
 import { slugify } from '../services/utils';
+import { isNewsArticlePubliclyVisible, matchesNewsCategory, normalizeNewsRecord } from '../utils/newsNormalization';
 
 interface ContextConfig {
   title: string;
@@ -29,7 +29,7 @@ const CONTEXT_MAPPINGS: Record<string, ContextConfig> = {
     badge: 'Admission Cutoffs',
     badgeColor: 'bg-blue-500/10 text-blue-500 border-blue-500/20',
     icon: Calculator,
-    categories: ['JAMB', 'Federal', 'State', 'Polytechnic'],
+    categories: ['JAMB', 'Admission', 'Federal', 'State', 'Polytechnic'],
     keywords: ['cutoff', 'cut-off', 'aggregate', 'screening', 'merit', 'post-utme', 'departmental', 'catchment']
   },
   cbt: {
@@ -38,7 +38,7 @@ const CONTEXT_MAPPINGS: Record<string, ContextConfig> = {
     badge: 'Exam Prep',
     badgeColor: 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20',
     icon: BookOpen,
-    categories: ['JAMB', 'WAEC', 'NECO'],
+    categories: ['JAMB', 'WAEC / NECO'],
     keywords: ['jamb', 'cbt', 'target', 'syllabus', 'score', 'mock', 'utme', 'practice', 'physics', 'chemistry', 'biology']
   },
   universities: {
@@ -47,7 +47,7 @@ const CONTEXT_MAPPINGS: Record<string, ContextConfig> = {
     badge: 'Institutions',
     badgeColor: 'bg-purple-500/10 text-purple-500 border-purple-500/20',
     icon: GraduationCap,
-    categories: ['Federal', 'State', 'Private', 'Polytechnic', 'COE'],
+    categories: ['Federal', 'State', 'Private', 'Polytechnic', 'COE', 'University Update'],
     keywords: ['university', 'senate', 'polytechnic', 'accreditation', 're-opening', 'calendar', 'faculty', 'resumption']
   },
   caps: {
@@ -56,7 +56,7 @@ const CONTEXT_MAPPINGS: Record<string, ContextConfig> = {
     badge: 'CAPS & Screening',
     badgeColor: 'bg-amber-500/10 text-amber-500 border-amber-500/20',
     icon: CheckCircle2,
-    categories: ['JAMB', 'National'],
+    categories: ['JAMB', 'Admission', 'National'],
     keywords: ['caps', 'clearance', 'acceptance', 'admission list', 'matriculation', 'transfer', 'o-level upload']
   },
   opportunities: {
@@ -135,11 +135,14 @@ export const ContextualNewsRail: React.FC<ContextualNewsRailProps> = ({ onReadAr
       try {
         const raw = await getCloudNews(false, false, undefined, null, 25);
         if (isMounted) {
-          setAllNews(raw && raw.length > 0 ? raw : MOCK_NEWS);
+          const valid = (Array.isArray(raw) ? raw : [])
+            .map(item => normalizeNewsRecord(item))
+            .filter(item => isNewsArticlePubliclyVisible(item));
+          setAllNews(valid);
         }
       } catch (e) {
         if (isMounted) {
-          setAllNews(MOCK_NEWS);
+          setAllNews([]);
         }
       }
     };
@@ -160,9 +163,7 @@ export const ContextualNewsRail: React.FC<ContextualNewsRailProps> = ({ onReadAr
       let score = 0;
       const titleLower = (article.title || '').toLowerCase();
       const excerptLower = (article.excerpt || '').toLowerCase();
-      const cat = article.category;
-
-      if (config.categories.includes(cat)) {
+      if (config.categories.some(cat => matchesNewsCategory(article.category, cat))) {
         score += 3;
       }
 

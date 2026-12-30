@@ -1,5 +1,11 @@
 import * as path from 'path';
-import { MOCK_NEWS } from '../src/constants.js';
+import {
+  evaluateNewsPublicationTiming,
+  isNewsArticlePubliclyVisible,
+  normalizeNewsDate,
+  normalizeNewsRecord,
+  resolveNewsCategoryFromSlug,
+} from '../src/utils/newsNormalization.js';
 
 function formatDate(val: any): string {
   if (!val) return new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
@@ -36,45 +42,292 @@ function formatIsoDate(val: any): string {
   return new Date().toISOString();
 }
 
-function renderMarkdownToHtml(markdown: string): string {
-  if (!markdown) return '';
-  
-  // Normalize line endings
-  let text = markdown.replace(/\r\n/g, '\n');
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/g;
 
-  // Convert markdown headers
-  text = text.replace(/^### (.*$)/gim, '<h3 style="font-size: 1.25rem; font-weight: 800; margin-top: 1.5rem; margin-bottom: 0.75rem; color: #0f172a;">$1</h3>');
-  text = text.replace(/^## (.*$)/gim, '<h2 style="font-size: 1.5rem; font-weight: 800; margin-top: 2rem; margin-bottom: 1rem; color: #0f172a;">$1</h2>');
-  text = text.replace(/^# (.*$)/gim, '<h1 style="font-size: 1.875rem; font-weight: 900; margin-top: 2rem; margin-bottom: 1rem; color: #0f172a;">$1</h1>');
-
-  // Convert bold and italics
-  text = text.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-  text = text.replace(/\*(.*?)\*/g, '<em>$1</em>');
-
-  // Convert links
-  text = text.replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" style="color: #2563eb; text-decoration: underline;" target="_blank" rel="noopener noreferrer">$1</a>');
-
-  // Convert unordered lists
-  text = text.replace(/^\s*[\-\*]\s+(.*$)/gim, '<li style="margin-bottom: 0.5rem; line-height: 1.6;">$1</li>');
-  text = text.replace(/(<li style="margin-bottom: 0.5rem; line-height: 1.6;">.*<\/li>\n?)+/g, '<ul style="margin-top: 1rem; margin-bottom: 1rem; padding-left: 1.5rem; list-style-type: disc;">$&</ul>');
-
-  // Paragraphs
-  const blocks = text.split(/\n\s*\n/);
-  const htmlBlocks = blocks.map(block => {
-    const trimmed = block.trim();
-    if (!trimmed) return '';
-    if (trimmed.startsWith('<h') || trimmed.startsWith('<ul') || trimmed.startsWith('<li')) {
-      return trimmed;
-    }
-    return `<p style="margin-bottom: 1.25rem; line-height: 1.8; font-size: 1.125rem; color: #334155;">${trimmed.replace(/\n/g, '<br/>')}</p>`;
-  });
-
-  return htmlBlocks.filter(Boolean).join('\n');
+export function escapeHtml(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(LONE_SURROGATE_RE, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-// High-performance SEO injection cache to prevent blocking initial HTML server responses
-const seoCache = new Map<string, { html: string; timestamp: number }>();
-const SEO_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes cache
+export function safeDecodeSlug(raw: string): string {
+  if (!raw) return '';
+  try {
+    return decodeURIComponent(raw).replace(CONTROL_CHAR_RE, '').replace(LONE_SURROGATE_RE, '');
+  } catch {
+    return String(raw).replace(CONTROL_CHAR_RE, '').replace(LONE_SURROGATE_RE, '');
+  }
+}
+
+export function safeUrl(
+  raw: unknown,
+  opts: { allowRelative?: boolean; fallback?: string } = {}
+): string {
+  const allowRelative = opts.allowRelative ?? true;
+  const fallback = opts.fallback ?? '';
+  if (typeof raw !== 'string') return fallback;
+
+  const trimmed = raw.trim().replace(CONTROL_CHAR_RE, '');
+  if (!trimmed) return fallback;
+
+  // Reject protocol-relative URLs (//evil.com) and backslash variants (/\evil.com, \evil.com)
+  if (trimmed.startsWith('//') || trimmed.startsWith('/\\') || trimmed.startsWith('\\')) return fallback;
+
+  if (allowRelative) {
+    if (trimmed.startsWith('#')) {
+      return /^#[^\s<>"'\\]*$/.test(trimmed) ? trimmed : fallback;
+    }
+    if (trimmed.startsWith('/')) {
+      // Permit single-slash relative paths without whitespace, angle brackets, quotes, or backslashes
+      return /[\s<>"'\\]/.test(trimmed) ? fallback : trimmed;
+    }
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return fallback;
+    }
+    if (parsed.username || parsed.password) {
+      return fallback;
+    }
+    return parsed.toString();
+  } catch {
+    return fallback;
+  }
+}
+
+export function safeJsonForScript(obj: unknown): string {
+  const cleanLd = sanitizeJsonLdObject(obj);
+  return JSON.stringify(cleanLd, null, 2)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+export function replaceSafe(source: string, pattern: RegExp | string, replacement: string): string {
+  return source.replace(pattern as any, () => replacement);
+}
+
+function safeTruncateCodePoints(str: string, maxLen: number): string {
+  const clean = String(str || '').replace(LONE_SURROGATE_RE, '');
+  const codePoints = Array.from(clean);
+  if (codePoints.length <= maxLen) return clean;
+  const targetLen = Math.max(0, maxLen - 3);
+  const slice = codePoints.slice(0, targetLen).join('');
+  const lastSpace = slice.lastIndexOf(' ');
+  const minWordBreak = Math.floor(maxLen * 0.4);
+  const result = lastSpace > minWordBreak ? slice.slice(0, lastSpace) : slice;
+  return result.replace(LONE_SURROGATE_RE, '').trimEnd() + '...';
+}
+
+function formatInlineFormatting(escapedText: string): string {
+  // Input MUST already be HTML-escaped so raw tags cannot become executable HTML.
+  // Split out code spans first so bold/italic regexes never mutate content inside <code>.
+  const parts = escapedText.split(/(`[^`\n]+`)/g);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) {
+        const code = part.slice(1, -1);
+        return `<code style="background-color: #f1f5f9; padding: 0.1rem 0.35rem; border-radius: 4px; font-size: 0.92em;">${code}</code>`;
+      }
+      return part
+        .replace(/\*\*([^\n*]+?)\*\*/g, (_m, bold) => `<strong>${bold}</strong>`)
+        .replace(/__([^\n_]+?)__/g, (_m, bold) => `<strong>${bold}</strong>`)
+        .replace(/\*([^\n*]+?)\*/g, (_m, italic) => `<em>${italic}</em>`);
+    })
+    .join('');
+}
+
+function renderInlineMarkdown(rawText: string): string {
+  if (!rawText) return '';
+  const clean = rawText.replace(LONE_SURROGATE_RE, '');
+  // Match Markdown links [label](url) (ignoring image prefix handled cleanly)
+  const linkRe = /(!?)\[([^\]]+)\]\(([^)\s]+)\)/g;
+  let result = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = linkRe.exec(clean)) !== null) {
+    const [full, bang, rawLabel, rawHref] = match;
+    if (match.index > lastIndex) {
+      result += formatInlineFormatting(escapeHtml(clean.slice(lastIndex, match.index)));
+    }
+    const labelHtml = formatInlineFormatting(escapeHtml(rawLabel));
+    const validatedHref = safeUrl(rawHref, { allowRelative: true, fallback: '' });
+
+    if (bang === '!') {
+      // Do not emit raw untrusted inline <img> tags in SSR fallback; preserve safe alt text
+      result += labelHtml;
+    } else if (validatedHref) {
+      const isExternal = validatedHref.startsWith('http://') || validatedHref.startsWith('https://');
+      const attrs = isExternal ? ' target="_blank" rel="noopener noreferrer"' : '';
+      result += `<a href="${escapeHtml(validatedHref)}" style="color: #2563eb; text-decoration: underline;"${attrs}>${labelHtml}</a>`;
+    } else {
+      // Unsafe link scheme (e.g., javascript:, data:, vbscript:) -> inert escaped text
+      result += labelHtml;
+    }
+    lastIndex = match.index + full.length;
+  }
+
+  if (lastIndex < clean.length) {
+    result += formatInlineFormatting(escapeHtml(clean.slice(lastIndex)));
+  }
+
+  return result;
+}
+
+function splitMarkdownTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map(cell => cell.trim());
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) return false;
+  const cells = splitMarkdownTableRow(trimmed);
+  return cells.length >= 1 && cells.every(c => /^:?-{3,}:?$/.test(c));
+}
+
+export function renderMarkdownToHtml(markdown: string): string {
+  if (!markdown) return '';
+
+  const lines = markdown.replace(/\r\n/g, '\n').replace(LONE_SURROGATE_RE, '').split('\n');
+  const htmlBlocks: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Headings
+    const h3 = trimmed.match(/^###\s+(.+)$/);
+    if (h3) {
+      htmlBlocks.push(`<h3 style="font-size: 1.25rem; font-weight: 800; margin-top: 1.5rem; margin-bottom: 0.75rem; color: #0f172a;">${renderInlineMarkdown(h3[1])}</h3>`);
+      i++;
+      continue;
+    }
+    const h2 = trimmed.match(/^##\s+(.+)$/);
+    if (h2) {
+      htmlBlocks.push(`<h2 style="font-size: 1.5rem; font-weight: 800; margin-top: 2rem; margin-bottom: 1rem; color: #0f172a;">${renderInlineMarkdown(h2[1])}</h2>`);
+      i++;
+      continue;
+    }
+    const h1 = trimmed.match(/^#\s+(.+)$/);
+    if (h1) {
+      htmlBlocks.push(`<h1 style="font-size: 1.875rem; font-weight: 900; margin-top: 2rem; margin-bottom: 1rem; color: #0f172a;">${renderInlineMarkdown(h1[1])}</h1>`);
+      i++;
+      continue;
+    }
+
+    // Markdown pipe tables
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitMarkdownTableRow(trimmed);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim() !== '') {
+        bodyRows.push(splitMarkdownTableRow(lines[i]));
+        i++;
+      }
+      const thead = `<thead><tr>${headers
+        .map(h => `<th style="border: 1px solid #cbd5e1; padding: 0.6rem 0.75rem; text-align: left; background-color: #f8fafc; font-weight: 700;">${renderInlineMarkdown(h)}</th>`)
+        .join('')}</tr></thead>`;
+      const tbody = bodyRows.length
+        ? `<tbody>${bodyRows
+            .map(row => `<tr>${row
+              .map(cell => `<td style="border: 1px solid #cbd5e1; padding: 0.6rem 0.75rem; text-align: left;">${renderInlineMarkdown(cell)}</td>`)
+              .join('')}</tr>`)
+            .join('')}</tbody>`
+        : '';
+      htmlBlocks.push(`<table style="width: 100%; border-collapse: collapse; margin: 1.5rem 0; font-size: 0.95rem; color: #334155;">${thead}${tbody}</table>`);
+      continue;
+    }
+
+    // Unordered list
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const itemText = lines[i].replace(/^\s*[-*]\s+/, '');
+        items.push(`<li style="margin-bottom: 0.5rem; line-height: 1.6;">${renderInlineMarkdown(itemText)}</li>`);
+        i++;
+      }
+      htmlBlocks.push(`<ul style="margin-top: 1rem; margin-bottom: 1rem; padding-left: 1.5rem; list-style-type: disc;">${items.join('')}</ul>`);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const itemText = lines[i].replace(/^\s*\d+\.\s+/, '');
+        items.push(`<li style="margin-bottom: 0.5rem; line-height: 1.6;">${renderInlineMarkdown(itemText)}</li>`);
+        i++;
+      }
+      htmlBlocks.push(`<ol style="margin-top: 1rem; margin-bottom: 1rem; padding-left: 1.5rem; list-style-type: decimal;">${items.join('')}</ol>`);
+      continue;
+    }
+
+    // Paragraph (accumulate consecutive plain lines until blank line or block start)
+    const paraLines: string[] = [];
+    while (i < lines.length) {
+      const cur = lines[i];
+      const curTrimmed = cur.trim();
+      if (!curTrimmed) break;
+      if (
+        paraLines.length > 0 &&
+        (/^#{1,3}\s+/.test(curTrimmed) ||
+          /^\s*[-*]\s+/.test(cur) ||
+          /^\s*\d+\.\s+/.test(cur) ||
+          (curTrimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])))
+      ) {
+        break;
+      }
+      paraLines.push(renderInlineMarkdown(curTrimmed));
+      i++;
+    }
+    htmlBlocks.push(`<p style="margin-bottom: 1.25rem; line-height: 1.8; font-size: 1.125rem; color: #334155;">${paraLines.join('<br/>')}</p>`);
+  }
+
+  return htmlBlocks.join('\n');
+}
+
+export interface SeoInjectionResult {
+  html: string;
+  statusCode: number;
+  isNotFound: boolean;
+}
+
+// High-performance bounded SEO injection cache to prevent unbounded memory growth
+const seoCache = new Map<string, { html: string; statusCode: number; isNotFound: boolean; timestamp: number; expiresAt: number }>();
+const SEO_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes cache for live 200 responses
+const SEO_NOT_FOUND_CACHE_TTL_MS = 30 * 1000; // Short 30s cache for missing 404 routes
+export const MAX_SEO_CACHE_ENTRIES = 200;
+const SEO_TIMEOUT_SENTINEL = Symbol('SEO_TIMEOUT');
+
+export function getSeoCacheSize(): number {
+  return seoCache.size;
+}
+
+function setSeoCacheEntry(key: string, entry: { html: string; statusCode: number; isNotFound: boolean; timestamp: number; expiresAt: number }) {
+  if (seoCache.size >= MAX_SEO_CACHE_ENTRIES && !seoCache.has(key)) {
+    const oldestKey = seoCache.keys().next().value;
+    if (oldestKey !== undefined) seoCache.delete(oldestKey);
+  }
+  seoCache.set(key, entry);
+}
 
 export function clearSeoCache(slugOrPath?: string) {
   if (slugOrPath) {
@@ -89,14 +342,15 @@ export function clearSeoCache(slugOrPath?: string) {
   }
 }
 
-// Fast helper to run promises with a strict maximum timeout
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+function withTimeoutOrSentinel<T>(promise: Promise<T>, timeoutMs: number): Promise<T | typeof SEO_TIMEOUT_SENTINEL> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
-    promise.catch((err) => {
-      console.error("[SEO Injection Error]", err);
-      return fallback;
+    promise.finally(() => {
+      if (timer) clearTimeout(timer);
     }),
-    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), timeoutMs))
+    new Promise<typeof SEO_TIMEOUT_SENTINEL>((resolve) => {
+      timer = setTimeout(() => resolve(SEO_TIMEOUT_SENTINEL), timeoutMs);
+    })
   ]);
 }
 
@@ -169,24 +423,72 @@ function formatSeoDescription(text: string, fallbackTopic?: string): string {
   return safeTruncateUnicode(clean, 158);
 }
 
-export async function injectSEO(html: string, reqPath: string, adminDb: any, dbInstance?: any): Promise<string> {
+export async function injectSEOWithStatus(
+  html: string,
+  reqPath: string,
+  adminDb: any,
+  dbInstance?: any,
+  timeoutMs: number = 3500
+): Promise<SeoInjectionResult> {
   const rawPath = reqPath ? reqPath.split('?')[0] : '/';
   const cleanPath = rawPath === '/' ? '' : rawPath.replace(/\/+$/, '');
   const cacheKey = cleanPath || '/';
 
+  const nowMs = Date.now();
   const cached = seoCache.get(cacheKey);
-  if (cached && (Date.now() - cached.timestamp < SEO_CACHE_TTL_MS)) {
-    return cached.html;
+  if (cached && nowMs < cached.expiresAt) {
+    return { html: cached.html, statusCode: cached.statusCode, isNotFound: cached.isNotFound };
   }
 
-  const resultPromise = (async () => {
-    return await generateInjectedSEO(html, reqPath, adminDb, dbInstance);
-  })();
+  const state: { isDegraded: boolean; skipCache?: boolean; nextPublishAtMs?: number } = { isDegraded: false };
+  const resultPromise = generateInjectedSEO(html, reqPath, adminDb, dbInstance, state)
+    .catch((err) => {
+      console.error("[SEO Injection Error]", err);
+      state.isDegraded = true;
+      return {
+        html: generateFastSEOFallback(html, reqPath),
+        statusCode: 200,
+        isNotFound: false,
+      };
+    });
 
-  // Race DB queries against 3500ms timeout so crawlers have sufficient time on cold starts
-  const result = await withTimeout(resultPromise, 3500, generateFastSEOFallback(html, reqPath));
-  seoCache.set(cacheKey, { html: result, timestamp: Date.now() });
+  // Race DB queries against timeout; NEVER cache timeout or error-degraded fallback HTML
+  const result = await withTimeoutOrSentinel(resultPromise, timeoutMs);
+  if (result === SEO_TIMEOUT_SENTINEL) {
+    return {
+      html: generateFastSEOFallback(html, reqPath),
+      statusCode: 200,
+      isNotFound: false,
+    };
+  }
+  if (!state.isDegraded && !state.skipCache) {
+    const cacheNow = Date.now();
+    let ttl = result.isNotFound ? SEO_NOT_FOUND_CACHE_TTL_MS : SEO_CACHE_TTL_MS;
+    if (result.isNotFound && state.nextPublishAtMs && state.nextPublishAtMs > cacheNow) {
+      ttl = Math.min(ttl, state.nextPublishAtMs - cacheNow);
+    }
+    if (ttl > 0) {
+      setSeoCacheEntry(cacheKey, {
+        html: result.html,
+        statusCode: result.statusCode,
+        isNotFound: result.isNotFound,
+        timestamp: cacheNow,
+        expiresAt: cacheNow + ttl,
+      });
+    }
+  }
   return result;
+}
+
+export async function injectSEO(
+  html: string,
+  reqPath: string,
+  adminDb: any,
+  dbInstance?: any,
+  timeoutMs: number = 3500
+): Promise<string> {
+  const result = await injectSEOWithStatus(html, reqPath, adminDb, dbInstance, timeoutMs);
+  return result.html;
 }
 
 function getCustomImageUrlForPath(path: string, siteDomain: string): string {
@@ -227,27 +529,37 @@ export function generateFastSEOFallback(html: string, reqPath: string): string {
   let isArticle = false;
 
   if (cleanPath.startsWith('/news/')) {
-    isArticle = true;
-    const rawSlug = cleanPath.split('/news/')[1];
-    const slug = rawSlug ? decodeURIComponent(rawSlug).trim() : '';
-    const formattedTitle = slug
-      .replace(/[-_]+/g, ' ')
-      .replace(/\b\w/g, c => c.toUpperCase())
-      .replace(/\bJamb\b/g, 'JAMB')
-      .replace(/\bUtme\b/g, 'UTME')
-      .replace(/\bUnilag\b/g, 'UNILAG')
-      .replace(/\bLasu\b/g, 'LASU')
-      .replace(/\bCbt\b/g, 'CBT')
-      .replace(/\bJupeb\b/g, 'JUPEB')
-      .replace(/\bFuotuoke\b/g, 'FUOTUOKE')
-      .replace(/\bOau\b/g, 'OAU')
-      .replace(/\bUi\b/g, 'UI')
-      .replace(/\bFuta\b/g, 'FUTA');
+    const rawSlug = cleanPath.slice('/news/'.length);
+    const slug = rawSlug && !rawSlug.includes('/') ? safeDecodeSlug(rawSlug).trim() : '';
+    const resolvedCategory = slug ? resolveNewsCategoryFromSlug(slug) : null;
 
-    title = `${formattedTitle} | CampusAI News`;
-    description = formatSeoDescription(`Read verified updates on ${formattedTitle}. Latest JAMB cut-offs, screening alerts, and admission guidance on CampusAI Nigeria.`, formattedTitle);
-    h1Text = formattedTitle;
-    imageUrl = `${siteDomain}/api/article-image?slug=${encodeURIComponent(slug)}`;
+    if (resolvedCategory) {
+      isArticle = false;
+      title = `${resolvedCategory.meta.title} | CampusAI.ng`;
+      description = formatSeoDescription(resolvedCategory.meta.description);
+      h1Text = `${resolvedCategory.headingName} News & Official Bulletins`;
+      imageUrl = `${siteDomain}/assets/aistudio/Ui_20260926_172502_0000_942cd741.png`;
+    } else {
+      isArticle = true;
+      const formattedTitle = slug
+        .replace(/[-_]+/g, ' ')
+        .replace(/\b\w/g, c => c.toUpperCase())
+        .replace(/\bJamb\b/g, 'JAMB')
+        .replace(/\bUtme\b/g, 'UTME')
+        .replace(/\bUnilag\b/g, 'UNILAG')
+        .replace(/\bLasu\b/g, 'LASU')
+        .replace(/\bCbt\b/g, 'CBT')
+        .replace(/\bJupeb\b/g, 'JUPEB')
+        .replace(/\bFuotuoke\b/g, 'FUOTUOKE')
+        .replace(/\bOau\b/g, 'OAU')
+        .replace(/\bUi\b/g, 'UI')
+        .replace(/\bFuta\b/g, 'FUTA');
+
+      title = `${formattedTitle} | CampusAI News`;
+      description = formatSeoDescription(`Read verified updates on ${formattedTitle}. Latest JAMB cut-offs, screening alerts, and admission guidance on CampusAI Nigeria.`, formattedTitle);
+      h1Text = formattedTitle;
+      imageUrl = `${siteDomain}/api/article-image?slug=${encodeURIComponent(slug)}`;
+    }
   } else if (cleanPath === '/calculator') {
     title = "Official 2026/2027 JAMB & University Aggregate Calculator | CampusAI";
     description = "Calculate your 2026/2027 university aggregate score automatically. Supports UNILAG, LASU, UI, OAU, UNIBEN, FUTA, and all accredited Nigerian institutions.";
@@ -260,12 +572,18 @@ export function generateFastSEOFallback(html: string, reqPath: string): string {
     imageUrl = getCustomImageUrlForPath(cleanPath, siteDomain);
     isArticle = true;
   } else if (cleanPath.endsWith('-aggregate-calculator')) {
-    const schoolSlug = cleanPath.replace(/^\//, '').replace(/-aggregate-calculator$/, '').toUpperCase();
+    const schoolSlug = safeDecodeSlug(cleanPath.replace(/^\//, '').replace(/-aggregate-calculator$/, '')).toUpperCase();
     title = `${schoolSlug} Aggregate Calculator 2026/2027 | CampusAI`;
     description = `Calculate your 2026/2027 ${schoolSlug} post-UTME screening aggregate score automatically using verified institutional admission weighting formulas.`;
     h1Text = `${schoolSlug} Aggregate Score Calculator 2026/2027`;
     imageUrl = getCustomImageUrlForPath(cleanPath, siteDomain);
   }
+
+  const safeTitle = escapeHtml(title);
+  const safeDescription = escapeHtml(description);
+  const safeCanonical = escapeHtml(safeUrl(canonical, { allowRelative: false, fallback: `${siteDomain}/` }));
+  const safeImageUrl = escapeHtml(safeUrl(imageUrl, { allowRelative: false, fallback: `${siteDomain}/assets/aistudio/20260926_064311_0000_ae959d53.png` }));
+  const safeH1 = escapeHtml(h1Text);
 
   // Ensure canonical tag is strictly updated regardless of existing attributes
   let output = html.replace(/<link[^>]*rel=["']?canonical["']?[^>]*\/?>/gi, '');
@@ -275,49 +593,55 @@ export function generateFastSEOFallback(html: string, reqPath: string): string {
   output = output.replace(/<meta[^>]*name=["']twitter:[^"']*["'][^>]*\/?>/gi, '');
 
   const fallbackMeta = `
-  <title data-rh="true">${title}</title>
-  <meta data-rh="true" name="description" content="${description}">
-  <link data-rh="true" rel="canonical" href="${canonical}">
+  <title data-rh="true">${safeTitle}</title>
+  <meta data-rh="true" name="description" content="${safeDescription}">
+  <link data-rh="true" rel="canonical" href="${safeCanonical}">
   <meta data-rh="true" property="og:type" content="${isArticle ? 'article' : 'website'}">
   <meta data-rh="true" property="og:site_name" content="CampusAI Nigeria">
-  <meta data-rh="true" property="og:title" content="${title}">
-  <meta data-rh="true" property="og:description" content="${description}">
-  <meta data-rh="true" property="og:url" content="${canonical}">
-  <meta data-rh="true" property="og:image" content="${imageUrl}">
-  <meta data-rh="true" property="og:image:secure_url" content="${imageUrl}">
+  <meta data-rh="true" property="og:title" content="${safeTitle}">
+  <meta data-rh="true" property="og:description" content="${safeDescription}">
+  <meta data-rh="true" property="og:url" content="${safeCanonical}">
+  <meta data-rh="true" property="og:image" content="${safeImageUrl}">
+  <meta data-rh="true" property="og:image:secure_url" content="${safeImageUrl}">
   <meta data-rh="true" property="og:image:type" content="image/png">
   <meta data-rh="true" property="og:image:width" content="1200">
   <meta data-rh="true" property="og:image:height" content="630">
   <meta data-rh="true" name="twitter:card" content="summary_large_image">
-  <meta data-rh="true" name="twitter:title" content="${title}">
-  <meta data-rh="true" name="twitter:description" content="${description}">
-  <meta data-rh="true" name="twitter:image" content="${imageUrl}">
+  <meta data-rh="true" name="twitter:title" content="${safeTitle}">
+  <meta data-rh="true" name="twitter:description" content="${safeDescription}">
+  <meta data-rh="true" name="twitter:image" content="${safeImageUrl}">
   `;
 
-  output = output.replace('</head>', `${fallbackMeta}\n</head>`);
+  output = replaceSafe(output, '</head>', `${fallbackMeta}\n</head>`);
 
-  // Inject semantic h1 and main article wrapper into root if rendering news or calculator fallback
+  // Inject semantic h1 and main article wrapper into root if rendering news fallback
   if (cleanPath.startsWith('/news/') && h1Text) {
     const fallbackArticleHtml = `
       <article style="max-width: 820px; margin: 0 auto; padding: 32px 20px; font-family: 'Inter', system-ui, sans-serif;">
         <div style="margin-bottom: 20px;">
           <a href="${siteDomain}/news" style="font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: #2563eb; text-decoration: none;">← Return to Admissions News Feed</a>
         </div>
-        <h1 style="font-size: 2.25rem; font-weight: 900; color: #0f172a; margin-bottom: 16px; line-height: 1.25;">${h1Text}</h1>
-        <p style="font-size: 1.125rem; color: #475569; line-height: 1.7; margin-bottom: 24px;">${description}</p>
+        <h1 style="font-size: 2.25rem; font-weight: 900; color: #0f172a; margin-bottom: 16px; line-height: 1.25;">${safeH1}</h1>
+        <p style="font-size: 1.125rem; color: #475569; line-height: 1.7; margin-bottom: 24px;">${safeDescription}</p>
         <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; margin-bottom: 24px;">
           <p style="color: #334155; line-height: 1.7;">Official institutional update. Verified by CampusAI Nigeria Academic Intelligence Desk. Practice CBT past questions, check cut-off marks, and verify screening requirements.</p>
         </div>
         <p><a href="${siteDomain}/calculator" style="color: #2563eb; font-weight: 700; text-decoration: none;">Calculate Your 2026/2027 Aggregate Score →</a></p>
       </article>
     `;
-    output = output.replace(/<div id="root">[\s\S]*<\/div>(?=\s*<script)/i, `<div id="root">\n${fallbackArticleHtml}\n</div>`);
+    output = replaceSafe(output, /<div id="root">[\s\S]*<\/div>(?=\s*<script)/i, `<div id="root">\n${fallbackArticleHtml}\n</div>`);
   }
 
   return output;
 }
 
-async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, dbInstance?: any): Promise<string> {
+async function generateInjectedSEO(
+  html: string,
+  reqPath: string,
+  adminDb: any,
+  dbInstance?: any,
+  state: { isDegraded: boolean; skipCache?: boolean; nextPublishAtMs?: number } = { isDegraded: false }
+): Promise<SeoInjectionResult> {
   const siteDomain = "https://campusai.com.ng";
   const rawPath = reqPath ? reqPath.split('?')[0] : '/';
   const cleanPath = rawPath === '/' ? '' : rawPath.replace(/\/+$/, '');
@@ -333,33 +657,74 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
   let modifiedTimeIso = new Date().toISOString();
   let jsonLd: any = null;
   let serverBodyHtml = '';
+  let statusCode = 200;
+  let isNotFound = false;
+  let isNoIndex = false;
 
   if (cleanPath.startsWith('/news/')) {
-    isArticle = true;
-    const rawSlug = cleanPath.split('/')[2];
-    const slug = rawSlug ? decodeURIComponent(rawSlug).trim() : '';
-    if (slug) {
+    const rawRemainder = cleanPath.slice('/news/'.length);
+    const hasExtraSegments = !rawRemainder || rawRemainder.includes('/');
+    const slug = !hasExtraSegments ? safeDecodeSlug(rawRemainder).trim() : '';
+    const resolvedCategory = slug ? resolveNewsCategoryFromSlug(slug) : null;
+
+    if (resolvedCategory) {
+      isArticle = false;
+      statusCode = 200;
+      isNotFound = false;
+      isNoIndex = false;
+      title = `${resolvedCategory.meta.title} | CampusAI.ng`;
+      description = formatSeoDescription(resolvedCategory.meta.description);
+      imageUrl = `${siteDomain}/assets/aistudio/Ui_20260926_172502_0000_942cd741.png`;
+      jsonLd = {
+        "@context": "https://schema.org",
+        "@type": "CollectionPage",
+        "name": `${resolvedCategory.headingName} News & Official Bulletins`,
+        "url": canonical,
+        "description": description,
+      };
+      serverBodyHtml = `
+        <section style="max-width: 820px; margin: 0 auto; padding: 32px 20px; font-family: 'Inter', system-ui, sans-serif;">
+          <div style="margin-bottom: 20px;">
+            <a href="${siteDomain}/news" style="font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: #2563eb; text-decoration: none;">← Return to Admissions News Feed</a>
+          </div>
+          <h1 style="font-size: 2.25rem; font-weight: 900; color: #0f172a; margin-bottom: 12px;">${escapeHtml(resolvedCategory.headingName)} News &amp; Official Bulletins</h1>
+          <p style="font-size: 1rem; color: #475569; line-height: 1.6;">${escapeHtml(resolvedCategory.meta.description)}</p>
+        </section>
+      `;
+    } else if (!slug || hasExtraSegments) {
+      isArticle = false;
+      statusCode = 404;
+      isNotFound = true;
+      isNoIndex = true;
+    } else {
       try {
         let docData: any = null;
+        const lowerSlug = slug.toLowerCase();
 
         if (adminDb) {
           try {
             const docRef = adminDb.collection('news').doc(slug);
             const docSnap = await docRef.get();
             if (docSnap.exists) {
-              docData = docSnap.data();
+              docData = { id: docSnap.id || slug, ...docSnap.data() };
             } else {
-              const snap = await adminDb.collection('news').where('slug', '==', slug).limit(1).get();
-              if (!snap.empty) {
-                docData = snap.docs[0].data();
-              } else {
+              const slugCandidates = lowerSlug !== slug ? [slug, lowerSlug] : [slug];
+              for (const candidate of slugCandidates) {
+                const snap = await adminDb.collection('news').where('slug', '==', candidate).limit(1).get();
+                if (!snap.empty) {
+                  docData = { id: snap.docs[0].id || slug, ...snap.docs[0].data() };
+                  break;
+                }
+              }
+              if (!docData) {
                 const idSnap = await adminDb.collection('news').where('id', '==', slug).limit(1).get();
                 if (!idSnap.empty) {
-                  docData = idSnap.docs[0].data();
+                  docData = { id: idSnap.docs[0].id || slug, ...idSnap.docs[0].data() };
                 }
               }
             }
           } catch (e) {
+            state.isDegraded = true;
             console.warn("[SEO] AdminDb lookup failed:", e);
           }
         }
@@ -370,64 +735,78 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
             const docRef = doc(dbInstance, 'news', slug);
             const docSnap = await getDoc(docRef);
             if (docSnap.exists()) {
-              docData = docSnap.data();
+              docData = { id: docSnap.id || slug, ...docSnap.data() };
             } else {
-              const q = query(collection(dbInstance, 'news'), where('slug', '==', slug), limit(1));
-              const querySnap = await getDocs(q);
-              if (!querySnap.empty) {
-                docData = querySnap.docs[0].data();
-              } else {
+              const slugCandidates = lowerSlug !== slug ? [slug, lowerSlug] : [slug];
+              for (const candidate of slugCandidates) {
+                const q = query(collection(dbInstance, 'news'), where('slug', '==', candidate), limit(1));
+                const querySnap = await getDocs(q);
+                if (!querySnap.empty) {
+                  docData = { id: querySnap.docs[0].id || slug, ...querySnap.docs[0].data() };
+                  break;
+                }
+              }
+              if (!docData) {
                 const qId = query(collection(dbInstance, 'news'), where('id', '==', slug), limit(1));
                 const idSnap = await getDocs(qId);
                 if (!idSnap.empty) {
-                  docData = idSnap.docs[0].data();
+                  docData = { id: idSnap.docs[0].id || slug, ...idSnap.docs[0].data() };
                 }
               }
             }
           } catch (e) {
+            state.isDegraded = true;
             console.warn("[SEO] DbInstance lookup failed:", e);
           }
         }
 
-        if (!docData && Array.isArray(MOCK_NEWS)) {
-          docData = MOCK_NEWS.find((m: any) => (m.slug === slug || m.id === slug));
+        // Enforce public visibility (isLive, draft/pending/archived status, future date, and scheduled publishAt)
+        const now = Date.now();
+        const normalizedDoc = docData
+          ? normalizeNewsRecord(docData, { fallbackId: slug, defaultIsLive: true })
+          : null;
+        if (normalizedDoc && !isNewsArticlePubliclyVisible(normalizedDoc, { now })) {
+          const timing = evaluateNewsPublicationTiming(normalizedDoc, now);
+          if (timing.isScheduledPending || timing.isFutureDate) {
+            // Do not cache scheduled/future-dated 404 responses so becoming due immediately resolves 200
+            const publishAtParsed = normalizeNewsDate(normalizedDoc.publishAt).timestampMs;
+            if (publishAtParsed > now) {
+              state.nextPublishAtMs = publishAtParsed;
+            }
+            state.skipCache = true;
+          }
+          docData = null;
         }
 
-        // If still not found, construct a valid article from the slug itself so bots get a dedicated article page with matching canonical & H1
-        if (!docData) {
-          const derivedTitle = slug
-            .replace(/[-_]+/g, ' ')
-            .replace(/\b\w/g, c => c.toUpperCase())
-            .replace(/\bJamb\b/g, 'JAMB')
-            .replace(/\bUtme\b/g, 'UTME')
-            .replace(/\bUnilag\b/g, 'UNILAG')
-            .replace(/\bLasu\b/g, 'LASU')
-            .replace(/\bCbt\b/g, 'CBT')
-            .replace(/\bJupeb\b/g, 'JUPEB');
-          docData = {
-            title: derivedTitle,
-            excerpt: `Read full verified reporting on ${derivedTitle}. Comprehensive admission guidelines, cutoff requirements, and official screening dates.`,
-            category: "JAMB News",
-            author: "CampusAI Editorial",
-            date: new Date().toISOString()
+        if (!docData && state.isDegraded) {
+          // Transient DB error/degradation: serve uncached fallback instead of false 404
+          return {
+            html: generateFastSEOFallback(html, reqPath),
+            statusCode: 200,
+            isNotFound: false,
           };
         }
 
-        if (docData) {
-          const articleTitle = docData.title || "Admission News Update";
+        if (docData && normalizedDoc) {
+          isArticle = true;
+          statusCode = 200;
+          isNotFound = false;
+          isNoIndex = false;
+          const articleTitle = docData.title || normalizedDoc.title || "Admission News Update";
           const articleExcerpt = docData.excerpt || docData.description || description;
           const articleBody = docData.fullContent || docData.content || docData.body || articleExcerpt;
           articleAuthor = docData.author || "Emmanuel Iweh";
-          articleSection = docData.category || "JAMB News";
-          const pubDateStr = formatDate(docData.date || docData.createdAt);
-          publishedTimeIso = formatIsoDate(docData.date || docData.createdAt);
-          modifiedTimeIso = formatIsoDate(docData.updatedAt || docData.date || docData.createdAt);
+          articleSection = normalizedDoc.category || docData.category || "JAMB News";
+          const effectivePubDateVal = docData.publishAt || docData.date || docData.publishDate || docData.publishedAt || docData.createdAt;
+          const pubDateStr = formatDate(effectivePubDateVal);
+          publishedTimeIso = formatIsoDate(effectivePubDateVal);
+          modifiedTimeIso = formatIsoDate(docData.updatedAt || effectivePubDateVal);
 
           title = `${articleTitle} | CampusAI News`;
           description = formatSeoDescription(articleExcerpt, articleTitle);
 
           let version = 1;
-          const dateToUse = docData.updatedAt || docData.createdAt || docData.date;
+          const dateToUse = docData.updatedAt || docData.createdAt || docData.publishAt || docData.date;
           if (dateToUse) {
             if (typeof dateToUse.toMillis === 'function') version = dateToUse.toMillis();
             else if (typeof dateToUse.toDate === 'function') version = dateToUse.toDate().getTime();
@@ -436,7 +815,6 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
               if (!isNaN(parsed) && parsed > 0) version = parsed;
             }
           } else {
-            // Use a hash of the slug as a stable fallback version if no dates are available
             let hash = 0;
             const s = slug || 'default';
             for (let i = 0; i < s.length; i++) {
@@ -446,10 +824,20 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
             version = Math.abs(hash);
           }
 
-          // Dedicated high-performance OpenGraph link preview image endpoint for WhatsApp, Facebook, Twitter, and LinkedIn
           imageUrl = `${siteDomain}/api/article-image?slug=${encodeURIComponent(slug)}&v=${version}`;
 
-          const renderedContent = renderMarkdownToHtml(articleBody);
+          const safeArticleTitle = escapeHtml(articleTitle);
+          const safeArticleSection = escapeHtml(articleSection);
+          const safePubDate = escapeHtml(pubDateStr);
+          const safeArticleAuthor = escapeHtml(articleAuthor);
+          const safeArticleExcerpt = escapeHtml(articleExcerpt);
+          const safeArticleImageUrl = escapeHtml(safeUrl(imageUrl, { allowRelative: false }));
+          const safeSourceUrl = safeUrl(docData.sourceUrl, { allowRelative: false, fallback: '' });
+          const safeViews = typeof docData.views === 'number' && Number.isFinite(docData.views)
+            ? escapeHtml(docData.views.toLocaleString())
+            : '';
+
+          const renderedContent = renderMarkdownToHtml(String(articleBody || ''));
 
           jsonLd = {
             "@context": "https://schema.org",
@@ -480,7 +868,6 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
             }
           };
 
-          // Generate Server HTML Article for bots, crawlers, and non-JS clients
           serverBodyHtml = `
             <article id="server-news-article" style="max-width: 820px; margin: 0 auto; padding: 32px 20px; font-family: 'Inter', system-ui, -apple-system, sans-serif; color: #0f172a; line-height: 1.6; background-color: #ffffff;">
               <div style="margin-bottom: 24px;">
@@ -490,26 +877,26 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
               </div>
 
               <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 16px; font-size: 12px; font-weight: 700; color: #64748b;">
-                <span style="background-color: #2563eb; color: #ffffff; padding: 4px 12px; border-radius: 9999px; text-transform: uppercase; font-size: 10px; letter-spacing: 0.08em; font-weight: 900;">${articleSection}</span>
-                <span>Published: ${pubDateStr}</span>
+                <span style="background-color: #2563eb; color: #ffffff; padding: 4px 12px; border-radius: 9999px; text-transform: uppercase; font-size: 10px; letter-spacing: 0.08em; font-weight: 900;">${safeArticleSection}</span>
+                <span>Published: ${safePubDate}</span>
                 <span>•</span>
-                <span>By <strong style="color: #0eb38c;">${articleAuthor}</strong></span>
-                ${docData.views ? `<span>•</span> <span>${docData.views.toLocaleString()} Reads</span>` : ''}
+                <span>By <strong style="color: #0eb38c;">${safeArticleAuthor}</strong></span>
+                ${safeViews ? `<span>•</span> <span>${safeViews} Reads</span>` : ''}
               </div>
 
               <h1 style="font-size: 2.25rem; font-weight: 900; line-height: 1.25; color: #1e293b; margin: 0 0 24px 0; letter-spacing: -0.02em;">
-                ${articleTitle}
+                ${safeArticleTitle}
               </h1>
 
-              ${imageUrl ? `
+              ${safeArticleImageUrl ? `
                 <div style="margin-bottom: 32px; border-radius: 20px; overflow: hidden; max-height: 480px; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.08);">
-                  <img src="${imageUrl}" alt="${articleTitle}" style="width: 100%; height: auto; object-fit: cover; display: block;" />
+                  <img src="${safeArticleImageUrl}" alt="${safeArticleTitle}" style="width: 100%; height: auto; object-fit: cover; display: block;" />
                 </div>
               ` : ''}
 
               ${articleExcerpt ? `
                 <div style="font-size: 1.2rem; font-weight: 800; color: #1e293b; font-style: italic; border-left: 4px solid #2563eb; padding-left: 20px; margin-bottom: 32px; line-height: 1.6; background-color: #f8fafc; padding-top: 14px; padding-bottom: 14px; border-radius: 0 12px 12px 0;">
-                  "${articleExcerpt}"
+                  "${safeArticleExcerpt}"
                 </div>
               ` : ''}
 
@@ -517,9 +904,9 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
                 ${renderedContent}
               </div>
 
-              ${docData.sourceUrl ? `
+              ${safeSourceUrl ? `
                 <div style="margin-top: 28px; font-size: 13px; font-weight: 600; color: #64748b;">
-                  Official Source Reference: <a href="${docData.sourceUrl}" target="_blank" rel="noopener noreferrer" style="color: #2563eb; text-decoration: underline;">${docData.sourceUrl}</a>
+                  Official Source Reference: <a href="${escapeHtml(safeSourceUrl)}" target="_blank" rel="noopener noreferrer" style="color: #2563eb; text-decoration: underline;">${escapeHtml(safeSourceUrl)}</a>
                 </div>
               ` : ''}
 
@@ -533,48 +920,35 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
             </article>
           `;
         } else {
-          // Fallback static article generated from slug if docData is not retrieved
-          const formattedTitle = slug.replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
-          title = `${formattedTitle} | CampusAI News`;
-          description = `Latest updates on ${formattedTitle}. Check official registration details, cutoff marks, and admission requirements on CampusAI Nigeria.`;
-          imageUrl = `${siteDomain}/api/og-image?title=${encodeURIComponent(formattedTitle)}&category=${encodeURIComponent('JAMB News')}`;
-
-          serverBodyHtml = `
-            <article id="server-news-article" style="max-width: 820px; margin: 0 auto; padding: 32px 20px; font-family: 'Inter', system-ui, -apple-system, sans-serif; color: #0f172a; line-height: 1.6; background-color: #ffffff;">
-              <div style="margin-bottom: 24px;">
-                <a href="${siteDomain}/news" style="display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.1em; color: #2563eb; text-decoration: none;">
-                  ← Return to Admissions News Feed
-                </a>
-              </div>
-
-              <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 16px; font-size: 12px; font-weight: 700; color: #64748b;">
-                <span style="background-color: #2563eb; color: #ffffff; padding: 4px 12px; border-radius: 9999px; text-transform: uppercase; font-size: 10px; letter-spacing: 0.08em; font-weight: 900;">JAMB News</span>
-                <span>Published: ${formatDate(null)}</span>
-                <span>•</span>
-                <span>By <strong style="color: #0eb38c;">Emmanuel Iweh</strong></span>
-              </div>
-
-              <h1 style="font-size: 2.25rem; font-weight: 900; line-height: 1.25; color: #1e293b; margin: 0 0 24px 0;">
-                ${formattedTitle}
-              </h1>
-
-              <p style="font-size: 1.125rem; color: #334155; line-height: 1.8; margin-bottom: 20px;">
-                Get verified updates regarding <strong>${formattedTitle}</strong> for the 2026/2027 academic session. CampusAI monitors official institutional portals, JAMB CAPS, and departmental cut-off announcements.
-              </p>
-
-              <div style="margin-top: 48px; padding: 28px; background: linear-gradient(135deg, #eff6ff 0%, #f0fdf4 100%); border: 2px solid #bfdbfe; border-radius: 24px; text-align: center;">
-                <h3 style="font-size: 1.35rem; font-weight: 900; color: #1e3a8a; margin: 0 0 8px 0; text-transform: uppercase;">Calculate Your 2026/2027 University Aggregate Score</h3>
-                <p style="font-size: 0.95rem; font-weight: 600; color: #475569; margin: 0 0 20px 0; line-height: 1.5;">Check your admission chances across UNILAG, LASU, UI, OAU, FUTA, UNIBEN, and accredited Nigerian institutions with CampusAI's official formula engine.</p>
-                <a href="${siteDomain}/calculator" style="display: inline-block; background-color: #2563eb; color: #ffffff; font-weight: 800; padding: 14px 28px; border-radius: 14px; text-decoration: none; font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; box-shadow: 0 4px 14px rgba(37,99,235,0.3);">
-                  Calculate Aggregate Score Now →
-                </a>
-              </div>
-            </article>
-          `;
+          // Genuine 404: never invent or fabricate article content for unknown, unpublished, or scheduled slugs
+          isArticle = false;
+          statusCode = 404;
+          isNotFound = true;
+          isNoIndex = true;
         }
       } catch (err) {
+        state.isDegraded = true;
         console.error("[SEO] Error fetching news item:", err);
       }
+    }
+
+    if (isNotFound) {
+      isArticle = false;
+      jsonLd = null;
+      title = "Article Not Found | CampusAI News";
+      description = "The requested CampusAI news article could not be found or is no longer publicly available. Browse verified Nigerian admission news on CampusAI.";
+      imageUrl = `${siteDomain}/assets/aistudio/Ui_20260926_172502_0000_942cd741.png`;
+      serverBodyHtml = `
+        <section id="server-news-not-found" style="max-width: 720px; margin: 0 auto; padding: 48px 20px; font-family: 'Inter', system-ui, -apple-system, sans-serif; text-align: center; color: #0f172a;">
+          <h1 style="font-size: 2rem; font-weight: 900; color: #0f172a; margin: 0 0 12px 0;">Article Not Found</h1>
+          <p style="font-size: 1rem; color: #475569; line-height: 1.6; margin: 0 0 24px 0;">
+            The requested news article does not exist, has not been published yet, or has been archived.
+          </p>
+          <a href="${siteDomain}/news" style="display: inline-block; background-color: #2563eb; color: #ffffff; font-weight: 800; padding: 12px 24px; border-radius: 12px; text-decoration: none; font-size: 14px;">
+            ← Browse Verified Admissions News
+          </a>
+        </section>
+      `;
     }
   } else if (cleanPath === '/cbt-simulator' || cleanPath === '/cbt' || cleanPath === '/study-hub' || cleanPath === '/target' || cleanPath === '/ai-coach') {
     title = "2027 JAMB CBT Exam Simulator & Study Hub | CampusAI";
@@ -765,20 +1139,41 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
     try {
       let newsItems: any[] = [];
       if (adminDb) {
-        const snap = await adminDb.collection('news').orderBy('createdAt', 'desc').limit(10).get();
-        snap.forEach((doc: any) => newsItems.push(doc.data()));
+        const newsCol = adminDb.collection('news');
+        const snap = typeof newsCol.limit === 'function'
+          ? await newsCol.limit(5000).get()
+          : (typeof newsCol.get === 'function' ? await newsCol.get() : await newsCol.orderBy('createdAt', 'desc').limit(5000).get());
+        const now = Date.now();
+        snap.forEach((doc: any) => {
+          const rawData = doc.data();
+          const normalized = normalizeNewsRecord({ id: doc.id, ...rawData }, { fallbackId: doc.id, defaultIsLive: true });
+          if (isNewsArticlePubliclyVisible(normalized, { now })) {
+            const rawTiming = evaluateNewsPublicationTiming(rawData, now);
+            const sortMs =
+              rawTiming.effectiveTimestampMs ||
+              normalized.dateMs ||
+              normalizeNewsDate(rawData?.createdAt).timestampMs ||
+              0;
+            newsItems.push({ ...normalized, _sortMs: sortMs });
+          }
+        });
+        newsItems.sort((a, b) => (b._sortMs || 0) - (a._sortMs || 0));
+        newsItems = newsItems.slice(0, 10);
       }
       if (newsItems.length > 0) {
-        const listHtml = newsItems.map(item => `
+        const listHtml = newsItems.map(item => {
+          const itemSlug = encodeURIComponent(String(item.slug || item.id || ''));
+          return `
           <div style="margin-bottom: 24px; padding: 20px; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 16px;">
-            <span style="font-size: 10px; font-weight: 800; text-transform: uppercase; background-color: #2563eb; color: #ffffff; padding: 3px 8px; border-radius: 9999px;">${item.category || 'News'}</span>
+            <span style="font-size: 10px; font-weight: 800; text-transform: uppercase; background-color: #2563eb; color: #ffffff; padding: 3px 8px; border-radius: 9999px;">${escapeHtml(item.category || 'News')}</span>
             <h2 style="font-size: 1.25rem; font-weight: 800; margin: 12px 0 8px 0;">
-              <a href="${siteDomain}/news/${item.slug || item.id}" style="color: #0f172a; text-decoration: none;">${item.title}</a>
+              <a href="${siteDomain}/news/${itemSlug}" style="color: #0f172a; text-decoration: none;">${escapeHtml(item.title || '')}</a>
             </h2>
-            <p style="font-size: 0.95rem; color: #475569; margin-bottom: 12px; line-height: 1.5;">${item.excerpt || ''}</p>
-            <a href="${siteDomain}/news/${item.slug || item.id}" style="font-size: 12px; font-weight: 800; color: #2563eb; text-decoration: none;">Read Full Article →</a>
+            <p style="font-size: 0.95rem; color: #475569; margin-bottom: 12px; line-height: 1.5;">${escapeHtml(item.excerpt || '')}</p>
+            <a href="${siteDomain}/news/${itemSlug}" style="font-size: 12px; font-weight: 800; color: #2563eb; text-decoration: none;">Read Full Article →</a>
           </div>
-        `).join('');
+        `;
+        }).join('');
 
         serverBodyHtml = `
           <section style="max-width: 820px; margin: 0 auto; padding: 32px 20px; font-family: 'Inter', system-ui, sans-serif;">
@@ -789,6 +1184,7 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
         `;
       }
     } catch (e) {
+      state.isDegraded = true;
       console.warn("[SEO] Failed to pre-render news list:", e);
     }
   } else if (cleanPath === '/calculator') {
@@ -865,8 +1261,10 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
       </article>
     `;
   } else if (cleanPath.endsWith('-aggregate-calculator')) {
-    const schoolSlug = cleanPath.split('/').pop()?.replace("-aggregate-calculator", "").toUpperCase();
+    const rawSchoolSlug = cleanPath.split('/').pop()?.replace("-aggregate-calculator", "") || '';
+    const schoolSlug = safeDecodeSlug(rawSchoolSlug).toUpperCase();
     if (schoolSlug) {
+      const safeSchoolSlug = escapeHtml(schoolSlug);
       title = `${schoolSlug} 2026/2027 Aggregate Calculator | CampusAI`;
       description = `Calculate your 2026/2027 ${schoolSlug} aggregate score and check your admission chances instantly. Use the official formula, cutoff marks, and catchment area rules for ${schoolSlug}.`;
       imageUrl = getCustomImageUrlForPath(cleanPath, siteDomain);
@@ -887,8 +1285,8 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
 
       serverBodyHtml = `
         <section style="max-width: 820px; margin: 0 auto; padding: 32px 20px; font-family: 'Inter', system-ui, sans-serif; text-align: center;">
-          <h1 style="font-size: 2.25rem; font-weight: 900; color: #0f172a; margin-bottom: 12px;">${schoolSlug} Aggregate Calculator 2026/2027</h1>
-          <p style="font-size: 1.1rem; color: #475569; max-width: 600px; margin: 0 auto 32px auto; line-height: 1.6;">Calculate your official 2026/2027 ${schoolSlug} aggregate score using JAMB UTME, Post-UTME screening, and O'Level subject points.</p>
+          <h1 style="font-size: 2.25rem; font-weight: 900; color: #0f172a; margin-bottom: 12px;">${safeSchoolSlug} Aggregate Calculator 2026/2027</h1>
+          <p style="font-size: 1.1rem; color: #475569; max-width: 600px; margin: 0 auto 32px auto; line-height: 1.6;">Calculate your official 2026/2027 ${safeSchoolSlug} aggregate score using JAMB UTME, Post-UTME screening, and O'Level subject points.</p>
         </section>
       `;
     }
@@ -913,60 +1311,65 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
     };
   }
 
-  // Formatting constraints
-  let cleanTitle = title;
-  if (cleanTitle.length > 70) {
-    const truncated = cleanTitle.substring(0, 67);
-    const lastSpace = truncated.lastIndexOf(' ');
-    cleanTitle = (lastSpace > 25 ? truncated.substring(0, lastSpace) : truncated) + '...';
-  }
+  // Formatting constraints (code-point-safe truncation before escaping so entities are never split)
+  const cleanTitle = safeTruncateCodePoints(title, 70);
+  const cleanDescription = safeTruncateCodePoints(description, 160);
+  const safeImageUrlRaw = safeUrl(imageUrl, { allowRelative: false, fallback: `${siteDomain}/assets/aistudio/20260926_064311_0000_ae959d53.png` });
+  const safeCanonicalRaw = safeUrl(canonical, { allowRelative: false, fallback: `${siteDomain}/` });
 
-  let cleanDescription = description;
-  if (cleanDescription.length > 160) {
-    const truncatedDesc = cleanDescription.substring(0, 157);
-    const lastSpace = truncatedDesc.lastIndexOf(' ');
-    cleanDescription = (lastSpace > 50 ? truncatedDesc.substring(0, lastSpace) : truncatedDesc) + '...';
-  }
+  const escTitle = escapeHtml(cleanTitle);
+  const escDescription = escapeHtml(cleanDescription);
+  const escAuthor = escapeHtml(articleAuthor);
+  const escSection = escapeHtml(articleSection);
+  const escCanonical = escapeHtml(safeCanonicalRaw);
+  const escImageUrl = escapeHtml(safeImageUrlRaw);
+  const escPubIso = escapeHtml(publishedTimeIso);
+  const escModIso = escapeHtml(modifiedTimeIso);
 
   // Build complete dynamic Open Graph & Twitter meta tags block
-  const imageType = (imageUrl.endsWith('.jpg') || imageUrl.endsWith('.jpeg') || imageUrl.includes('/api/article-image')) ? 'image/jpeg' : imageUrl.endsWith('.svg') ? 'image/svg+xml' : 'image/png';
+  const imageType = (safeImageUrlRaw.endsWith('.jpg') || safeImageUrlRaw.endsWith('.jpeg'))
+    ? 'image/jpeg'
+    : safeImageUrlRaw.endsWith('.svg')
+      ? 'image/svg+xml'
+      : 'image/png';
 
   const metaTags = `
     <!-- Primary Page Metadata -->
-    <title data-rh="true">${cleanTitle}</title>
-    <meta data-rh="true" name="description" content="${cleanDescription}">
+    <title data-rh="true">${escTitle}</title>
+    <meta data-rh="true" name="description" content="${escDescription}">
     <meta data-rh="true" name="keywords" content="JAMB 2027, JAMB 2026, aggregate calculator, cutoff marks 2026/2027, Nigerian university admission, Post-UTME updates, UNILAG, LASU, UI, OAU, FUTA, UNIBEN">
-    <meta data-rh="true" name="author" content="${articleAuthor}">
-    <link data-rh="true" rel="canonical" href="${canonical}">
+    <meta data-rh="true" name="author" content="${escAuthor}">
+    <link data-rh="true" rel="canonical" href="${escCanonical}">
 
     <!-- Open Graph / Facebook / WhatsApp / Telegram / LinkedIn / Discord -->
     <meta data-rh="true" property="og:type" content="${isArticle ? 'article' : 'website'}">
     <meta data-rh="true" property="og:site_name" content="CampusAI Nigeria">
-    <meta data-rh="true" property="og:title" content="${cleanTitle}">
-    <meta data-rh="true" property="og:description" content="${cleanDescription}">
-    <meta data-rh="true" property="og:image" content="${imageUrl}">
-    <meta data-rh="true" property="og:image:secure_url" content="${imageUrl}">
+    <meta data-rh="true" property="og:title" content="${escTitle}">
+    <meta data-rh="true" property="og:description" content="${escDescription}">
+    <meta data-rh="true" property="og:image" content="${escImageUrl}">
+    <meta data-rh="true" property="og:image:secure_url" content="${escImageUrl}">
     <meta data-rh="true" property="og:image:type" content="${imageType}">
     <meta data-rh="true" property="og:image:width" content="1200">
     <meta data-rh="true" property="og:image:height" content="630">
-    <meta data-rh="true" property="og:image:alt" content="${cleanTitle}">
-    <meta data-rh="true" property="og:url" content="${canonical}">
+    <meta data-rh="true" property="og:image:alt" content="${escTitle}">
+    <meta data-rh="true" property="og:url" content="${escCanonical}">
     <meta data-rh="true" property="og:locale" content="en_NG">
     ${isArticle ? `
-    <meta data-rh="true" property="article:published_time" content="${publishedTimeIso}">
-    <meta data-rh="true" property="article:modified_time" content="${modifiedTimeIso}">
-    <meta data-rh="true" property="article:author" content="${articleAuthor}">
-    <meta data-rh="true" property="article:section" content="${articleSection}">
+    <meta data-rh="true" property="article:published_time" content="${escPubIso}">
+    <meta data-rh="true" property="article:modified_time" content="${escModIso}">
+    <meta data-rh="true" property="article:author" content="${escAuthor}">
+    <meta data-rh="true" property="article:section" content="${escSection}">
     ` : ''}
 
+    ${isNoIndex ? '<meta data-rh="true" name="robots" content="noindex, nofollow">' : ''}
     <!-- Twitter Card Tags -->
     <meta data-rh="true" name="twitter:card" content="summary_large_image">
     <meta data-rh="true" name="twitter:site" content="@CampusAI_NG">
     <meta data-rh="true" name="twitter:creator" content="@CampusAI_NG">
-    <meta data-rh="true" name="twitter:title" content="${cleanTitle}">
-    <meta data-rh="true" name="twitter:description" content="${cleanDescription}">
-    <meta data-rh="true" name="twitter:image" content="${imageUrl}">
-    <meta data-rh="true" name="twitter:image:alt" content="${cleanTitle}">
+    <meta data-rh="true" name="twitter:title" content="${escTitle}">
+    <meta data-rh="true" name="twitter:description" content="${escDescription}">
+    <meta data-rh="true" name="twitter:image" content="${escImageUrl}">
+    <meta data-rh="true" name="twitter:image:alt" content="${escTitle}">
   `;
 
   // Strip existing conflicting title, meta description, og:*, twitter:*, article:* and canonical tags
@@ -977,27 +1380,31 @@ async function generateInjectedSEO(html: string, reqPath: string, adminDb: any, 
   html = html.replace(/<meta[^>]*property="twitter:[^"]*"[^>]*>/gi, '');
   html = html.replace(/<meta[^>]*property="article:[^"]*"[^>]*>/gi, '');
   html = html.replace(/<link[^>]*rel=["']?canonical["']?[^>]*\/?>/gi, '');
+  if (isNoIndex) {
+    html = html.replace(/<meta[^>]*name=["']robots["'][^>]*\/?>/gi, '');
+  }
 
-  // Inject metaTags block before </head>
-  html = html.replace('</head>', `${metaTags}\n</head>`);
+  // Inject metaTags block before </head> using callback so $, $&, $' are never interpreted
+  html = replaceSafe(html, '</head>', `${metaTags}\n</head>`);
 
-  // Inject JSON-LD
+  // Inject script-safe JSON-LD, or remove any stale JSON-LD on genuine 404 responses
   if (jsonLd) {
-    const cleanLd = sanitizeJsonLdObject(jsonLd);
-    const jsonLdString = `<script data-rh="true" type="application/ld+json">\n${JSON.stringify(cleanLd, null, 2)}\n</script>`;
+    const jsonLdString = `<script data-rh="true" type="application/ld+json">\n${safeJsonForScript(jsonLd)}\n</script>`;
     if (html.includes('type="application/ld+json"')) {
-      html = html.replace(/<script[^>]*type="application\/ld\+json"[^>]*>[\s\S]*?<\/script>/i, jsonLdString);
+      html = replaceSafe(html, /<script[^>]*type="application\/ld\+json"[^>]*>[\s\S]*?<\/script>/i, jsonLdString);
     } else {
-      html = html.replace('</head>', `  ${jsonLdString}\n  </head>`);
+      html = replaceSafe(html, '</head>', `  ${jsonLdString}\n  </head>`);
     }
+  } else if (isNotFound) {
+    html = html.replace(/<script[^>]*type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/gi, '');
   }
 
   // Inject Server Rendered Body into <noscript> for crawlers, AI bots, and non-JS clients without breaking client preloader
   if (serverBodyHtml) {
     if (html.includes('<noscript>')) {
-      html = html.replace(/<noscript>[\s\S]*?<\/noscript>/i, `<noscript>\n${serverBodyHtml}\n</noscript>`);
+      html = replaceSafe(html, /<noscript>[\s\S]*?<\/noscript>/i, `<noscript>\n${serverBodyHtml}\n</noscript>`);
     }
   }
 
-  return html;
+  return { html, statusCode, isNotFound };
 }

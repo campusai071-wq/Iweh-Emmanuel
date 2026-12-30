@@ -908,3 +908,219 @@ export const downloadPerformancePdfReport = (input: CombinedPdfReportInput): Gen
   }
   return result;
 };
+
+export interface HistoricalResearchReportInput {
+  simulationId: string;
+  institutionName: string;
+  academicSession: string;
+  simulationDate: string;
+  question: string;
+  aiResponse: string;
+  retrievedEvidenceSummary: string[];
+  missingEvidenceNotes?: string | null;
+  uncertaintyNotes?: string | null;
+  evaluation?: {
+    evaluatedAt: string;
+    actualHistoricalOutcome: string;
+    correctnessScore: number;
+    sourceUsageScore: number;
+    unsupportedClaimsCount: number;
+    missingInfoAcknowledged: boolean;
+    verdictSummary: string;
+  } | null;
+}
+
+export const generateHistoricalResearchPdfReport = (input: HistoricalResearchReportInput): GeneratedPdfResult => {
+  const doc = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const marginX = 14;
+  const contentWidth = pageWidth - marginX * 2;
+  const bottomMargin = 18;
+  const refId = `HIST-${input.simulationId || Date.now().toString(36).toUpperCase()}`;
+  const generatedDateStr = new Date().toLocaleDateString('en-NG');
+
+  let y = 14;
+  const ensureSpace = (h: number) => {
+    if (y + h > pageHeight - bottomMargin) {
+      doc.addPage();
+      y = 16;
+    }
+  };
+
+  // Header Banner
+  doc.setFillColor(15, 23, 42);
+  doc.roundedRect(marginX, y, contentWidth, 26, 3, 3, 'F');
+  doc.setFillColor(239, 68, 68); // Red accent bar
+  doc.roundedRect(marginX, y, 4, 26, 1.5, 1.5, 'F');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(14);
+  doc.setTextColor(255, 255, 255);
+  doc.text('CampusAI.ng Research Vault', marginX + 8, y + 9);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(252, 165, 165);
+  doc.text('HISTORICAL AI SIMULATION & EVALUATION REPORT', marginX + 8, y + 15);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  doc.setTextColor(203, 213, 225);
+  doc.text(`Simulation Date Limit: ${input.simulationDate}  |  Generated: ${generatedDateStr}`, marginX + 8, y + 21);
+  doc.text(`REF: ${refId}`, pageWidth - marginX - 4, y + 9, { align: 'right' });
+
+  y += 32;
+
+  // Experiment Details Box
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(226, 232, 240);
+  doc.roundedRect(marginX, y, contentWidth, 22, 2.5, 2.5, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(100, 116, 139);
+  doc.text('TARGET INSTITUTION & SESSION', marginX + 4, y + 5.5);
+  doc.text('EXPERIMENT PARAMETERS', marginX + contentWidth / 2 + 2, y + 5.5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text(sanitizePdfText(input.institutionName), marginX + 4, y + 11.5);
+  doc.text(`Session: ${input.academicSession}`, marginX + contentWidth / 2 + 2, y + 11.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(71, 85, 105);
+  doc.text(`Simulation Date Cutoff: ${input.simulationDate}`, marginX + 4, y + 17);
+  doc.text(`Retrieved Evidence Items: ${input.retrievedEvidenceSummary.length}`, marginX + contentWidth / 2 + 2, y + 17);
+
+  y += 28;
+
+  // Question & AI Response
+  ensureSpace(20);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(30, 41, 59);
+  doc.text('SIMULATED STUDENT QUESTION:', marginX, y);
+  y += 5;
+
+  doc.setFillColor(241, 245, 249);
+  doc.setDrawColor(203, 213, 225);
+  const qLines = doc.splitTextToSize(sanitizePdfText(input.question), contentWidth - 8);
+  const qH = Math.max(12, qLines.length * 4.5 + 6);
+  doc.roundedRect(marginX, y, contentWidth, qH, 2, 2, 'FD');
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  qLines.forEach((l: string, idx: number) => {
+    doc.text(l, marginX + 4, y + 5.5 + idx * 4.5);
+  });
+  y += qH + 6;
+
+  // AI Response
+  ensureSpace(25);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(30, 41, 59);
+  doc.text('HISTORICAL AI ADMISSION STRATEGIST RESPONSE:', marginX, y);
+  y += 5;
+
+  const respLines = doc.splitTextToSize(sanitizePdfText(input.aiResponse), contentWidth - 8);
+  const respH = Math.max(20, respLines.length * 4.2 + 8);
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(203, 213, 225);
+  doc.roundedRect(marginX, y, contentWidth, respH, 2, 2, 'FD');
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(15, 23, 42);
+  respLines.slice(0, 45).forEach((l: string, idx: number) => {
+    doc.text(l, marginX + 4, y + 6 + idx * 4.2);
+  });
+  y += respH + 6;
+
+  // Retrieved Evidence
+  if (input.retrievedEvidenceSummary.length > 0) {
+    ensureSpace(16);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(30, 41, 59);
+    doc.text('RETRIEVED HISTORICAL EVIDENCE SOURCES:', marginX, y);
+    y += 5;
+
+    input.retrievedEvidenceSummary.slice(0, 6).forEach((src) => {
+      ensureSpace(8);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.5);
+      doc.setTextColor(51, 65, 85);
+      doc.text(`- ${sanitizePdfText(src)}`, marginX + 4, y);
+      y += 5.5;
+    });
+    y += 4;
+  }
+
+  // Evaluation Section
+  if (input.evaluation) {
+    ensureSpace(35);
+    doc.setFillColor(254, 243, 199); // amber-100
+    doc.setDrawColor(252, 211, 77); // amber-300
+    doc.roundedRect(marginX, y, contentWidth, 32, 2.5, 2.5, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(146, 64, 14); // amber-800
+    doc.text('HISTORICAL EVALUATION & OUTCOME VERIFICATION', marginX + 4, y + 6);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(120, 53, 15);
+    doc.text(`Actual Outcome: ${sanitizePdfText(input.evaluation.actualHistoricalOutcome)}`, marginX + 4, y + 12);
+    doc.text(`Correctness Score: ${input.evaluation.correctnessScore}%   |   Source Usage: ${input.evaluation.sourceUsageScore}%`, marginX + 4, y + 17.5);
+    
+    const summaryLines = doc.splitTextToSize(sanitizePdfText(input.evaluation.verdictSummary), contentWidth - 8);
+    summaryLines.slice(0, 3).forEach((l: string, idx: number) => {
+      doc.text(l, marginX + 4, y + 23 + idx * 4.5);
+    });
+    y += 38;
+  }
+
+  // Footer on all pages
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    doc.setDrawColor(226, 232, 240);
+    doc.line(marginX, pageHeight - 13, pageWidth - marginX, pageHeight - 13);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.2);
+    doc.setTextColor(100, 116, 139);
+    doc.text(`CampusAI Research Vault  |  Historical AI Simulator Report  |  Ref: ${refId}`, marginX, pageHeight - 8);
+    doc.text(`Page ${p} of ${totalPages}`, pageWidth - marginX, pageHeight - 8, { align: 'right' });
+  }
+
+  const filename = `CampusAI_Historical_Simulation_${input.institutionName.replace(/[^a-zA-Z0-9]/g, '_')}_${input.academicSession.replace('/', '-')}.pdf`;
+  return { doc, filename, pageCount: totalPages };
+};
+
+export const downloadHistoricalResearchPdfReport = (input: HistoricalResearchReportInput): GeneratedPdfResult => {
+  const result = generateHistoricalResearchPdfReport(input);
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    try {
+      const blob = result.doc.output('blob');
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = result.filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        if (a.parentNode) a.parentNode.removeChild(a);
+        URL.revokeObjectURL(blobUrl);
+      }, 1000);
+    } catch {
+      result.doc.save(result.filename);
+    }
+  }
+  return result;
+};
+

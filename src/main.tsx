@@ -43,15 +43,27 @@ window.addEventListener('unhandledrejection', (event) => {
   console.warn('[CampusAI] Handled background rejection:', msg);
 });
 
-// Register Service Worker for Offline & Notifications (safely handle sandboxed/iframe contexts)
+// Register Service Worker for Offline & Notifications in production only (safely handle sandboxed/iframe contexts)
 if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
   window.addEventListener('load', () => {
     try {
-      navigator.serviceWorker.register('./sw.js')
-        .then(_reg => console.log('CampusAI: Offline Shield Active ✅'))
-        .catch(_err => {
-          // Expected in certain sandboxed iframe environments
-        });
+      if (import.meta.env.PROD) {
+        navigator.serviceWorker.register('./sw.js')
+          .then(_reg => console.log('CampusAI: Offline Shield Active ✅'))
+          .catch(_err => {
+            // Expected in certain sandboxed iframe environments
+          });
+      } else {
+        // In dev mode, unregister any previously registered SW so Vite pre-bundled deps are never served stale
+        navigator.serviceWorker.getRegistrations()
+          .then(regs => Promise.all(regs.map(reg => reg.unregister())))
+          .catch(() => {});
+        if (typeof caches !== 'undefined') {
+          caches.keys()
+            .then(keys => Promise.all(keys.filter(k => k.startsWith('campusai-')).map(k => caches.delete(k))))
+            .catch(() => {});
+        }
+      }
     } catch {
       // Ignore synchronous SW registration failure in sandboxed origins
     }

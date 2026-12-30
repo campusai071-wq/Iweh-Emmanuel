@@ -4,8 +4,8 @@ import { useNavigate } from 'react-router-dom';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { NewsItem } from '../types';
 import { getCloudNews } from '../services/dbService';
-import { MOCK_NEWS } from '../constants';
 import { slugify } from '../services/utils';
+import { isNewsArticlePubliclyVisible, normalizeNewsRecord } from '../utils/newsNormalization';
 
 interface TopNewsCarouselProps {
   onReadArticle?: (article: NewsItem) => void;
@@ -42,13 +42,15 @@ export const TopNewsCarousel: React.FC<TopNewsCarouselProps> = ({
         setLoading(true);
         const raw = await getCloudNews(false, false, undefined, null, 10);
         if (!isMounted) return;
-        
-        const validNews = raw && raw.length > 0 ? raw : MOCK_NEWS;
+
+        const validNews = (Array.isArray(raw) ? raw : [])
+          .map(item => normalizeNewsRecord(item))
+          .filter(item => isNewsArticlePubliclyVisible(item));
         setNewsList(validNews.slice(0, 5));
       } catch (err) {
-        console.warn("TopNewsCarousel: Falling back to mock news", err);
+        console.warn("TopNewsCarousel: Failed to load live news:", err);
         if (isMounted) {
-          setNewsList(MOCK_NEWS.slice(0, 5));
+          setNewsList([]);
         }
       } finally {
         if (isMounted) {

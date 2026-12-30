@@ -46,6 +46,13 @@ import { AdminAdsAndPartners } from './AdminAdsAndPartners';
 import CalculationStats from './CalculationStats';
 import { FileUploadHubModal } from './FileUploadHubModal';
 import { formatNewsPostTime } from '../utils/dateUtils';
+import {
+  getNewsEditorCategories,
+  hasNewsStatusConflict,
+  isNewsArticlePubliclyVisible,
+  normalizeNewsCategory,
+  normalizeNewsRecord,
+} from '../utils/newsNormalization';
 import { TempR2PresignVerifyPanel } from './TempR2PresignVerifyPanel';
 import HistoricalResearchVaultTab from './HistoricalResearchVaultTab';
 
@@ -769,17 +776,20 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       }
       const excerpt = lines.slice(1, 4).join(' ').slice(0, 180) + '...';
       
-      await publishNewsUpdate({
+      await publishNewsUpdate(normalizeNewsRecord({
         title,
         excerpt,
+        fullContent: markdown,
         content: markdown,
         category: 'University Update',
         readTime: '4 min read',
         author: 'FUTA Portal Scraper',
+        image: 'https://futa.edu.ng/asset/img/futalogo.png',
         imageUrl: 'https://futa.edu.ng/asset/img/futalogo.png',
         isLive: true,
+        status: 'published',
         date: new Date().toISOString()
-      } as any);
+      }, { defaultIsLive: true }) as any);
       setPublishNewsSuccess(true);
     } catch (e: any) {
       console.error("Failed to publish news article:", e);
@@ -838,8 +848,9 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // ── Content ─────────────────────────────────────────────────────────────────
   const [publishedNews, setPublishedNews] = useState<NewsItem[]>([]);
-  const [adminNewsLimit, setAdminNewsLimit] = useState(20);
-  const [hasMoreAdminNews, setHasMoreAdminNews] = useState(true);
+  const [adminNewsLimit, setAdminNewsLimit] = useState(5000);
+  const [adminVisibleCount, setAdminVisibleCount] = useState(50);
+  const [hasMoreAdminNews, setHasMoreAdminNews] = useState(false);
   const [isAdminNewsLoading, setIsAdminNewsLoading] = useState(false);
 
   const loadAdminNews = useCallback(async (limitOverride?: number) => {
@@ -857,12 +868,10 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [adminNewsLimit]);
 
   const handleLoadMoreNews = async () => {
-    const nextLimit = adminNewsLimit + 20;
-    setAdminNewsLimit(nextLimit);
-    await loadAdminNews(nextLimit);
+    setAdminVisibleCount(prev => prev + 50);
   };
   const [showPostForm, setShowPostForm]   = useState(false);
-  const [newsFilter, setNewsFilter] = useState<'live' | 'pending'>('live');
+  const [newsFilter, setNewsFilter] = useState<'live' | 'pending' | 'conflicts'>('live');
   const [newsSearchTerm, setNewsSearchTerm] = useState('');
   // ✅ FIX: newPost no longer stores a stale date — date is always computed fresh at publish time
   const [newPost, setNewPost] = useState<Partial<NewsItem>>({ category: 'National' });
@@ -944,6 +953,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       const finalImage = editingNews.image || finalImages[0] || '';
       const updatedItem = {
         ...editingNews,
+        category: normalizeNewsCategory(editingNews.category, { title: editingNews.title, inferFromTitle: false }) as UniversityCategory,
         image: finalImage,
         images: finalImages,
         updatedAt: new Date().toISOString()
@@ -1317,8 +1327,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleApproveNews = async (id: string) => {
     try {
-      await updateNewsItem(id, { isLive: true });
-      setPublishedNews(prev => prev.map(n => n.id === id ? { ...n, isLive: true } : n));
+      await updateNewsItem(id, { isLive: true, status: 'published' });
+      setPublishedNews(prev => prev.map(n => n.id === id ? { ...n, isLive: true, status: 'published' } : n));
       window.dispatchEvent(new Event('campusai_news_updated'));
       alert("✅ News published successfully!");
     } catch (e) {
@@ -1345,7 +1355,12 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     setIsContentLoading(true);
     try {
       const freshDate = getNigerianDateStr();
-      await publishNewsUpdate({ ...newPost, date: freshDate, isImportant: false } as any);
+      await publishNewsUpdate({
+        ...newPost,
+        category: normalizeNewsCategory(newPost.category, { title: newPost.title, inferFromTitle: true }),
+        date: freshDate,
+        isImportant: false
+      } as any);
       setShowPostForm(false);
       // ✅ FIX: Reset form fully so next open always starts clean
       setNewPost({ category: 'National' });
@@ -1368,7 +1383,10 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       const headers = await getAuthHeaders();
       const response = await axios.post(getApiUrl('/api/admin/generate-blog-post'), { query: aiBlogQuery }, { headers });
       if (response.data && response.data.success) {
-        setAiGeneratedPost(response.data.post);
+        setAiGeneratedPost({
+          ...response.data.post,
+          category: normalizeNewsCategory(response.data.post?.category, { title: response.data.post?.title, inferFromTitle: true }),
+        });
         setAiSources(response.data.sources || []);
       } else {
         alert(response.data.error || "Failed to generate blog post.");
@@ -1389,7 +1407,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       await publishNewsUpdate({
         title: aiGeneratedPost.title,
         fullContent: aiGeneratedPost.fullContent,
-        category: aiGeneratedPost.category,
+        category: normalizeNewsCategory(aiGeneratedPost.category, { title: aiGeneratedPost.title, inferFromTitle: true }),
         excerpt: aiGeneratedPost.excerpt,
         date: freshDate,
         isImportant: false
@@ -3768,18 +3786,27 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                     <div className="flex flex-col sm:flex-row gap-3 sm:items-center items-start">
                       <div className="flex bg-gray-100 dark:bg-gray-800 p-1 rounded-xl shrink-0">
                         <button 
-                          onClick={() => setNewsFilter('live')}
-                          className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all ${newsFilter === 'live' ? 'bg-white dark:bg-gray-700 text-blue-600 shadow-sm' : 'text-gray-400'}`}
+                          onClick={() => { setNewsFilter('live'); setAdminVisibleCount(50); }}
+                          className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all flex items-center gap-1.5 ${newsFilter === 'live' ? 'bg-white dark:bg-gray-700 text-blue-600 shadow-sm' : 'text-gray-400'}`}
                         >
-                          Live
+                          Live ({publishedNews.filter(n => isNewsArticlePubliclyVisible(n)).length})
                         </button>
                         <button 
-                          onClick={() => setNewsFilter('pending')}
-                          className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all flex items-center gap-1 ${newsFilter === 'pending' ? 'bg-white dark:bg-gray-700 text-amber-600 shadow-sm' : 'text-gray-400'}`}
+                          onClick={() => { setNewsFilter('pending'); setAdminVisibleCount(50); }}
+                          className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all flex items-center gap-1.5 ${newsFilter === 'pending' ? 'bg-white dark:bg-gray-700 text-amber-600 shadow-sm' : 'text-gray-400'}`}
                         >
-                          Pending
-                          {publishedNews.filter(n => !n.isLive).length > 0 && (
+                          Pending ({publishedNews.filter(n => !isNewsArticlePubliclyVisible(n) && !hasNewsStatusConflict(n)).length})
+                          {publishedNews.filter(n => !isNewsArticlePubliclyVisible(n) && !hasNewsStatusConflict(n)).length > 0 && (
                             <span className="w-2 h-2 bg-amber-500 rounded-full animate-pulse" />
+                          )}
+                        </button>
+                        <button 
+                          onClick={() => { setNewsFilter('conflicts'); setAdminVisibleCount(50); }}
+                          className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all flex items-center gap-1.5 ${newsFilter === 'conflicts' ? 'bg-white dark:bg-gray-700 text-rose-600 shadow-sm' : 'text-gray-400'}`}
+                        >
+                          Conflicts ({publishedNews.filter(n => hasNewsStatusConflict(n)).length})
+                          {publishedNews.filter(n => hasNewsStatusConflict(n)).length > 0 && (
+                            <span className="w-2 h-2 bg-rose-500 rounded-full animate-pulse" />
                           )}
                         </button>
                       </div>
@@ -3846,16 +3873,9 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                               value={newPost.category || 'National'} 
                               onChange={e => setNewPost({ ...newPost, category: e.target.value as any })}
                             >
-                              <option value="JAMB">JAMB</option>
-                              <option value="National">National</option>
-                              <option value="Scholarships">Scholarships</option>
-                              <option value="Jobs">Jobs</option>
-                              <option value="NYSC">NYSC</option>
-                              <option value="Polytechnic">Polytechnic</option>
-                              <option value="COE">COE</option>
-                              <option value="State">State</option>
-                              <option value="Private">Private</option>
-                              <option value="Federal">Federal</option>
+                              {getNewsEditorCategories(newPost.category).map(cat => (
+                                <option key={cat} value={cat}>{cat}</option>
+                              ))}
                             </select>
                           </div>
                           <div>
@@ -3982,11 +4002,9 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                                     value={aiGeneratedPost.category || 'National'}
                                     onChange={e => setAiGeneratedPost({ ...aiGeneratedPost, category: e.target.value })}
                                   >
-                                    <option value="National">National</option>
-                                    <option value="Institution">Institution</option>
-                                    <option value="ASUU">ASUU</option>
-                                    <option value="Scholarship">Scholarship</option>
-                                    <option value="Admission">Admission</option>
+                                    {getNewsEditorCategories(aiGeneratedPost.category).map(cat => (
+                                      <option key={cat} value={cat}>{cat}</option>
+                                    ))}
                                   </select>
                                 </div>
 
@@ -4168,9 +4186,13 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                   </div>
 
                   <div className="space-y-3">
-                    {publishedNews
-                      .filter(item => newsFilter === 'live' ? item.isLive : !item.isLive)
-                      .filter(item => {
+                    {(() => {
+                      const matchesTab = publishedNews.filter(item => {
+                        if (newsFilter === 'conflicts') return hasNewsStatusConflict(item);
+                        if (newsFilter === 'live') return isNewsArticlePubliclyVisible(item);
+                        return !isNewsArticlePubliclyVisible(item) && !hasNewsStatusConflict(item);
+                      });
+                      const searchedMatches = matchesTab.filter(item => {
                         if (!newsSearchTerm.trim()) return true;
                         const term = newsSearchTerm.toLowerCase();
                         return (
@@ -4178,81 +4200,98 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           (item.slug || '').toLowerCase().includes(term) ||
                           (item.category || '').toLowerCase().includes(term) ||
                           (item.excerpt || '').toLowerCase().includes(term) ||
+                          (item.fullContent || item.content || '').toLowerCase().includes(term) ||
                           (item.id || '').toLowerCase().includes(term)
                         );
-                      })
-                      .slice(0, 1000).map(item => {
-                      const itemTime = new Date(item.date).getTime();
-                      const isFuture = !isNaN(itemTime) && itemTime > todayLagosMidnight;
+                      });
+                      const visibleMatches = searchedMatches.slice(0, adminVisibleCount);
                       return (
-                        <div key={item.id} className={`p-4 bg-white dark:bg-gray-900 border rounded-[24px] flex items-center justify-between group transition-all shadow-sm hover:shadow-md ${isFuture ? 'border-orange-500/30' : 'border-gray-100 dark:border-gray-800'}`}>
-                          <div className="flex items-center gap-4 overflow-hidden flex-1">
-                            <div className={`p-2 rounded-xl ${isFuture ? 'bg-orange-500/10 text-orange-500' : 'bg-gray-50 dark:bg-gray-800 text-gray-500'}`}>
-                              <Newspaper size={18} />
-                            </div>
-                            <div className="overflow-hidden flex-1">
-                              <div className="flex items-center gap-2 mb-0.5">
-                                <p className="font-bold text-sm text-gray-900 dark:text-gray-50 truncate">{item.title}</p>
-                                {isFuture && <span className="px-2 py-0.5 bg-orange-500 text-white text-[8px] font-black uppercase rounded-full animate-pulse">Future</span>}
-                                {!item.isLive && <span className="px-2 py-0.5 bg-amber-500 text-white text-[8px] font-black uppercase rounded-full">Review Required</span>}
+                        <>
+                          {visibleMatches.map(item => {
+                            const itemTime = new Date(item.date).getTime();
+                            const isFuture = !isNaN(itemTime) && itemTime > todayLagosMidnight;
+                            const isConflicted = hasNewsStatusConflict(item);
+                            const isPublic = isNewsArticlePubliclyVisible(item);
+                            return (
+                              <div key={item.id} className={`p-4 bg-white dark:bg-gray-900 border rounded-[24px] flex items-center justify-between group transition-all shadow-sm hover:shadow-md ${isConflicted ? 'border-rose-500/40' : isFuture ? 'border-orange-500/30' : 'border-gray-100 dark:border-gray-800'}`}>
+                                <div className="flex items-center gap-4 overflow-hidden flex-1">
+                                  <div className={`p-2 rounded-xl ${isConflicted ? 'bg-rose-500/10 text-rose-500' : isFuture ? 'bg-orange-500/10 text-orange-500' : 'bg-gray-50 dark:bg-gray-800 text-gray-500'}`}>
+                                    <Newspaper size={18} />
+                                  </div>
+                                  <div className="overflow-hidden flex-1">
+                                    <div className="flex items-center gap-2 mb-0.5 flex-wrap">
+                                      <p className="font-bold text-sm text-gray-900 dark:text-gray-50 truncate">{item.title}</p>
+                                      {isFuture && <span className="px-2 py-0.5 bg-orange-500 text-white text-[8px] font-black uppercase rounded-full animate-pulse">Future</span>}
+                                      {isConflicted ? (
+                                        <span className="px-2 py-0.5 bg-rose-600 text-white text-[8px] font-black uppercase rounded-full">
+                                          Status Conflict (isLive + {item.status})
+                                        </span>
+                                      ) : !isPublic ? (
+                                        <span className="px-2 py-0.5 bg-amber-500 text-white text-[8px] font-black uppercase rounded-full">
+                                          {item.status ? `${item.status} (Hidden)` : 'Review Required'}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                      <p className="text-[10px] text-gray-600 dark:text-slate-300 font-bold uppercase tracking-widest">{item.category} • {formatNewsPostTime(item).combinedCard}</p>
+                                      <button onClick={() => { setEditingDateId(item.id); setEditedDateValue(item.date); }} className="p-1 opacity-0 group-hover:opacity-100 text-blue-500 hover:scale-110 transition-all"><Edit size={10} /></button>
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  {!isPublic && (
+                                    <button
+                                      onClick={() => setPreviewNews(item)}
+                                      className="px-4 py-2 bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 rounded-xl text-[10px] font-black uppercase flex items-center gap-2 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-all"
+                                    >
+                                      <Eye size={12} /> Review
+                                    </button>
+                                  )}
+                                  {!isPublic && (
+                                    <button
+                                      onClick={() => handleApproveNews(item.id)}
+                                      className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-[10px] font-black uppercase flex items-center gap-2 hover:bg-emerald-700 active:scale-95 transition-all shadow-lg shadow-emerald-500/20"
+                                    >
+                                      <Check size={12} /> Publish
+                                    </button>
+                                  )}
+                                  <button
+                                    onClick={() => setEditingNews(normalizeNewsRecord(item, { inferCategoryFromTitle: false }))}
+                                    className="p-2 text-blue-500 hover:bg-blue-500/10 rounded-lg transition-colors"
+                                    title="Edit Full Content"
+                                  >
+                                    <Zap size={16} />
+                                  </button>
+                                  <button onClick={() => handleDeletePost(item.id)} aria-label="Delete post" className="p-2 text-red-500 hover:bg-red-500/10 rounded-lg transition-colors"><Trash2 size={16} /></button>
+                                </div>
                               </div>
-                              <div className="flex items-center gap-2">
-                                <p className="text-[10px] text-gray-600 dark:text-slate-300 font-bold uppercase tracking-widest">{item.category} • {formatNewsPostTime(item).combinedCard}</p>
-                                <button onClick={() => { setEditingDateId(item.id); setEditedDateValue(item.date); }} className="p-1 opacity-0 group-hover:opacity-100 text-blue-500 hover:scale-110 transition-all"><Edit size={10} /></button>
-                              </div>
+                            );
+                          })}
+                          {(searchedMatches.length > adminVisibleCount || hasMoreAdminNews) && visibleMatches.length > 0 && (
+                            <div className="flex justify-center pt-4">
+                              <button
+                                onClick={handleLoadMoreNews}
+                                disabled={isAdminNewsLoading}
+                                className="px-6 py-2.5 bg-gray-50 hover:bg-gray-100 dark:bg-gray-800 dark:hover:bg-gray-750 text-gray-700 dark:text-gray-300 rounded-xl text-[10px] font-black uppercase flex items-center gap-2 transition-all active:scale-[0.98] border border-gray-100 dark:border-gray-800 shadow-sm"
+                              >
+                                {isAdminNewsLoading ? (
+                                  <Loader2 size={12} className="animate-spin" />
+                                ) : (
+                                  <ChevronDown size={12} />
+                                )}
+                                Load More Articles ({Math.max(0, searchedMatches.length - visibleMatches.length)} remaining)
+                              </button>
                             </div>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            {!item.isLive && (
-                              <button
-                                onClick={() => setPreviewNews(item)}
-                                className="px-4 py-2 bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 rounded-xl text-[10px] font-black uppercase flex items-center gap-2 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-all"
-                              >
-                                <Eye size={12} /> Review
-                              </button>
-                            )}
-                            {!item.isLive && (
-                              <button
-                                onClick={() => handleApproveNews(item.id)}
-                                className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-[10px] font-black uppercase flex items-center gap-2 hover:bg-emerald-700 active:scale-95 transition-all shadow-lg shadow-emerald-500/20"
-                              >
-                                <Check size={12} /> Publish
-                              </button>
-                            )}
-                            <button
-                              onClick={() => setEditingNews(item)}
-                              className="p-2 text-blue-500 hover:bg-blue-500/10 rounded-lg transition-colors"
-                              title="Edit Full Content"
-                            >
-                              <Zap size={16} />
-                            </button>
-                            <button onClick={() => handleDeletePost(item.id)} aria-label="Delete post" className="p-2 text-red-500 hover:bg-red-500/10 rounded-lg transition-colors"><Trash2 size={16} /></button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                    {hasMoreAdminNews && publishedNews.filter(item => newsFilter === 'live' ? item.isLive : !item.isLive).length > 0 && (
-                      <div className="flex justify-center pt-4">
-                        <button
-                          onClick={handleLoadMoreNews}
-                          disabled={isAdminNewsLoading}
-                          className="px-6 py-2.5 bg-gray-50 hover:bg-gray-100 dark:bg-gray-800 dark:hover:bg-gray-750 text-gray-700 dark:text-gray-300 rounded-xl text-[10px] font-black uppercase flex items-center gap-2 transition-all active:scale-[0.98] border border-gray-100 dark:border-gray-800 shadow-sm"
-                        >
-                          {isAdminNewsLoading ? (
-                            <Loader2 size={12} className="animate-spin" />
-                          ) : (
-                            <ChevronDown size={12} />
                           )}
-                          Load More Articles
-                        </button>
-                      </div>
-                    )}
-                    {publishedNews.filter(item => newsFilter === 'live' ? item.isLive : !item.isLive).length === 0 && (
-                      <div className="py-20 text-center border-2 border-dashed border-gray-100 dark:border-gray-800 rounded-[32px]">
-                        <Newspaper size={32} className="mx-auto text-gray-200 mb-3" />
-                        <p className="text-gray-400 text-xs font-bold uppercase tracking-widest">No {newsFilter} articles found</p>
-                      </div>
-                    )}
+                          {searchedMatches.length === 0 && (
+                            <div className="py-20 text-center border-2 border-dashed border-gray-100 dark:border-gray-800 rounded-[32px]">
+                              <Newspaper size={32} className="mx-auto text-gray-200 mb-3" />
+                              <p className="text-gray-400 text-xs font-bold uppercase tracking-widest">No {newsFilter} articles found</p>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -5736,7 +5775,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                         onChange={e => setEditingNews({ ...editingNews, category: e.target.value as UniversityCategory })}
                         className="w-full px-6 py-4 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-2xl text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all text-gray-900 dark:text-white"
                       >
-                        {['National', 'Jobs', 'Scholarships', 'Admission', 'Institution', 'JAMB', 'Federal', 'State', 'Private', 'Polytechnic', 'COE', 'NYSC'].map(cat => (
+                        {getNewsEditorCategories(editingNews.category).map(cat => (
                           <option key={cat} value={cat}>{cat}</option>
                         ))}
                       </select>
