@@ -1,9 +1,9 @@
-import { NewsItem, BillboardAd, Comment, BroadcastEmail, ChatMessage, UserActivity, UniversityCategory, SchoolUgcPost } from '../types';
+import { NewsItem, NewsAuditLogEntry, BillboardAd, Comment, BroadcastEmail, ChatMessage, UserActivity, UniversityCategory, SchoolUgcPost } from '../types';
 import { TICKER_HEADLINES } from '../constants';
 import { db, auth, firestoreDatabaseId, hasLocalFirebase } from './firebaseConfig';
 export { db };
 import { slugify, stringify, cleanObject, getApiUrl } from './utils';
-import { collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, setDoc, Timestamp, where, updateDoc, getDoc, limit, writeBatch, getDocFromServer, increment, onSnapshot, startAfter } from "firebase/firestore";
+import { collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, setDoc, Timestamp, where, updateDoc, getDoc, limit, writeBatch, getDocFromServer, getCountFromServer, increment, onSnapshot, startAfter } from "firebase/firestore";
 import { handleFirestoreError, OperationType } from './firestoreUtils';
 import axios from 'axios';
 import { getAuthHeaders } from '../lib/authHeaders';
@@ -21,21 +21,47 @@ const NEWS_KEY = 'campusai_published_news';
 /**
  * Ticker Headlines Logic
  */
+let cachedTickerHeadlines: string[] | null = null;
+let lastTickerFetchTime = 0;
+let pendingTickerFetch: Promise<string[]> | null = null;
+const TICKER_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes cache
+
 export const getTickerHeadlines = async (): Promise<string[]> => {
   if (!db) return TICKER_HEADLINES;
-  try {
-    const snap = await getDoc(doc(db, "settings", "ticker"));
-    return snap.exists() ? snap.data().headlines : TICKER_HEADLINES;
-  } catch (e) {
-    console.warn("Could not fetch ticker headlines:", e);
-    return TICKER_HEADLINES;
+
+  const now = Date.now();
+  if (cachedTickerHeadlines && (now - lastTickerFetchTime < TICKER_CACHE_TTL_MS)) {
+    return cachedTickerHeadlines;
   }
+
+  if (pendingTickerFetch) {
+    return pendingTickerFetch;
+  }
+
+  pendingTickerFetch = (async () => {
+    try {
+      const snap = await getDoc(doc(db, "settings", "ticker"));
+      const headlines = snap.exists() ? (snap.data().headlines || TICKER_HEADLINES) : TICKER_HEADLINES;
+      cachedTickerHeadlines = headlines;
+      lastTickerFetchTime = Date.now();
+      return headlines;
+    } catch (e) {
+      console.warn("Could not fetch ticker headlines:", e);
+      return cachedTickerHeadlines || TICKER_HEADLINES;
+    } finally {
+      pendingTickerFetch = null;
+    }
+  })();
+
+  return pendingTickerFetch;
 };
 
 export const saveTickerHeadlines = async (headlines: string[]) => {
   if (!db) return;
   try {
     await setDoc(doc(db, "settings", "ticker"), { headlines, updatedAt: Timestamp.now() });
+    cachedTickerHeadlines = headlines;
+    lastTickerFetchTime = Date.now();
   } catch (e) {
     handleFirestoreError(e, OperationType.WRITE, "settings/ticker");
   }
@@ -44,6 +70,7 @@ export const saveTickerHeadlines = async (headlines: string[]) => {
 // In-memory cache variables for global sync metadata to prevent redundant reads
 let cachedGlobalSyncMetadata: { lastSync: number } | null = null;
 let lastMetadataFetchTime = 0;
+let pendingMetadataFetch: Promise<{ lastSync: number }> | null = null;
 const METADATA_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache (was 120s)
 
 export const getGlobalSyncMetadata = async (): Promise<{ lastSync: number }> => {
@@ -54,15 +81,25 @@ export const getGlobalSyncMetadata = async (): Promise<{ lastSync: number }> => 
     return cachedGlobalSyncMetadata;
   }
 
-  try {
-    const snap = await getDoc(doc(db, "settings", "sync"));
-    const data = snap.exists() ? { lastSync: snap.data().lastSync || 0 } : { lastSync: 0 };
-    cachedGlobalSyncMetadata = data;
-    lastMetadataFetchTime = now;
-    return data;
-  } catch (e) {
-    return { lastSync: 0 };
+  if (pendingMetadataFetch) {
+    return pendingMetadataFetch;
   }
+
+  pendingMetadataFetch = (async () => {
+    try {
+      const snap = await getDoc(doc(db, "settings", "sync"));
+      const data = snap.exists() ? { lastSync: snap.data().lastSync || 0 } : { lastSync: 0 };
+      cachedGlobalSyncMetadata = data;
+      lastMetadataFetchTime = Date.now();
+      return data;
+    } catch (e) {
+      return cachedGlobalSyncMetadata || { lastSync: 0 };
+    } finally {
+      pendingMetadataFetch = null;
+    }
+  })();
+
+  return pendingMetadataFetch;
 };
 
 export const updateGlobalSyncMetadata = async (lastSync: number) => {
@@ -223,17 +260,30 @@ function toMs(val: any): number {
 // In-memory cache variables for cloud news to prevent redundant reads
 let cachedRawNews: NewsItem[] | null = null;
 let lastRawFetchTime = 0;
+let cachedPoolLimit = 0;
+let cachedPoolHasMore = true;
+let pendingNewsFetch: Promise<NewsItem[]> | null = null;
+let pendingNewsLimit = 0;
 let lastCloudFetchError: string | null = null;
-const RAW_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
+const RAW_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes cache
+const DEFAULT_PUBLIC_NEWS_POOL_LIMIT = 100;
+const MAX_PUBLIC_NEWS_FETCH_LIMIT = 250;
+const MAX_ADMIN_NEWS_FETCH_LIMIT = 500;
 
 export const getLastCloudNewsError = (): string | null => lastCloudFetchError;
 
 export const clearNewsCache = () => {
   cachedRawNews = null;
   lastRawFetchTime = 0;
+  cachedPoolLimit = 0;
+  cachedPoolHasMore = true;
+  pendingNewsFetch = null;
+  pendingNewsLimit = 0;
   lastCloudFetchError = null;
   cachedNewsCount = null;
   lastCountFetchTime = 0;
+  cachedCategoryCounts.clear();
+  pendingCountFetches.clear();
 };
 
 // ─── Bookmark & Like Local Persistence Helpers ──────────────────────────────
@@ -550,107 +600,228 @@ const persistPublicNewsCache = (mergedNews: NewsItem[], now: number) => {
 
 export const getCloudNews = async (includeFuture: boolean = false, includeJunk: boolean = false, category?: string, lastCreatedAt?: any, limitOverride?: number): Promise<NewsItem[]> => {
   const now = Date.now();
-  const isCacheValid = cachedRawNews !== null && (now - lastRawFetchTime < RAW_CACHE_TTL_MS);
+  const isAdminFetch = Boolean(includeFuture && includeJunk);
+  const maxAllowedLimit = isAdminFetch ? MAX_ADMIN_NEWS_FETCH_LIMIT : MAX_PUBLIC_NEWS_FETCH_LIMIT;
 
-  // Serve directly from complete cached pool without truncating or re-fetching
-  if (cachedRawNews !== null && isCacheValid) {
+  let offsetHint = 0;
+  if (lastCreatedAt && typeof lastCreatedAt === 'object' && typeof lastCreatedAt.__offset === 'number') {
+    offsetHint = Math.max(0, lastCreatedAt.__offset);
+  } else if (category && typeof category === 'object' && !Array.isArray(category) && typeof (category as any).__offset === 'number') {
+    offsetHint = Math.max(0, (category as any).__offset);
+  }
+
+  const requestedWindow = (typeof limitOverride === 'number' && limitOverride > 0)
+    ? offsetHint + limitOverride
+    : DEFAULT_PUBLIC_NEWS_POOL_LIMIT;
+  const targetFetchLimit = Math.min(
+    Math.max(DEFAULT_PUBLIC_NEWS_POOL_LIMIT, requestedWindow),
+    maxAllowedLimit
+  );
+
+  const isCacheValid = cachedRawNews !== null && (now - lastRawFetchTime < RAW_CACHE_TTL_MS);
+  const cacheCoversRequest = isCacheValid && (!cachedPoolHasMore || cachedPoolLimit >= targetFetchLimit);
+
+  // Serve directly from cached pool without re-fetching
+  if (cachedRawNews !== null && cacheCoversRequest) {
     const processed = filterAndSortNews(cachedRawNews, includeFuture, now, includeJunk);
     return sliceCloudNewsResults(processed, category, lastCreatedAt, limitOverride, now);
   }
 
-  // Direct client-side Firestore fetch using standard Firebase SDK (without orderBy createdAt exclusion)
-  if (db) {
+  // Deduplicate concurrent cold fetches so parallel widgets & StrictMode share 1 Firestore query
+  const fetchPool = async (fetchLimit: number): Promise<NewsItem[]> => {
+    const fetchStart = Date.now();
+
+    // 1. Direct client-side Firestore fetch (bounded with orderBy createdAt desc)
+    if (db) {
+      try {
+        const newsRef = collection(db, "news");
+        const q = query(newsRef, orderBy("createdAt", "desc"), limit(fetchLimit));
+
+        const querySnapshot = await Promise.race([
+          getDocs(q),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore client fetch timeout")), 6000))
+        ]) as any;
+
+        const cloudNews: NewsItem[] = [];
+        querySnapshot.forEach((docSnap: any) => {
+          const data = docSnap.data();
+          cloudNews.push(normalizeNewsRecord({
+            id: docSnap.id,
+            ...data,
+          }, { fallbackId: docSnap.id, defaultIsLive: true }));
+        });
+
+        const mergedNews = mergeWithLocalAndBookmarks(cloudNews);
+        cachedRawNews = mergedNews;
+        lastRawFetchTime = fetchStart;
+        cachedPoolLimit = fetchLimit;
+        cachedPoolHasMore = cloudNews.length >= fetchLimit;
+        lastCloudFetchError = null;
+        persistPublicNewsCache(mergedNews, fetchStart);
+        return mergedNews;
+      } catch (e: any) {
+        console.debug?.("[Cloud News] Direct fetch note, using proxy/cached fallback:", e?.message || e);
+      }
+    }
+
+    // 2. Bounded proxy fallback if direct db failed or is unavailable
+    const proxyLimit = Math.min(fetchLimit, 100);
+    const apiUrl = getApiUrl('/api/fstore-query');
     try {
-      const newsRef = collection(db, "news");
-      const q = query(newsRef, limit(5000));
+      const res = await axios.post(apiUrl, {
+        collectionName: 'news',
+        orderByField: 'createdAt',
+        orderDirection: 'desc',
+        limitCount: proxyLimit,
+      }, { timeout: 6000 });
 
-      const querySnapshot = await Promise.race([
-        getDocs(q),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore client fetch timeout")), 6000))
-      ]) as any;
-
-      const cloudNews: NewsItem[] = [];
-      querySnapshot.forEach((docSnap: any) => {
-        const data = docSnap.data();
-        cloudNews.push(normalizeNewsRecord({
-          id: docSnap.id,
-          ...data,
-        }, { fallbackId: docSnap.id, defaultIsLive: true }));
-      });
-
-      const mergedNews = mergeWithLocalAndBookmarks(cloudNews);
-      cachedRawNews = mergedNews;
-      lastRawFetchTime = now;
-      lastCloudFetchError = null;
-      persistPublicNewsCache(mergedNews, now);
-
-      const processed = filterAndSortNews(mergedNews, includeFuture, now, includeJunk);
-      return sliceCloudNewsResults(processed, category, lastCreatedAt, limitOverride, now);
+      if (res.data?.success && Array.isArray(res.data?.data)) {
+        const cloudNews = res.data.data.map((item: any) =>
+          normalizeNewsRecord(item, { fallbackId: item?.id, defaultIsLive: true })
+        );
+        const mergedNews = mergeWithLocalAndBookmarks(cloudNews);
+        cachedRawNews = mergedNews;
+        lastRawFetchTime = fetchStart;
+        cachedPoolLimit = proxyLimit;
+        cachedPoolHasMore = cloudNews.length >= proxyLimit;
+        lastCloudFetchError = null;
+        persistPublicNewsCache(mergedNews, fetchStart);
+        return mergedNews;
+      }
     } catch (e: any) {
-      console.debug?.("[Cloud News] Direct fetch note, using proxy/cached fallback:", e?.message || e);
+      console.debug?.("[Cloud News] Proxy fetch note:", e?.message || e);
     }
+
+    // Cloud and proxy both failed: never substitute MOCK_NEWS
+    lastCloudFetchError = 'Unable to load news archive from cloud. Please try again.';
+    if (cachedRawNews !== null) {
+      return cachedRawNews;
+    }
+    return mergeWithLocalAndBookmarks([]);
+  };
+
+  let mergedNews: NewsItem[];
+  if (pendingNewsFetch && pendingNewsLimit >= targetFetchLimit) {
+    mergedNews = await pendingNewsFetch;
+  } else {
+    const activePromise = fetchPool(targetFetchLimit).finally(() => {
+      if (pendingNewsFetch === activePromise) {
+        pendingNewsFetch = null;
+        pendingNewsLimit = 0;
+      }
+    });
+    pendingNewsFetch = activePromise;
+    pendingNewsLimit = targetFetchLimit;
+    mergedNews = await activePromise;
   }
 
-  // Proxy Fallback if direct db failed or is unavailable
-  const apiUrl = getApiUrl('/api/fstore-query');
-  try {
-    const res = await axios.post(apiUrl, {
-      collectionName: 'news',
-      limitCount: 5000,
-    }, { timeout: 6000 });
-
-    if (res.data?.success && Array.isArray(res.data?.data)) {
-      const cloudNews = res.data.data.map((item: any) =>
-        normalizeNewsRecord(item, { fallbackId: item?.id, defaultIsLive: true })
-      );
-      const mergedNews = mergeWithLocalAndBookmarks(cloudNews);
-      cachedRawNews = mergedNews;
-      lastRawFetchTime = now;
-      lastCloudFetchError = null;
-      persistPublicNewsCache(mergedNews, now);
-
-      const processed = filterAndSortNews(mergedNews, includeFuture, now, includeJunk);
-      return sliceCloudNewsResults(processed, category, lastCreatedAt, limitOverride, now);
-    }
-  } catch (e: any) {
-    console.debug?.("[Cloud News] Proxy fetch note:", e?.message || e);
-  }
-
-  // Cloud and proxy both failed: never substitute MOCK_NEWS
-  lastCloudFetchError = 'Unable to load news archive from cloud. Please try again.';
-  const localOnly = mergeWithLocalAndBookmarks([]);
-  const localProcessed = filterAndSortNews(localOnly, includeFuture, now, includeJunk);
-  return sliceCloudNewsResults(localProcessed, category, lastCreatedAt, limitOverride, now);
+  const processed = filterAndSortNews(mergedNews, includeFuture, Date.now(), includeJunk);
+  return sliceCloudNewsResults(processed, category, lastCreatedAt, limitOverride, Date.now());
 };
 
 let cachedNewsCount: number | null = null;
 let lastCountFetchTime = 0;
+const cachedCategoryCounts = new Map<string, { count: number; fetchedAt: number }>();
+const pendingCountFetches = new Map<string, Promise<number>>();
 const COUNT_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
 
 export const getCloudNewsCount = async (category?: string): Promise<number> => {
   const now = Date.now();
   const normalizedCategory =
     category && !['All', 'Latest', 'Hot', 'Bookmarks'].includes(category) ? category : undefined;
+  const cacheKey = normalizedCategory || '__all__';
 
-  if (!cachedRawNews || (now - lastRawFetchTime >= RAW_CACHE_TTL_MS)) {
-    await getCloudNews(false, false, undefined, undefined, 5000);
+  if (!normalizedCategory && cachedNewsCount !== null && (now - lastCountFetchTime < COUNT_CACHE_TTL_MS)) {
+    return cachedNewsCount;
+  }
+  if (normalizedCategory) {
+    const cachedCat = cachedCategoryCounts.get(normalizedCategory);
+    if (cachedCat && (now - cachedCat.fetchedAt < COUNT_CACHE_TTL_MS)) {
+      return cachedCat.count;
+    }
   }
 
-  const pool = cachedRawNews || mergeWithLocalAndBookmarks([]);
-  const eligible = filterAndSortNews(pool, {
-    includeFuture: false,
-    includeUnpublished: false,
-    includeJunk: false,
-    now,
+  // If the full archive fits inside our fresh in-memory cache, count locally (0 reads)
+  if (cachedRawNews !== null && !cachedPoolHasMore && (now - lastRawFetchTime < RAW_CACHE_TTL_MS)) {
+    const eligible = filterAndSortNews(cachedRawNews, {
+      includeFuture: false,
+      includeUnpublished: false,
+      includeJunk: false,
+      now,
+    });
+    const count = normalizedCategory
+      ? eligible.filter(n => matchesNewsCategory(n.category, normalizedCategory)).length
+      : eligible.length;
+    if (!normalizedCategory) {
+      cachedNewsCount = count;
+      lastCountFetchTime = now;
+    } else {
+      cachedCategoryCounts.set(normalizedCategory, { count, fetchedAt: now });
+    }
+    return count;
+  }
+
+  const inFlight = pendingCountFetches.get(cacheKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const countPromise = (async (): Promise<number> => {
+    // Prefer Firestore aggregation getCountFromServer() (~1 read per 1,000 index entries instead of full scan)
+    if (db) {
+      try {
+        const newsRef = collection(db, "news");
+        const countQuery = normalizedCategory
+          ? query(newsRef, where("category", "==", normalizedCategory))
+          : newsRef;
+        const snapshot = await getCountFromServer(countQuery);
+        const count = snapshot.data().count;
+        if (typeof count === 'number' && count >= 0) {
+          if (!normalizedCategory) {
+            cachedNewsCount = count;
+            lastCountFetchTime = Date.now();
+          } else {
+            cachedCategoryCounts.set(normalizedCategory, { count, fetchedAt: Date.now() });
+          }
+          return count;
+        }
+      } catch (e) {
+        console.debug?.("[Cloud News] getCountFromServer note:", e);
+      }
+    }
+
+    // Fallback to server count proxy (never trigger a full 5,000-doc scan)
+    if (!normalizedCategory) {
+      try {
+        const res = await axios.post(getApiUrl('/api/fstore-count'), {
+          collectionName: 'news',
+        }, { timeout: 5000 });
+        const count = Number(res.data?.count);
+        if (res.data?.success && Number.isFinite(count) && count >= 0) {
+          cachedNewsCount = count;
+          lastCountFetchTime = Date.now();
+          return count;
+        }
+      } catch {}
+    }
+
+    // Final fallback: count whatever is already in cache/local without fetching 5,000 docs
+    const pool = cachedRawNews || mergeWithLocalAndBookmarks([]);
+    const eligible = filterAndSortNews(pool, {
+      includeFuture: false,
+      includeUnpublished: false,
+      includeJunk: false,
+      now: Date.now(),
+    });
+    return normalizedCategory
+      ? eligible.filter(n => matchesNewsCategory(n.category, normalizedCategory)).length
+      : eligible.length;
+  })().finally(() => {
+    pendingCountFetches.delete(cacheKey);
   });
 
-  if (!normalizedCategory) {
-    cachedNewsCount = eligible.length;
-    lastCountFetchTime = now;
-    return eligible.length;
-  }
-
-  return eligible.filter(n => matchesNewsCategory(n.category, normalizedCategory)).length;
+  pendingCountFetches.set(cacheKey, countPromise);
+  return countPromise;
 };
 
 export interface FilterAndSortNewsOptions {
@@ -1087,6 +1258,151 @@ export const toggleNewsTickerStatus = async (newsId: string, currentTickerStatus
   } catch (err) {
     console.error("toggleNewsTickerStatus error:", err);
     return false;
+  }
+};
+
+// ─── Phase 3B: Authenticated Server-Side CMS Workflow Helpers (fail closed) ──
+
+const extractApiError = (err: any, fallback: string): string => {
+  return err?.response?.data?.error || err?.message || fallback;
+};
+
+/**
+ * Creates a new article strictly as a draft (`isLive: false, status: 'draft'`).
+ * Goes through `/api/admin/news/action` so server enforces admin auth, validation, and audit logging.
+ */
+export const createNewsDraft = async (
+  news: Partial<NewsItem>,
+  note?: string
+): Promise<{ id: string; slug: string; article: NewsItem }> => {
+  try {
+    const headers = await getAuthHeaders();
+    const response = await axios.post(getApiUrl('/api/admin/news/action'), {
+      action: 'create_draft',
+      news,
+      note,
+    }, { headers });
+    if (!response.data?.success) {
+      throw new Error(response.data?.error || 'Failed to save draft.');
+    }
+    clearNewsCache();
+    return {
+      id: response.data.id,
+      slug: response.data.slug,
+      article: normalizeNewsRecord(response.data.article, { fallbackId: response.data.id }),
+    };
+  } catch (err: any) {
+    throw new Error(extractApiError(err, 'Failed to save draft article.'));
+  }
+};
+
+/**
+ * Saves content edits to an existing article without changing its publication status
+ * (`isLive`, `status`, and `publishAt` are intentionally stripped before sending).
+ */
+export const saveNewsEdits = async (
+  id: string,
+  updates: Partial<NewsItem>,
+  note?: string
+): Promise<{ id: string; slug: string; article?: NewsItem }> => {
+  const safeUpdates: Record<string, any> = { ...updates };
+  delete safeUpdates.isLive;
+  delete safeUpdates.status;
+  delete safeUpdates.publishAt;
+  delete safeUpdates.scheduledAt;
+  delete safeUpdates.approvedBy;
+  delete safeUpdates.approvedAt;
+  delete safeUpdates.archivedBy;
+  delete safeUpdates.lastEditedBy;
+  delete safeUpdates.lastConflictResolution;
+
+  if (safeUpdates.category !== undefined) {
+    safeUpdates.category = normalizeNewsCategory(safeUpdates.category, {
+      title: safeUpdates.title,
+      inferFromTitle: false,
+    });
+  }
+
+  try {
+    const headers = await getAuthHeaders();
+    const response = await axios.post(getApiUrl('/api/admin/news/action'), {
+      action: 'update',
+      id,
+      updates: safeUpdates,
+      note,
+    }, { headers });
+    if (!response.data?.success) {
+      throw new Error(response.data?.error || 'Failed to save article edits.');
+    }
+    clearNewsCache();
+    return {
+      id: response.data.id || id,
+      slug: response.data.slug || safeUpdates.slug || id,
+      article: response.data.article
+        ? normalizeNewsRecord(response.data.article, { fallbackId: response.data.id || id })
+        : undefined,
+    };
+  } catch (err: any) {
+    throw new Error(extractApiError(err, 'Failed to save article edits.'));
+  }
+};
+
+export interface NewsWorkflowTransitionParams {
+  action: 'submit_review' | 'approve_publish' | 'schedule' | 'reschedule' | 'cancel_schedule' | 'archive' | 'resolve_conflict';
+  id: string;
+  publishAt?: string;
+  resolution?: 'publish' | 'draft' | 'archive';
+  confirmConflictResolution?: boolean;
+  note?: string;
+}
+
+/**
+ * Executes an explicit, audited CMS workflow transition on the server.
+ * Fails closed on authorization, validation, or unconfirmed conflict resolution errors.
+ */
+export const transitionNewsWorkflow = async (
+  params: NewsWorkflowTransitionParams
+): Promise<any> => {
+  try {
+    const headers = await getAuthHeaders();
+    const response = await axios.post(getApiUrl('/api/admin/news/action'), params, { headers });
+    if (!response.data?.success) {
+      throw new Error(response.data?.error || 'Workflow action failed.');
+    }
+    clearNewsCache();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('campusai_news_updated'));
+      window.dispatchEvent(new Event('campusai_news_sync'));
+    }
+    return response.data;
+  } catch (err: any) {
+    const enriched: any = new Error(extractApiError(err, 'Workflow action failed.'));
+    enriched.code = err?.response?.data?.code;
+    enriched.status = err?.response?.status;
+    throw enriched;
+  }
+};
+
+/**
+ * Fetches immutable administrative CMS audit log entries (admin-only, bounded read).
+ */
+export const fetchNewsAuditLogs = async (
+  articleId?: string,
+  limitCount: number = 50
+): Promise<NewsAuditLogEntry[]> => {
+  try {
+    const headers = await getAuthHeaders();
+    const response = await axios.post(getApiUrl('/api/admin/news/action'), {
+      action: 'get_audit_logs',
+      ...(articleId ? { articleId } : {}),
+      limitCount,
+    }, { headers });
+    if (!response.data?.success) {
+      throw new Error(response.data?.error || 'Failed to load audit logs.');
+    }
+    return Array.isArray(response.data.logs) ? response.data.logs : [];
+  } catch (err: any) {
+    throw new Error(extractApiError(err, 'Failed to load audit logs.'));
   }
 };
 

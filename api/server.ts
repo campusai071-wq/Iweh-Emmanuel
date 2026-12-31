@@ -75,11 +75,17 @@ import universityData from "../src/data/universities.js";
 import {
   NEWS_CATEGORIES,
   NON_PUBLIC_NEWS_STATUSES,
+  classifyNewsWorkflowBucket,
+  computeNewsSlug,
   evaluateNewsPublicationTiming,
+  hasNewsStatusConflict,
   isNewsArticlePubliclyVisible,
   normalizeNewsCategory,
   normalizeNewsDate,
   normalizeNewsRecord,
+  validateNewsArticleDraft,
+  validateNewsArticleForPublish,
+  validateScheduledPublishAt,
 } from "../src/utils/newsNormalization.js";
 import { savePdfToVault, getPdfFromVault, generateOrRecoverStudyPdf } from "./pdfVault.js";
 import { fileURLToPath } from "url";
@@ -2046,7 +2052,7 @@ app.post(["/api/proxy-firestore", "/api/fstore-query"], async (req: any, res: an
 
     console.log(`[Proxy] Fetching collection: ${collectionName}, Order: ${orderByField}, Limit: ${limitCount}, Filter: ${whereField} ${whereOperator} ${whereValue}, StartAfter: ${startAfterValue}`);
 
-    const maxLimit = !orderByField && collectionName === "news" ? 5000 : 100;
+    const maxLimit = 100;
     const safeLimit = Math.min(Math.max(1, Number(limitCount) || 30), maxLimit);
     const adb = getAdminDb();
     let data: any[] = [];
@@ -3840,19 +3846,177 @@ function slugify(text: string): string {
 
 // =============================================================================
 // ADMIN NEWS ACTIONS — behind requireAdminAuth + strict Admin SDK (fail closed)
+// Phase 3B: Enforces server-verified admin identity, workflow transitions,
+// conflict resolution confirmation, safe URL validation, and immutable audit logs.
 // =============================================================================
-app.post("/api/admin/news/action", requireAdminAuth as any, async (req: any, res: any) => {
+interface VerifiedAdminActor {
+  uid: string;
+  email: string;
+  role: string;
+}
+
+function getVerifiedAdminActor(req: any): VerifiedAdminActor {
+  const authUser = req?.authUser;
+  if (!authUser || typeof authUser !== "object" || !authUser.isAdmin) {
+    throw new Error("Verified admin identity is required.");
+  }
+  return {
+    uid: String(authUser.uid || "unknown"),
+    email: String(authUser.email || "unknown"),
+    role: String(authUser.role || "admin"),
+  };
+}
+
+function sanitizeNewsUrlFields(payload: Record<string, any>): { ok: boolean; error?: string } {
+  if (payload.sourceUrl !== undefined && payload.sourceUrl !== null && String(payload.sourceUrl).trim()) {
+    if (!isSafeExternalUrl(String(payload.sourceUrl))) {
+      return { ok: false, error: "Source URL must be a valid public http:// or https:// URL." };
+    }
+  }
+  if (payload.image !== undefined && payload.image !== null && String(payload.image).trim()) {
+    const imgStr = String(payload.image).trim();
+    const isRelative = imgStr.startsWith("/") && !imgStr.startsWith("//");
+    const isDataImg = imgStr.startsWith("data:image/");
+    if (!isRelative && !isDataImg && !isSafeExternalUrl(imgStr)) {
+      return { ok: false, error: "Featured image URL must be a valid public http:// or https:// URL." };
+    }
+  }
+  if (Array.isArray(payload.images)) {
+    for (const img of payload.images) {
+      if (typeof img === "string" && img.trim()) {
+        const imgStr = img.trim();
+        const isRelative = imgStr.startsWith("/") && !imgStr.startsWith("//");
+        const isDataImg = imgStr.startsWith("data:image/");
+        if (!isRelative && !isDataImg && !isSafeExternalUrl(imgStr)) {
+          return { ok: false, error: "One or more gallery image URLs are invalid or unsafe." };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function stripProtectedIdentityFields(obj: Record<string, any>): Record<string, any> {
+  const copy = { ...obj };
+  // Never trust client-supplied administrator identity or audit metadata
+  delete copy.approvedBy;
+  delete copy.approvedAt;
+  delete copy.submittedForReviewBy;
+  delete copy.submittedForReviewAt;
+  delete copy.archivedBy;
+  delete copy.lastEditedBy;
+  delete copy.lastConflictResolution;
+  delete copy.adminUid;
+  delete copy.adminEmail;
+  delete copy.resolvedBy;
+  delete copy.resolvedAt;
+  return copy;
+}
+
+async function resolveNewsDocRef(newsCollection: any, idOrSlug: string): Promise<{ ref: any; snap: any }> {
+  let targetRef = newsCollection.doc(idOrSlug);
+  let docSnap = await targetRef.get();
+  if (!docSnap.exists) {
+    const qSnap = await newsCollection.where("slug", "==", idOrSlug).limit(1).get();
+    if (!qSnap.empty) {
+      targetRef = qSnap.docs[0].ref;
+      docSnap = qSnap.docs[0];
+    }
+  }
+  return { ref: targetRef, snap: docSnap };
+}
+
+async function writeNewsAuditLog(
+  adb: any,
+  entry: {
+    articleId: string;
+    articleSlug: string;
+    articleTitle?: string;
+    actor: VerifiedAdminActor;
+    action: string;
+    previousStatus: string;
+    newStatus: string;
+    note?: string;
+  }
+): Promise<void> {
+  try {
+    const logRef = adb.collection("news_audit_logs").doc();
+    await logRef.set({
+      id: logRef.id,
+      articleId: String(entry.articleId || ""),
+      articleSlug: String(entry.articleSlug || ""),
+      articleTitle: String(entry.articleTitle || "").slice(0, 300),
+      adminUid: entry.actor.uid,
+      adminEmail: entry.actor.email,
+      adminRole: entry.actor.role,
+      action: String(entry.action || "unknown"),
+      previousStatus: String(entry.previousStatus || "none"),
+      newStatus: String(entry.newStatus || "none"),
+      timestamp: new Date().toISOString(),
+      createdAt: AdminTimestamp.now(),
+      ...(entry.note ? { note: String(entry.note).trim().slice(0, 1000) } : {}),
+    });
+  } catch (logErr: any) {
+    console.error("[Admin API][AuditLog] Failed to write audit log:", logErr?.message || logErr);
+  }
+}
+
+export async function handleAdminNewsAction(req: any, res: any) {
   try {
     const adb = requireAdminDb();
-    const { action, id, news, updates } = req.body;
+    const actor = getVerifiedAdminActor(req);
+    const {
+      action,
+      id,
+      news,
+      updates,
+      publishAt,
+      note,
+      resolution,
+      confirmConflictResolution,
+      articleId,
+      limitCount,
+    } = req.body || {};
     const newsCollection = adb.collection("news");
+
+    if (action === "get_audit_logs") {
+      const safeLimit = Math.min(Math.max(1, Number(limitCount) || 50), 100);
+      const logsCol = adb.collection("news_audit_logs");
+      let snap: any;
+      if (articleId && typeof articleId === "string" && articleId.trim()) {
+        snap = await logsCol.where("articleId", "==", articleId.trim()).limit(safeLimit).get();
+      } else {
+        snap = typeof logsCol.orderBy === "function"
+          ? await logsCol.orderBy("createdAt", "desc").limit(safeLimit).get()
+          : await logsCol.limit(safeLimit).get();
+      }
+      const logs: any[] = [];
+      snap.forEach((doc: any) => logs.push({ id: doc.id, ...doc.data() }));
+      logs.sort((a, b) => String(b.timestamp || "").localeCompare(String(a.timestamp || "")));
+      return res.json({ success: true, logs });
+    }
 
     if (action === "delete") {
       if (!id) return res.status(400).json({ success: false, error: "ID is required for deletion" });
+      const { ref: targetRef, snap: existingSnap } = await resolveNewsDocRef(newsCollection, String(id));
+      const existingData = existingSnap.exists ? (existingSnap.data() || {}) : {};
+      const previousStatus = existingSnap.exists ? classifyNewsWorkflowBucket(existingData) : "missing";
+      clearSeoCache(existingData.slug || id);
       clearSeoCache(id);
+      clearArticleImageCache(existingData.slug || id);
       clearArticleImageCache(id);
-      await newsCollection.doc(id).delete();
-      console.log(`[Admin API] Successfully deleted news doc via Admin SDK: ${id}`);
+      await targetRef.delete();
+      await writeNewsAuditLog(adb, {
+        articleId: targetRef.id || String(id),
+        articleSlug: String(existingData.slug || id),
+        articleTitle: String(existingData.title || ""),
+        actor,
+        action: "delete",
+        previousStatus,
+        newStatus: "deleted",
+        note: typeof note === "string" ? note : undefined,
+      });
+      console.log(`[Admin API] Successfully deleted news doc via Admin SDK: ${targetRef.id}`);
       return res.json({ success: true });
     }
 
@@ -3865,90 +4029,531 @@ app.post("/api/admin/news/action", requireAdminAuth as any, async (req: any, res
         batch.delete(doc.ref);
       });
       await batch.commit();
+      await writeNewsAuditLog(adb, {
+        articleId: "__all__",
+        articleSlug: "__all__",
+        articleTitle: `Bulk purge (${snapshot.size} articles)`,
+        actor,
+        action: "purge",
+        previousStatus: "mixed",
+        newStatus: "deleted",
+        note: typeof note === "string" ? note : undefined,
+      });
       console.log(`[Admin API] Successfully purged ${snapshot.size} news docs via Admin SDK`);
       return res.json({ success: true, count: snapshot.size });
+    }
+
+    if (action === "create_draft") {
+      if (!news || typeof news !== "object") {
+        return res.status(400).json({ success: false, error: "Draft payload is required." });
+      }
+      const cleanNews = stripProtectedIdentityFields(news);
+      const validation = validateNewsArticleDraft(cleanNews);
+      if (!validation.valid) {
+        return res.status(400).json({ success: false, error: validation.errors.join(" "), errors: validation.errors });
+      }
+      const urlCheck = sanitizeNewsUrlFields(cleanNews);
+      if (!urlCheck.ok) {
+        return res.status(400).json({ success: false, error: urlCheck.error });
+      }
+
+      const slug = computeNewsSlug(cleanNews.slug, cleanNews.title) || `draft-${Date.now()}`;
+      if (typeof newsCollection.where === "function") {
+        const dupSnap = await newsCollection.where("slug", "==", slug).limit(1).get();
+        if (!dupSnap.empty) {
+          return res.status(409).json({
+            success: false,
+            code: "DUPLICATE_SLUG",
+            error: `An article with slug "${slug}" already exists. Choose a unique slug.`,
+          });
+        }
+      }
+
+      const todayStr = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "Africa/Lagos" });
+      const parsedIncomingDate = normalizeNewsDate(cleanNews.date ?? cleanNews.publishDate ?? cleanNews.publishedAt);
+      const finalDate = parsedIncomingDate.isValid ? parsedIncomingDate.displayDate : todayStr;
+      const preparedCategory = normalizeNewsCategory(cleanNews.category, { title: cleanNews.title, inferFromTitle: true });
+      const normalizedBody = cleanNews.fullContent || cleanNews.content || cleanNews.body || "";
+
+      const docRef = newsCollection.doc();
+      const draftData = {
+        ...cleanNews,
+        id: docRef.id,
+        slug,
+        category: preparedCategory,
+        fullContent: normalizedBody,
+        date: finalDate,
+        isLive: false,
+        status: "draft",
+        publishAt: null,
+        lastEditedBy: actor.email,
+        createdAt: AdminTimestamp.now(),
+        updatedAt: AdminTimestamp.now(),
+      };
+      await docRef.set(draftData);
+      await writeNewsAuditLog(adb, {
+        articleId: docRef.id,
+        articleSlug: slug,
+        articleTitle: String(cleanNews.title || ""),
+        actor,
+        action: "create_draft",
+        previousStatus: "none",
+        newStatus: "draft",
+        note: typeof note === "string" ? note : undefined,
+      });
+      return res.json({ success: true, id: docRef.id, slug, article: draftData });
     }
 
     if (action === "publish") {
       if (!news || !news.title) {
         return res.status(400).json({ success: false, error: "News content with title is required" });
       }
-      const slug = news.slug || slugify(news.title);
+      const cleanNews = stripProtectedIdentityFields(news);
+      const rawStatus = typeof cleanNews.status === "string" ? cleanNews.status.trim() : "";
+      const rawStatusLower = rawStatus.toLowerCase();
+      const wantsDraft = cleanNews.isLive === false || rawStatusLower === "draft" || rawStatusLower === "pending" || rawStatusLower === "pending_review";
+      const wantsScheduled = rawStatusLower === "scheduled";
+
+      const validation = wantsDraft ? validateNewsArticleDraft(cleanNews) : validateNewsArticleForPublish(cleanNews);
+      if (!validation.valid) {
+        return res.status(400).json({ success: false, error: validation.errors.join(" "), errors: validation.errors });
+      }
+      const urlCheck = sanitizeNewsUrlFields(cleanNews);
+      if (!urlCheck.ok) {
+        return res.status(400).json({ success: false, error: urlCheck.error });
+      }
+
+      let resolvedPublishAt: string | null = null;
+      if (wantsScheduled) {
+        const sched = validateScheduledPublishAt(cleanNews.publishAt ?? publishAt);
+        if (!sched.valid) {
+          return res.status(400).json({ success: false, error: sched.error });
+        }
+        resolvedPublishAt = sched.isoString;
+      }
+
+      const slug = computeNewsSlug(cleanNews.slug, cleanNews.title) || slugify(cleanNews.title);
+      if (typeof newsCollection.where === "function") {
+        const dupSnap = await newsCollection.where("slug", "==", slug).limit(1).get();
+        if (!dupSnap.empty) {
+          return res.status(409).json({
+            success: false,
+            code: "DUPLICATE_SLUG",
+            error: `An article with slug "${slug}" already exists. Edit the existing article or choose a unique slug.`,
+          });
+        }
+      }
+
       clearSeoCache(slug);
       clearArticleImageCache(slug);
       const todayStr = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "Africa/Lagos" });
-      const parsedIncomingDate = normalizeNewsDate(news.date ?? news.publishDate ?? news.publishedAt);
-      const finalDate = parsedIncomingDate.isValid ? parsedIncomingDate.displayDate : todayStr;
-      const preparedCategory = normalizeNewsCategory(news.category, news.title);
-      const normalizedBody = news.fullContent || news.content || news.body || "";
+      const parsedIncomingDate = normalizeNewsDate(cleanNews.date ?? cleanNews.publishDate ?? cleanNews.publishedAt);
+      const finalDate = wantsScheduled && resolvedPublishAt
+        ? normalizeNewsDate(resolvedPublishAt).displayDate
+        : (parsedIncomingDate.isValid ? parsedIncomingDate.displayDate : todayStr);
+      const preparedCategory = normalizeNewsCategory(cleanNews.category, cleanNews.title);
+      const normalizedBody = cleanNews.fullContent || cleanNews.content || cleanNews.body || "";
 
-      const resolvedIsLive = typeof news.isLive === "boolean" ? news.isLive : true;
-      const rawStatus = typeof news.status === "string" ? news.status.trim() : "";
-      const rawStatusLower = rawStatus.toLowerCase();
-      const resolvedStatus = resolvedIsLive
-        ? (rawStatusLower === "scheduled"
-            ? "scheduled"
-            : (!rawStatus || NON_PUBLIC_NEWS_STATUSES.has(rawStatusLower) ? "published" : rawStatus))
-        : (rawStatus || "draft");
+      const resolvedIsLive = wantsDraft ? false : true;
+      const resolvedStatus = wantsScheduled
+        ? "scheduled"
+        : (wantsDraft
+            ? (rawStatusLower === "pending_review" || rawStatusLower === "pending" ? "pending_review" : "draft")
+            : (!rawStatus || NON_PUBLIC_NEWS_STATUSES.has(rawStatusLower) ? "published" : rawStatus));
+
       const docRef = newsCollection.doc();
-      const newsData = {
-        ...news,
+      const nowIso = new Date().toISOString();
+      const newsData: Record<string, any> = {
+        ...cleanNews,
         id: docRef.id,
         category: preparedCategory,
-        ...(normalizedBody && !news.fullContent ? { fullContent: normalizedBody } : {}),
+        ...(normalizedBody && !cleanNews.fullContent ? { fullContent: normalizedBody } : {}),
         date: finalDate,
         slug,
         isLive: resolvedIsLive,
         status: resolvedStatus,
+        lastEditedBy: actor.email,
+        ...(wantsScheduled && resolvedPublishAt ? { publishAt: resolvedPublishAt, scheduledAt: nowIso } : {}),
+        ...(!wantsDraft && !wantsScheduled ? { approvedBy: actor.email, approvedAt: nowIso } : {}),
         createdAt: AdminTimestamp.now(),
-        updatedAt: AdminTimestamp.now()
+        updatedAt: AdminTimestamp.now(),
       };
       await docRef.set(newsData);
-      console.log(`[Admin API] Successfully published news doc via Admin SDK: ${docRef.id}`);
-      return res.json({ success: true, id: docRef.id });
+      await writeNewsAuditLog(adb, {
+        articleId: docRef.id,
+        articleSlug: slug,
+        articleTitle: String(cleanNews.title || ""),
+        actor,
+        action: wantsScheduled ? "schedule" : (wantsDraft ? "create_draft" : "approve_publish"),
+        previousStatus: "none",
+        newStatus: resolvedStatus,
+        note: typeof note === "string" ? note : undefined,
+      });
+      console.log(`[Admin API] Successfully saved news doc via Admin SDK (${resolvedStatus}): ${docRef.id}`);
+      return res.json({ success: true, id: docRef.id, slug, status: resolvedStatus, article: newsData });
     }
 
     if (action === "update") {
-      if (!id || !updates) {
+      if (!id || !updates || typeof updates !== "object") {
         return res.status(400).json({ success: false, error: "ID and updates are required" });
       }
-      const targetSlug = updates.slug || id;
-      clearSeoCache(targetSlug);
+      const { ref: targetRef, snap: docSnap } = await resolveNewsDocRef(newsCollection, String(id));
+      if (!docSnap.exists) {
+        return res.status(404).json({ success: false, error: "News article not found" });
+      }
+
+      const existingData = docSnap.data() || {};
+      const previousBucket = classifyNewsWorkflowBucket(existingData);
+
+      // Strip protected identity & status fields from plain content edits so editing
+      // a draft NEVER publishes it, editing a published article NEVER unpublishes it,
+      // and editing a conflicted record NEVER silently resolves or publishes it!
+      const cleanUpdates = stripProtectedIdentityFields(updates);
+      delete cleanUpdates.isLive;
+      delete cleanUpdates.status;
+      delete cleanUpdates.publishAt;
+      delete cleanUpdates.scheduledAt;
+
+      const candidateMerged = { ...existingData, ...cleanUpdates };
+      const validation = validateNewsArticleDraft(candidateMerged);
+      if (!validation.valid) {
+        return res.status(400).json({ success: false, error: validation.errors.join(" "), errors: validation.errors });
+      }
+      const urlCheck = sanitizeNewsUrlFields(cleanUpdates);
+      if (!urlCheck.ok) {
+        return res.status(400).json({ success: false, error: urlCheck.error });
+      }
+
+      // Preserve existing slug unless administrator deliberately provided a different valid slug
+      const nextSlug = (typeof cleanUpdates.slug === "string" && cleanUpdates.slug.trim())
+        ? computeNewsSlug(cleanUpdates.slug, candidateMerged.title)
+        : (existingData.slug || targetRef.id);
+      if (nextSlug !== existingData.slug && typeof newsCollection.where === "function") {
+        const dupSnap = await newsCollection.where("slug", "==", nextSlug).limit(1).get();
+        if (!dupSnap.empty && dupSnap.docs[0].id !== targetRef.id) {
+          return res.status(409).json({
+            success: false,
+            code: "DUPLICATE_SLUG",
+            error: `Another article already uses slug "${nextSlug}".`,
+          });
+        }
+      }
+
+      const normalizedUpdates: Record<string, any> = {
+        ...cleanUpdates,
+        slug: nextSlug,
+        ...(cleanUpdates.category !== undefined
+          ? { category: normalizeNewsCategory(cleanUpdates.category, { title: candidateMerged.title, inferFromTitle: false }) }
+          : {}),
+        lastEditedBy: actor.email,
+        updatedAt: AdminTimestamp.now(),
+      };
+
+      clearSeoCache(nextSlug);
+      clearSeoCache(existingData.slug || id);
       clearSeoCache(id);
-      clearArticleImageCache(targetSlug);
+      clearArticleImageCache(nextSlug);
+      clearArticleImageCache(existingData.slug || id);
       clearArticleImageCache(id);
 
-      let targetRef = newsCollection.doc(id);
-      let docSnap = await targetRef.get();
-      if (!docSnap.exists) {
-        const qSnap = await newsCollection.where("slug", "==", id).limit(1).get();
-        if (!qSnap.empty) {
-          targetRef = qSnap.docs[0].ref;
-          docSnap = qSnap.docs[0];
-        }
-      }
-
-      const existingData = docSnap.exists ? (docSnap.data() || {}) : {};
-      const existingStatusLower = typeof existingData.status === "string" ? existingData.status.trim().toLowerCase() : "";
-      const normalizedUpdates: Record<string, any> = updates.category !== undefined
-        ? {
-            ...updates,
-            category: normalizeNewsCategory(updates.category, { title: updates.title, inferFromTitle: false }),
-          }
-        : { ...updates };
-
-      if (normalizedUpdates.isLive === true && normalizedUpdates.status === undefined) {
-        if (!existingStatusLower || NON_PUBLIC_NEWS_STATUSES.has(existingStatusLower)) {
-          normalizedUpdates.status = "published";
-        }
-      }
-
-      await targetRef.set({
-        ...normalizedUpdates,
-        updatedAt: AdminTimestamp.now()
-      }, { merge: true });
+      await targetRef.set(normalizedUpdates, { merge: true });
+      await writeNewsAuditLog(adb, {
+        articleId: targetRef.id,
+        articleSlug: String(nextSlug),
+        articleTitle: String(candidateMerged.title || ""),
+        actor,
+        action: "edit",
+        previousStatus: previousBucket,
+        newStatus: previousBucket,
+        note: typeof note === "string" ? note : undefined,
+      });
       console.log(`[Admin API] Successfully updated news doc via Admin SDK: ${targetRef.id}`);
-      return res.json({ success: true });
+      return res.json({
+        success: true,
+        id: targetRef.id,
+        slug: nextSlug,
+        article: { ...existingData, ...normalizedUpdates, id: targetRef.id, updatedAt: new Date().toISOString() },
+      });
+    }
+
+    if (action === "submit_review") {
+      if (!id) return res.status(400).json({ success: false, error: "Article ID is required." });
+      const { ref: targetRef, snap: docSnap } = await resolveNewsDocRef(newsCollection, String(id));
+      if (!docSnap.exists) return res.status(404).json({ success: false, error: "News article not found." });
+
+      const existingData = docSnap.data() || {};
+      const previousBucket = classifyNewsWorkflowBucket(existingData);
+      if (previousBucket === "published") {
+        return res.status(409).json({ success: false, error: "Published articles cannot be moved back to pending review directly." });
+      }
+      if (previousBucket === "conflict") {
+        return res.status(409).json({ success: false, code: "CONFLICT_CONFIRMATION_REQUIRED", error: "Resolve the publication status conflict explicitly first." });
+      }
+
+      const nowIso = new Date().toISOString();
+      const patch = {
+        isLive: false,
+        status: "pending_review",
+        submittedForReviewAt: nowIso,
+        submittedForReviewBy: actor.email,
+        lastEditedBy: actor.email,
+        updatedAt: AdminTimestamp.now(),
+      };
+      await targetRef.set(patch, { merge: true });
+      clearSeoCache(existingData.slug || targetRef.id);
+      await writeNewsAuditLog(adb, {
+        articleId: targetRef.id,
+        articleSlug: String(existingData.slug || targetRef.id),
+        articleTitle: String(existingData.title || ""),
+        actor,
+        action: "submit_review",
+        previousStatus: previousBucket,
+        newStatus: "pending_review",
+        note: typeof note === "string" ? note : undefined,
+      });
+      return res.json({ success: true, id: targetRef.id, status: "pending_review", isLive: false });
+    }
+
+    if (action === "schedule" || action === "reschedule") {
+      if (!id) return res.status(400).json({ success: false, error: "Article ID is required." });
+      const { ref: targetRef, snap: docSnap } = await resolveNewsDocRef(newsCollection, String(id));
+      if (!docSnap.exists) return res.status(404).json({ success: false, error: "News article not found." });
+
+      const existingData = docSnap.data() || {};
+      const previousBucket = classifyNewsWorkflowBucket(existingData);
+      if (previousBucket === "conflict") {
+        return res.status(409).json({ success: false, code: "CONFLICT_CONFIRMATION_REQUIRED", error: "Resolve the publication status conflict explicitly before scheduling." });
+      }
+
+      const validation = validateNewsArticleForPublish(existingData);
+      if (!validation.valid) {
+        return res.status(400).json({ success: false, error: validation.errors.join(" "), errors: validation.errors });
+      }
+
+      const sched = validateScheduledPublishAt(publishAt);
+      if (!sched.valid) {
+        return res.status(400).json({ success: false, error: sched.error });
+      }
+
+      const nowIso = new Date().toISOString();
+      const patch = {
+        isLive: true,
+        status: "scheduled",
+        publishAt: sched.isoString,
+        scheduledAt: nowIso,
+        lastEditedBy: actor.email,
+        updatedAt: AdminTimestamp.now(),
+      };
+      await targetRef.set(patch, { merge: true });
+      clearSeoCache(existingData.slug || targetRef.id);
+      await writeNewsAuditLog(adb, {
+        articleId: targetRef.id,
+        articleSlug: String(existingData.slug || targetRef.id),
+        articleTitle: String(existingData.title || ""),
+        actor,
+        action: previousBucket === "scheduled" ? "reschedule" : "schedule",
+        previousStatus: previousBucket,
+        newStatus: "scheduled",
+        note: typeof note === "string" && note.trim() ? note.trim() : `Scheduled for ${sched.isoString}`,
+      });
+      return res.json({ success: true, id: targetRef.id, status: "scheduled", isLive: true, publishAt: sched.isoString });
+    }
+
+    if (action === "cancel_schedule") {
+      if (!id) return res.status(400).json({ success: false, error: "Article ID is required." });
+      const { ref: targetRef, snap: docSnap } = await resolveNewsDocRef(newsCollection, String(id));
+      if (!docSnap.exists) return res.status(404).json({ success: false, error: "News article not found." });
+
+      const existingData = docSnap.data() || {};
+      const previousBucket = classifyNewsWorkflowBucket(existingData);
+      const patch = {
+        isLive: false,
+        status: "draft",
+        publishAt: null,
+        lastEditedBy: actor.email,
+        updatedAt: AdminTimestamp.now(),
+      };
+      await targetRef.set(patch, { merge: true });
+      clearSeoCache(existingData.slug || targetRef.id);
+      await writeNewsAuditLog(adb, {
+        articleId: targetRef.id,
+        articleSlug: String(existingData.slug || targetRef.id),
+        articleTitle: String(existingData.title || ""),
+        actor,
+        action: "cancel_schedule",
+        previousStatus: previousBucket,
+        newStatus: "draft",
+        note: typeof note === "string" ? note : undefined,
+      });
+      return res.json({ success: true, id: targetRef.id, status: "draft", isLive: false, publishAt: null });
+    }
+
+    if (action === "approve_publish") {
+      if (!id) return res.status(400).json({ success: false, error: "Article ID is required." });
+      const { ref: targetRef, snap: docSnap } = await resolveNewsDocRef(newsCollection, String(id));
+      if (!docSnap.exists) return res.status(404).json({ success: false, error: "News article not found." });
+
+      const existingData = docSnap.data() || {};
+      const previousBucket = classifyNewsWorkflowBucket(existingData);
+
+      // CRITICAL CONFLICT GUARD: never publish a conflicted record without explicit confirmation
+      if (hasNewsStatusConflict(existingData) && confirmConflictResolution !== true) {
+        return res.status(409).json({
+          success: false,
+          code: "CONFLICT_CONFIRMATION_REQUIRED",
+          error: "This article has a publication status conflict (isLive: true + non-public status). Explicit confirmation is required to publish.",
+        });
+      }
+
+      const validation = validateNewsArticleForPublish(existingData);
+      if (!validation.valid) {
+        return res.status(400).json({ success: false, error: validation.errors.join(" "), errors: validation.errors });
+      }
+      const urlCheck = sanitizeNewsUrlFields(existingData);
+      if (!urlCheck.ok) {
+        return res.status(400).json({ success: false, error: urlCheck.error });
+      }
+
+      const nowIso = new Date().toISOString();
+      const patch: Record<string, any> = {
+        isLive: true,
+        status: "published",
+        publishAt: null,
+        approvedAt: nowIso,
+        approvedBy: actor.email,
+        lastEditedBy: actor.email,
+        updatedAt: AdminTimestamp.now(),
+      };
+      if (hasNewsStatusConflict(existingData)) {
+        patch.lastConflictResolution = {
+          resolvedBy: actor.email,
+          resolvedByUid: actor.uid,
+          resolvedAt: nowIso,
+          action: "publish",
+          previousStatus: String(existingData.status || "draft"),
+          newStatus: "published",
+          ...(typeof note === "string" && note.trim() ? { note: note.trim().slice(0, 1000) } : {}),
+        };
+      }
+
+      await targetRef.set(patch, { merge: true });
+      clearSeoCache(existingData.slug || targetRef.id);
+      clearArticleImageCache(existingData.slug || targetRef.id);
+      await writeNewsAuditLog(adb, {
+        articleId: targetRef.id,
+        articleSlug: String(existingData.slug || targetRef.id),
+        articleTitle: String(existingData.title || ""),
+        actor,
+        action: hasNewsStatusConflict(existingData) ? "resolve_conflict" : "approve_publish",
+        previousStatus: previousBucket,
+        newStatus: "published",
+        note: typeof note === "string" ? note : undefined,
+      });
+      return res.json({
+        success: true,
+        id: targetRef.id,
+        status: "published",
+        isLive: true,
+        approvedAt: nowIso,
+        approvedBy: actor.email,
+      });
+    }
+
+    if (action === "resolve_conflict") {
+      if (!id) return res.status(400).json({ success: false, error: "Article ID is required." });
+      if (!["publish", "draft", "archive"].includes(String(resolution || ""))) {
+        return res.status(400).json({ success: false, error: "Resolution must be one of: publish, draft, archive." });
+      }
+      const { ref: targetRef, snap: docSnap } = await resolveNewsDocRef(newsCollection, String(id));
+      if (!docSnap.exists) return res.status(404).json({ success: false, error: "News article not found." });
+
+      const existingData = docSnap.data() || {};
+      const previousBucket = classifyNewsWorkflowBucket(existingData);
+      if (resolution === "publish" && confirmConflictResolution !== true) {
+        return res.status(409).json({
+          success: false,
+          code: "CONFLICT_CONFIRMATION_REQUIRED",
+          error: "Explicit confirmation is required before publishing a conflicted record.",
+        });
+      }
+      if (resolution === "publish") {
+        const validation = validateNewsArticleForPublish(existingData);
+        if (!validation.valid) {
+          return res.status(400).json({ success: false, error: validation.errors.join(" "), errors: validation.errors });
+        }
+        const urlCheck = sanitizeNewsUrlFields(existingData);
+        if (!urlCheck.ok) {
+          return res.status(400).json({ success: false, error: urlCheck.error });
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const newStatus = resolution === "publish" ? "published" : (resolution === "archive" ? "archived" : "draft");
+      const newIsLive = resolution === "publish";
+      const resolutionRecord = {
+        resolvedBy: actor.email,
+        resolvedByUid: actor.uid,
+        resolvedAt: nowIso,
+        action: resolution as "publish" | "draft" | "archive",
+        previousStatus: String(existingData.status || previousBucket),
+        newStatus,
+        ...(typeof note === "string" && note.trim() ? { note: note.trim().slice(0, 1000) } : {}),
+      };
+      const patch: Record<string, any> = {
+        isLive: newIsLive,
+        status: newStatus,
+        lastConflictResolution: resolutionRecord,
+        lastEditedBy: actor.email,
+        updatedAt: AdminTimestamp.now(),
+        ...(resolution === "publish" ? { approvedBy: actor.email, approvedAt: nowIso, publishAt: null } : {}),
+        ...(resolution === "archive" ? { archivedBy: actor.email, archivedAt: nowIso } : {}),
+      };
+
+      await targetRef.set(patch, { merge: true });
+      clearSeoCache(existingData.slug || targetRef.id);
+      clearArticleImageCache(existingData.slug || targetRef.id);
+      await writeNewsAuditLog(adb, {
+        articleId: targetRef.id,
+        articleSlug: String(existingData.slug || targetRef.id),
+        articleTitle: String(existingData.title || ""),
+        actor,
+        action: "resolve_conflict",
+        previousStatus: previousBucket,
+        newStatus,
+        note: typeof note === "string" ? note : undefined,
+      });
+      return res.json({ success: true, id: targetRef.id, status: newStatus, isLive: newIsLive, resolution: resolutionRecord });
+    }
+
+    if (action === "archive") {
+      if (!id) return res.status(400).json({ success: false, error: "Article ID is required." });
+      const { ref: targetRef, snap: docSnap } = await resolveNewsDocRef(newsCollection, String(id));
+      if (!docSnap.exists) return res.status(404).json({ success: false, error: "News article not found." });
+
+      const existingData = docSnap.data() || {};
+      const previousBucket = classifyNewsWorkflowBucket(existingData);
+      const nowIso = new Date().toISOString();
+      const patch = {
+        isLive: false,
+        status: "archived",
+        archivedAt: nowIso,
+        archivedBy: actor.email,
+        lastEditedBy: actor.email,
+        updatedAt: AdminTimestamp.now(),
+      };
+      await targetRef.set(patch, { merge: true });
+      clearSeoCache(existingData.slug || targetRef.id);
+      await writeNewsAuditLog(adb, {
+        articleId: targetRef.id,
+        articleSlug: String(existingData.slug || targetRef.id),
+        articleTitle: String(existingData.title || ""),
+        actor,
+        action: "archive",
+        previousStatus: previousBucket,
+        newStatus: "archived",
+        note: typeof note === "string" ? note : undefined,
+      });
+      return res.json({ success: true, id: targetRef.id, status: "archived", isLive: false, archivedAt: nowIso });
     }
 
     if (action === "enhance") {
@@ -4030,7 +4635,18 @@ app.post("/api/admin/news/action", requireAdminAuth as any, async (req: any, res
 
       await docRef.update({
         fullContent: enhancedText,
+        lastEditedBy: actor.email,
         updatedAt: AdminTimestamp.now()
+      });
+      await writeNewsAuditLog(adb, {
+        articleId: id,
+        articleSlug: String(newsItem.slug || id),
+        articleTitle: String(newsItem.title || ""),
+        actor,
+        action: "edit",
+        previousStatus: classifyNewsWorkflowBucket(newsItem),
+        newStatus: classifyNewsWorkflowBucket(newsItem),
+        note: `AI content enhancement (${aiResult.provider})`,
       });
       console.log(`[Admin API] Successfully enhanced news doc via Admin SDK: ${id}`);
       return res.json({ success: true, fullContent: enhancedText, provider: aiResult.provider });
@@ -4045,7 +4661,9 @@ app.post("/api/admin/news/action", requireAdminAuth as any, async (req: any, res
     console.error("[Admin API Error]:", err);
     return res.status(500).json({ success: false, error: err.message });
   }
-});
+}
+
+app.post("/api/admin/news/action", requireAdminAuth as any, handleAdminNewsAction as any);
 
 // Error handlers to prevent crashing
 process.on('unhandledRejection', (reason) => console.error('[Server Unhandled Rejection]', reason));
@@ -6064,7 +6682,21 @@ async function loadPersistedCapsStats() {
     console.warn("[JAMB CAPS] Firestore load telemetry warning:", err.message);
   }
 }
-setTimeout(() => { loadPersistedCapsStats(); }, 2000);
+let hasLoadedCapsTelemetry = false;
+let pendingCapsTelemetryLoad: Promise<void> | null = null;
+
+function ensureCapsTelemetryLoaded(): Promise<void> {
+  if (hasLoadedCapsTelemetry) return Promise.resolve();
+  if (!pendingCapsTelemetryLoad) {
+    pendingCapsTelemetryLoad = loadPersistedCapsStats()
+      .catch(() => {})
+      .finally(() => {
+        hasLoadedCapsTelemetry = true;
+        pendingCapsTelemetryLoad = null;
+      });
+  }
+  return pendingCapsTelemetryLoad;
+}
 
 function parseJambCapsData(payload: string | { markdown?: string; html?: string }): JambCapsParsedStats {
   const cleanText = (str: string | undefined): string => {
@@ -6550,18 +7182,20 @@ async function syncJambCapsInternal(force = false): Promise<{
   }
 }
 
-// Background poll: refresh every 5 minutes automatically
-setInterval(() => {
-  syncJambCapsInternal().catch(() => {});
-}, 5 * 60 * 1000);
-
-// Kick off initial sync shortly after startup
-setTimeout(() => {
-  syncJambCapsInternal().catch(() => {});
-}, 3500);
+// CAPS telemetry loads and refreshes lazily on /api/jamb/caps-stats requests instead of every serverless cold start
+// (On long-running servers, a gentle 15-minute unref'd background poll keeps data fresh without idle cold-start churn.)
+if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+  const capsPollTimer = setInterval(() => {
+    syncJambCapsInternal().catch(() => {});
+  }, 15 * 60 * 1000);
+  if (typeof capsPollTimer.unref === "function") {
+    capsPollTimer.unref();
+  }
+}
 
 // GET latest JAMB CAPS stats
-app.get("/api/jamb/caps-stats", (req: any, res: any) => {
+app.get("/api/jamb/caps-stats", async (req: any, res: any) => {
+  await ensureCapsTelemetryLoaded();
   const now = Date.now();
   const lastScrape = new Date(lastSuccessfulScrapeTime).getTime();
   const elapsed = now - lastScrape;
@@ -8172,9 +8806,9 @@ app.post("/api/search", async (req: any, res: any) => {
 
     if (words.length > 0) {
       const searchCol = adbSearch ? adbSearch.collection("news") : db.collection("news");
-      const snap: any = typeof searchCol.limit === "function"
-        ? await withTimeout(searchCol.limit(5000).get(), 4000, "Local news query")
-        : await withTimeout(searchCol.orderBy("date", "desc").limit(5000).get(), 4000, "Local news query");
+      const snap: any = typeof searchCol.orderBy === "function"
+        ? await withTimeout(searchCol.orderBy("createdAt", "desc").limit(50).get(), 4000, "Local news query")
+        : await withTimeout(searchCol.limit(50).get(), 4000, "Local news query");
 
       const rawDocs: Array<{ id: string; data: any }> = [];
       snap.forEach((doc: any) => {
@@ -8493,7 +9127,9 @@ const STATIC_SITEMAP_PAGES: Array<[string, string, string]> = [
 
 let cachedGeneralSitemapXml: { xml: string; timestamp: number } | null = null;
 let cachedNewsSitemapXml: { xml: string; timestamp: number } | null = null;
-const SITEMAP_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+let cachedSitemapArticles: { articles: any[]; timestamp: number } | null = null;
+let pendingSitemapArticlesFetch: Promise<any[]> | null = null;
+const SITEMAP_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour (was 10 minutes)
 
 export function filterSitemapEligibleNewsDocs(
   rawDocs: Array<{ id?: string; data: any }>,
@@ -8535,36 +9171,56 @@ export function filterSitemapEligibleNewsDocs(
   return articles;
 }
 
-async function fetchAllNewsDocsForSitemap(): Promise<any[]> {
-  const rawDocs: Array<{ id?: string; data: any }> = [];
+async function fetchAllNewsDocsForSitemap(forceRefresh: boolean = false): Promise<any[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedSitemapArticles && (now - cachedSitemapArticles.timestamp < SITEMAP_CACHE_TTL_MS)) {
+    return cachedSitemapArticles.articles;
+  }
 
-  const adbSitemap = getAdminDb();
-  if (adbSitemap) {
-    try {
-      const snap = await adbSitemap.collection("news").limit(5000).get();
-      if (snap && !snap.empty) {
-        snap.forEach((d: any) => {
+  if (!forceRefresh && pendingSitemapArticlesFetch) {
+    return pendingSitemapArticlesFetch;
+  }
+
+  const fetchPromise = (async () => {
+    const rawDocs: Array<{ id?: string; data: any }> = [];
+
+    const adbSitemap = getAdminDb();
+    if (adbSitemap) {
+      try {
+        const snap = await adbSitemap.collection("news").limit(5000).get();
+        if (snap && !snap.empty) {
+          snap.forEach((d: any) => {
+            rawDocs.push({ id: d.id, data: d.data() });
+          });
+        }
+      } catch (e) {
+        console.warn("[Sitemap] AdminDb error:", e);
+      }
+    }
+
+    if (rawDocs.length === 0 && dbInstance) {
+      try {
+        const q = query(collection(dbInstance, 'news'), limit(5000));
+        const querySnap = await getDocs(q);
+        querySnap.forEach((d: any) => {
           rawDocs.push({ id: d.id, data: d.data() });
         });
+      } catch (e) {
+        console.warn("[Sitemap] DbInstance error:", e);
       }
-    } catch (e) {
-      console.warn("[Sitemap] AdminDb error:", e);
     }
-  }
 
-  if (rawDocs.length === 0 && dbInstance) {
-    try {
-      const q = query(collection(dbInstance, 'news'), limit(5000));
-      const querySnap = await getDocs(q);
-      querySnap.forEach((d: any) => {
-        rawDocs.push({ id: d.id, data: d.data() });
-      });
-    } catch (e) {
-      console.warn("[Sitemap] DbInstance error:", e);
+    const filtered = filterSitemapEligibleNewsDocs(rawDocs, Date.now());
+    if (filtered.length > 0) {
+      cachedSitemapArticles = { articles: filtered, timestamp: Date.now() };
     }
-  }
+    return filtered;
+  })().finally(() => {
+    pendingSitemapArticlesFetch = null;
+  });
 
-  return filterSitemapEligibleNewsDocs(rawDocs, Date.now());
+  pendingSitemapArticlesFetch = fetchPromise;
+  return fetchPromise;
 }
 
 export function buildGeneralSitemap(articles: any[], referenceTimeMs: number = Date.now()): string {
@@ -8737,7 +9393,8 @@ app.post("/api/admin/sitemap/regenerate", requireAdminAuth as any, async (req: a
   try {
     cachedGeneralSitemapXml = null;
     cachedNewsSitemapXml = null;
-    const articles = await fetchAllNewsDocsForSitemap();
+    cachedSitemapArticles = null;
+    const articles = await fetchAllNewsDocsForSitemap(true);
     const generalXml = buildGeneralSitemap(articles);
     const newsXml = buildNewsSitemap(articles);
 

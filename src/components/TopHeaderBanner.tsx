@@ -50,12 +50,10 @@ export const TopHeaderBanner: React.FC<TopHeaderBannerProps> = ({
     };
 
     window.addEventListener('campusai_ad_updated', handleUpdate);
-    window.addEventListener('campusai_config_updated', handleUpdate);
 
     return () => {
       isMounted = false;
       window.removeEventListener('campusai_ad_updated', handleUpdate);
-      window.removeEventListener('campusai_config_updated', handleUpdate);
       window.removeEventListener('campusai_ad_speed_updated', handleSpeedUpdate);
     };
   }, []);

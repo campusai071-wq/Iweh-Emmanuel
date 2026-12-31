@@ -32,7 +32,7 @@ const TopNewsTickerBar: React.FC<TopNewsTickerBarProps> = ({ onNavigate }) => {
     const loadTickerNews = async () => {
       try {
         const [news, customHeadlines] = await Promise.all([
-          getCloudNews().catch(() => [] as NewsItem[]),
+          getCloudNews(false, false, undefined, undefined, 30).catch(() => [] as NewsItem[]),
           getTickerHeadlines().catch(() => [] as string[])
         ]);
 

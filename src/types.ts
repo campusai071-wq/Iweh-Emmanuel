@@ -57,6 +57,61 @@ export interface NewsItem {
   createdAt?: any;
   updatedAt?: any;
   archivedAt?: any;
+  // Phase 3B CMS & editorial workflow metadata
+  source?: string;
+  seoTitle?: string;
+  seoDescription?: string;
+  scheduledAt?: any;
+  submittedForReviewAt?: any;
+  submittedForReviewBy?: string;
+  approvedAt?: any;
+  approvedBy?: string;
+  archivedBy?: string;
+  lastEditedBy?: string;
+  lastConflictResolution?: {
+    resolvedBy: string;
+    resolvedByUid?: string;
+    resolvedAt: string;
+    action: 'publish' | 'draft' | 'archive';
+    previousStatus: string;
+    newStatus: string;
+    note?: string;
+  };
+}
+
+export type NewsWorkflowBucket =
+  | 'draft'
+  | 'pending_review'
+  | 'scheduled'
+  | 'published'
+  | 'archived'
+  | 'conflict';
+
+export type NewsWorkflowAction =
+  | 'create_draft'
+  | 'edit'
+  | 'submit_review'
+  | 'approve_publish'
+  | 'schedule'
+  | 'reschedule'
+  | 'cancel_schedule'
+  | 'archive'
+  | 'resolve_conflict'
+  | 'delete';
+
+export interface NewsAuditLogEntry {
+  id: string;
+  articleId: string;
+  articleSlug: string;
+  articleTitle?: string;
+  adminUid: string;
+  adminEmail: string;
+  adminRole?: string;
+  action: NewsWorkflowAction | string;
+  previousStatus: string;
+  newStatus: string;
+  timestamp: string;
+  note?: string;
 }
 
 export interface NewsVideo {

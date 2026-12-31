@@ -313,7 +313,7 @@ export interface SeoInjectionResult {
 // High-performance bounded SEO injection cache to prevent unbounded memory growth
 const seoCache = new Map<string, { html: string; statusCode: number; isNotFound: boolean; timestamp: number; expiresAt: number }>();
 const SEO_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes cache for live 200 responses
-const SEO_NOT_FOUND_CACHE_TTL_MS = 30 * 1000; // Short 30s cache for missing 404 routes
+const SEO_NOT_FOUND_CACHE_TTL_MS = 5 * 60 * 1000; // 5-minute cache for missing 404 routes (scheduled/future items bypass cache)
 export const MAX_SEO_CACHE_ENTRIES = 200;
 const SEO_TIMEOUT_SENTINEL = Symbol('SEO_TIMEOUT');
 
@@ -1140,9 +1140,9 @@ async function generateInjectedSEO(
       let newsItems: any[] = [];
       if (adminDb) {
         const newsCol = adminDb.collection('news');
-        const snap = typeof newsCol.limit === 'function'
-          ? await newsCol.limit(5000).get()
-          : (typeof newsCol.get === 'function' ? await newsCol.get() : await newsCol.orderBy('createdAt', 'desc').limit(5000).get());
+        const snap = typeof newsCol.orderBy === 'function'
+          ? await newsCol.orderBy('createdAt', 'desc').limit(20).get()
+          : (typeof newsCol.limit === 'function' ? await newsCol.limit(20).get() : await newsCol.get());
         const now = Date.now();
         snap.forEach((doc: any) => {
           const rawData = doc.data();

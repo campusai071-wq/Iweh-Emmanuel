@@ -26,7 +26,9 @@ import { OfficialPdfDownloadCard } from './OfficialPdfDownloadCard';
 import { ResponsiveMarkdownTable, TableHead, TableBody, TableRow, TableHeaderCell, TableCell } from './ResponsiveMarkdownTable';
 import { formatNewsPostTime } from '../utils/dateUtils';
 import {
+  classifyNewsWorkflowBucket,
   getNewsEditorCategories,
+  getNewsWorkflowLabel,
   hasNewsStatusConflict,
   isNewsArticlePubliclyVisible,
   matchesNewsCategory,
@@ -45,6 +47,7 @@ interface NewsDetailViewProps {
   onSelectRelated: (news: NewsItem) => void;
   onLoginRequest: () => void;
   isAdmin?: boolean;
+  isPreview?: boolean;
 }
 
 const getFallbackDateStr = (item: NewsItem | null): string => {
@@ -174,7 +177,7 @@ const XVideoEmbed: React.FC<{ tweetId: string; cleanHref: string }> = ({ tweetId
 };
 
 const NewsDetailView: React.FC<NewsDetailViewProps> = ({
-  news: initialNews, resolvedNotFound = false, user, onClose, relatedNews, onSelectRelated, onLoginRequest, isAdmin
+  news: initialNews, resolvedNotFound = false, user, onClose, relatedNews, onSelectRelated, onLoginRequest, isAdmin, isPreview = false
 }) => {
   const { slug }    = useParams();
   const location    = useLocation();
@@ -231,11 +234,11 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
   }, [news?.image, news?.images]);
 
   useEffect(() => {
-    if (!news?.id) return;
+    if (!news?.id || isPreview || !isNewsArticlePubliclyVisible(news)) return;
     incrementAndGetArticleViews(news.id, news.views)
       .then(views => setReadCount(views))
       .catch(err => console.error("Error logging article read:", err));
-  }, [news?.id]);
+  }, [news?.id, isPreview]);
 
   useEffect(() => {
     const fetchRelated = async () => {
@@ -778,7 +781,7 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
         </nav>
 
         {/* Admin Preview Banner for Unpublished / Conflicted / Scheduled / Future Articles */}
-        {isAdmin && (!isNewsArticlePubliclyVisible(news) || hasNewsStatusConflict(news)) && (
+        {(isAdmin || isPreview) && (isPreview || !isNewsArticlePubliclyVisible(news) || hasNewsStatusConflict(news)) && (
           <div
             data-testid="admin-article-status-banner"
             className="mt-4 mb-2 px-4 py-3 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-800 dark:text-amber-300 text-xs font-bold flex flex-wrap items-center justify-between gap-2"
@@ -786,21 +789,28 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
             <div className="flex items-center gap-2">
               <ShieldCheck size={16} className="text-amber-500 shrink-0" />
               <span>
-                Admin Preview Only (Hidden from Public):{' '}
-                {hasNewsStatusConflict(news)
-                  ? `Status Conflict (isLive: true, status: "${news.status}")`
-                  : news.status
-                    ? `status: "${news.status}" / isLive: ${String(Boolean(news.isLive))}`
-                    : `isLive: ${String(Boolean(news.isLive))} (Unpublished / Future-dated)`}
+                {isPreview ? 'Preview Mode — ' : 'Admin Preview Only (Hidden from Public): '}
+                {(() => {
+                  const bucket = classifyNewsWorkflowBucket(news);
+                  if (hasNewsStatusConflict(news)) {
+                    return `Status Conflict (isLive: true, status: "${news.status}")`;
+                  }
+                  if (bucket === 'scheduled' && news.publishAt) {
+                    return `Scheduled for ${new Date(news.publishAt).toLocaleString()} (Hidden until release)`;
+                  }
+                  return `${getNewsWorkflowLabel(bucket)}${!isNewsArticlePubliclyVisible(news) ? ' (Hidden from Public)' : ''}`;
+                })()}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={startEditing}
-              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-[10px] font-black uppercase tracking-widest cursor-pointer"
-            >
-              Edit / Publish
-            </button>
+            {!isPreview && isAdmin && (
+              <button
+                type="button"
+                onClick={startEditing}
+                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-[10px] font-black uppercase tracking-widest cursor-pointer"
+              >
+                Edit / Publish
+              </button>
+            )}
           </div>
         )}
 

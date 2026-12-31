@@ -16,7 +16,20 @@ export type { PlatformPricingConfig };
 const PRICING_STORAGE_KEY = 'campusai_pricing_config';
 const PRICING_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const LOCAL_ADS_KEY = 'campusai_sponsored_ads';
+const ADS_CACHE_META_KEY = 'campusai_sponsored_ads_cached_at';
+const ADS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
 const LOCAL_PARTNERS_KEY = 'campusai_partners_list';
+
+let cachedActiveAdsPool: SponsoredAd[] | null = null;
+let lastActiveAdsFetchTime = 0;
+let pendingActiveAdsFetch: Promise<SponsoredAd[]> | null = null;
+
+export const invalidateActiveAdsCache = () => {
+  cachedActiveAdsPool = null;
+  lastActiveAdsFetchTime = 0;
+  pendingActiveAdsFetch = null;
+  try { localStorage.removeItem(ADS_CACHE_META_KEY); } catch {}
+};
 
 // Default editable pricing configuration
 export const DEFAULT_PRICING_CONFIG: PlatformPricingConfig = {
@@ -119,6 +132,7 @@ export const createAdCampaign = async (data: Omit<SponsoredAd, 'id' | 'createdAt
   const localAds: SponsoredAd[] = JSON.parse(localStorage.getItem(LOCAL_ADS_KEY) || '[]');
   localAds.unshift(newAd);
   localStorage.setItem(LOCAL_ADS_KEY, JSON.stringify(localAds.slice(0, 100)));
+  invalidateActiveAdsCache();
 
   if (db) {
     try {
@@ -132,10 +146,30 @@ export const createAdCampaign = async (data: Omit<SponsoredAd, 'id' | 'createdAt
   return newAd;
 };
 
-export const getActiveSponsoredAds = async (placement?: AdPlacementType): Promise<SponsoredAd[]> => {
-  const adMap = new Map<string, SponsoredAd>();
+const filterAdsByPlacement = (allActiveAds: SponsoredAd[], placement?: AdPlacementType): SponsoredAd[] => {
+  if (!placement || placement === 'all') return allActiveAds;
+  const target = placement.toLowerCase().trim();
 
-  // 1. Load from local storage cache (filter out any mock entries)
+  return allActiveAds.filter(a => {
+    const adPlacement = (a.placement || 'all').toLowerCase().trim();
+
+    // Sitewide takeover campaigns show in all placements
+    if (adPlacement === 'all') return true;
+
+    // Exact match for the requested placement
+    if (adPlacement === target) return true;
+
+    // Top banner aliases (hero, banner, top, header)
+    const isBannerTarget = target === 'banner' || target === 'hero' || target === 'top';
+    const isBannerAd = adPlacement === 'banner' || adPlacement === 'hero' || adPlacement === 'top' || adPlacement === 'header';
+    if (isBannerTarget && isBannerAd) return true;
+
+    return false;
+  });
+};
+
+const readLocalActiveAds = (): SponsoredAd[] => {
+  const adMap = new Map<string, SponsoredAd>();
   try {
     const localAds: SponsoredAd[] = JSON.parse(localStorage.getItem(LOCAL_ADS_KEY) || '[]');
     localAds.forEach(a => {
@@ -146,51 +180,70 @@ export const getActiveSponsoredAds = async (placement?: AdPlacementType): Promis
   } catch (err) {
     console.warn('Error reading local ads cache:', err);
   }
+  return Array.from(adMap.values());
+};
 
-  // 2. Fetch from Firestore if available
-  if (db) {
-    try {
-      const snap = await getDocs(collection(db, 'ad_campaigns'));
-      snap.docs.forEach(d => {
-        const adData = d.data() as SponsoredAd;
-        if (adData && adData.id && !adData.id.includes('sponsor_edupath_verified')) {
-          if (adData.status === 'active' || String(adData.status).toLowerCase().trim() === 'active') {
-            adMap.set(adData.id, adData);
-          } else {
-            adMap.delete(adData.id);
-          }
-        }
-      });
-    } catch (e) {
-      console.warn('Falling back to cached sponsored ads:', e);
-    }
+export const getActiveSponsoredAds = async (placement?: AdPlacementType): Promise<SponsoredAd[]> => {
+  const now = Date.now();
+
+  // 1. Serve from fresh in-memory cache
+  if (cachedActiveAdsPool && (now - lastActiveAdsFetchTime < ADS_CACHE_TTL_MS)) {
+    return filterAdsByPlacement(cachedActiveAdsPool, placement);
   }
 
-  const allActiveAds = Array.from(adMap.values());
+  // 2. Serve from fresh localStorage TTL cache across page reloads
+  try {
+    const cachedAt = parseInt(localStorage.getItem(ADS_CACHE_META_KEY) || '0', 10);
+    if (cachedAt > 0 && (now - cachedAt < ADS_CACHE_TTL_MS)) {
+      const localActive = readLocalActiveAds();
+      cachedActiveAdsPool = localActive;
+      lastActiveAdsFetchTime = cachedAt;
+      return filterAdsByPlacement(localActive, placement);
+    }
+  } catch {}
 
-  // 3. Strict Placement Filtering:
-  if (placement && placement !== 'all') {
-    const target = placement.toLowerCase().trim();
+  // 3. Deduplicate concurrent widget fetches (AdUnit, TopHeaderBanner, StrictMode)
+  if (!pendingActiveAdsFetch) {
+    pendingActiveAdsFetch = (async () => {
+      const adMap = new Map<string, SponsoredAd>();
+      readLocalActiveAds().forEach(a => adMap.set(a.id, a));
 
-    return allActiveAds.filter(a => {
-      const adPlacement = (a.placement || 'all').toLowerCase().trim();
+      if (db) {
+        try {
+          const snap = await getDocs(collection(db, 'ad_campaigns'));
+          const allFromCloud: SponsoredAd[] = [];
+          snap.docs.forEach(d => {
+            const adData = d.data() as SponsoredAd;
+            if (adData && adData.id && !adData.id.includes('sponsor_edupath_verified')) {
+              allFromCloud.push(adData);
+              if (adData.status === 'active' || String(adData.status).toLowerCase().trim() === 'active') {
+                adMap.set(adData.id, adData);
+              } else {
+                adMap.delete(adData.id);
+              }
+            }
+          });
+          // Persist cloud snapshot with TTL timestamp so reloads skip re-reading Firestore
+          try {
+            localStorage.setItem(LOCAL_ADS_KEY, JSON.stringify(allFromCloud.slice(0, 100)));
+            localStorage.setItem(ADS_CACHE_META_KEY, String(Date.now()));
+          } catch {}
+        } catch (e) {
+          console.warn('Falling back to cached sponsored ads:', e);
+        }
+      }
 
-      // Sitewide takeover campaigns show in all placements
-      if (adPlacement === 'all') return true;
-
-      // Exact match for the requested placement
-      if (adPlacement === target) return true;
-
-      // Top banner aliases (hero, banner, top, header)
-      const isBannerTarget = target === 'banner' || target === 'hero' || target === 'top';
-      const isBannerAd = adPlacement === 'banner' || adPlacement === 'hero' || adPlacement === 'top' || adPlacement === 'header';
-      if (isBannerTarget && isBannerAd) return true;
-
-      return false;
+      const activePool = Array.from(adMap.values());
+      cachedActiveAdsPool = activePool;
+      lastActiveAdsFetchTime = Date.now();
+      return activePool;
+    })().finally(() => {
+      pendingActiveAdsFetch = null;
     });
   }
 
-  return allActiveAds;
+  const allActiveAds = await pendingActiveAdsFetch;
+  return filterAdsByPlacement(allActiveAds, placement);
 };
 
 export const getAllAdCampaigns = async (): Promise<SponsoredAd[]> => {
@@ -235,6 +288,7 @@ export const updateAdCampaignStatus = async (adId: string, updates: Partial<Spon
     } as SponsoredAd);
   }
   localStorage.setItem(LOCAL_ADS_KEY, JSON.stringify(localAds));
+  invalidateActiveAdsCache();
 
   if (db) {
     try {
@@ -274,6 +328,7 @@ export const activateAdCampaignAfterPayment = async (
       localStorage.setItem(LOCAL_ADS_KEY, JSON.stringify(localAds));
     }
   } catch {}
+  invalidateActiveAdsCache();
   window.dispatchEvent(new CustomEvent('campusai_ad_updated', { detail: { adId, updates } }));
 };
 
@@ -494,6 +549,7 @@ export const deleteAdCampaign = async (adId: string): Promise<void> => {
   const localAds: SponsoredAd[] = JSON.parse(localStorage.getItem(LOCAL_ADS_KEY) || '[]');
   const filtered = localAds.filter(a => a.id !== adId);
   localStorage.setItem(LOCAL_ADS_KEY, JSON.stringify(filtered));
+  invalidateActiveAdsCache();
 
   if (db) {
     try {

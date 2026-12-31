@@ -505,7 +505,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     }
     try {
       const category = categoryFilter && ['Latest', 'Hot', 'All', 'Bookmarks'].includes(categoryFilter) ? undefined : categoryFilter;
-      const pageSize = limitOverride ?? (searchQueryRef.current.trim().length > 0 ? 5000 : 100);
+      const pageSize = limitOverride ?? (searchQueryRef.current.trim().length > 0 ? 200 : 100);
       const cloudNews = await getCloudNews(false, false, category, undefined, pageSize);
       const fetchErr = typeof getLastCloudNewsError === 'function' ? getLastCloudNewsError() : null;
       const sorted = [...(Array.isArray(cloudNews) ? cloudNews : [])].sort(sortNewsBySyncAndDate);
@@ -573,7 +573,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     if (searchQuery.trim().length > 0) {
       if (!hasFetchedAllForSearch) {
         setHasFetchedAllForSearch(true);
-        loadLocalNews(filter, 5000);
+        loadLocalNews(filter, 200);
       }
     } else {
       if (hasFetchedAllForSearch) {
@@ -878,8 +878,8 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     };
     
     const handleNewsUpdate = () => {
-      // If a search is currently active, re-fetch the full search pool
-      loadLocalNews(filter, searchQueryRef.current.trim().length > 0 ? 5000 : undefined);
+      // If a search is currently active, re-fetch a bounded search pool
+      loadLocalNews(filter, searchQueryRef.current.trim().length > 0 ? 200 : undefined);
     };
 
     window.addEventListener('campusai_news_updated', handleNewsUpdate);

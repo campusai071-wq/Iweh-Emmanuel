@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ArticleImagesUploader } from './ArticleImagesUploader';
-import { AdminState, NewsItem, UserProfile, UserRole, UserActivity, UniversityCategory } from '../types';
+import { AdminState, NewsItem, NewsAuditLogEntry, UserProfile, UserRole, UserActivity, UniversityCategory } from '../types';
 import universityData from '../data/universities';
 import {
   publishNewsUpdate, deleteNewsUpdate, purgeAllNews,
@@ -23,7 +23,8 @@ import {
   getTestimonials, addTestimonial, deleteTestimonial, getFeedbackList,
   saveKnowledgeFragment, getPredictionAccuracyStats, getAdminNotifications, AdminNotification,
   getAllCbtAttempts, getAllCgpaRecords, CbtHistoryRecord, CgpaHistoryRecord,
-  toggleNewsTickerStatus
+  toggleNewsTickerStatus,
+  createNewsDraft, saveNewsEdits, transitionNewsWorkflow, fetchNewsAuditLogs
 } from '../services/dbService';
 import {
   getStoredLinkPreviews, fetchLinkPreviewsFromCloud, saveLinkPreviewImage,
@@ -47,11 +48,17 @@ import CalculationStats from './CalculationStats';
 import { FileUploadHubModal } from './FileUploadHubModal';
 import { formatNewsPostTime } from '../utils/dateUtils';
 import {
+  classifyNewsWorkflowBucket,
+  computeNewsSlug,
   getNewsEditorCategories,
+  getNewsWorkflowLabel,
   hasNewsStatusConflict,
   isNewsArticlePubliclyVisible,
   normalizeNewsCategory,
   normalizeNewsRecord,
+  validateNewsArticleDraft,
+  validateNewsArticleForPublish,
+  validateScheduledPublishAt,
 } from '../utils/newsNormalization';
 import { TempR2PresignVerifyPanel } from './TempR2PresignVerifyPanel';
 import HistoricalResearchVaultTab from './HistoricalResearchVaultTab';
@@ -848,7 +855,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // ── Content ─────────────────────────────────────────────────────────────────
   const [publishedNews, setPublishedNews] = useState<NewsItem[]>([]);
-  const [adminNewsLimit, setAdminNewsLimit] = useState(5000);
+  const [adminNewsLimit, setAdminNewsLimit] = useState(100);
   const [adminVisibleCount, setAdminVisibleCount] = useState(50);
   const [hasMoreAdminNews, setHasMoreAdminNews] = useState(false);
   const [isAdminNewsLoading, setIsAdminNewsLoading] = useState(false);
@@ -859,7 +866,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       const limitToUse = limitOverride ?? adminNewsLimit;
       const news = await getCloudNews(true, true, undefined, undefined, limitToUse);
       setPublishedNews(news);
-      setHasMoreAdminNews(news.length >= limitToUse);
+      setHasMoreAdminNews(news.length >= limitToUse && limitToUse < 500);
     } catch (e) {
       console.error("Failed to load admin news:", e);
     } finally {
@@ -868,16 +875,47 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [adminNewsLimit]);
 
   const handleLoadMoreNews = async () => {
-    setAdminVisibleCount(prev => prev + 50);
+    const nextVisible = adminVisibleCount + 50;
+    setAdminVisibleCount(nextVisible);
+    if (nextVisible > publishedNews.length && hasMoreAdminNews && adminNewsLimit < 500) {
+      const nextLimit = Math.min(500, adminNewsLimit + 100);
+      setAdminNewsLimit(nextLimit);
+      await loadAdminNews(nextLimit);
+    }
   };
   const [showPostForm, setShowPostForm]   = useState(false);
-  const [newsFilter, setNewsFilter] = useState<'live' | 'pending' | 'conflicts'>('live');
+  const [newsFilter, setNewsFilter] = useState<'all' | 'draft' | 'pending_review' | 'scheduled' | 'published' | 'archived' | 'conflicts'>('published');
   const [newsSearchTerm, setNewsSearchTerm] = useState('');
-  // ✅ FIX: newPost no longer stores a stale date — date is always computed fresh at publish time
   const [newPost, setNewPost] = useState<Partial<NewsItem>>({ category: 'National' });
+  const [newPostSlugEdited, setNewPostSlugEdited] = useState(false);
+  const [newPostSchedule, setNewPostSchedule] = useState('');
+  const [newPostError, setNewPostError] = useState<string | null>(null);
+  const [cmsBanner, setCmsBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [workflowBusyId, setWorkflowBusyId] = useState<string | null>(null);
   const [editingDateId, setEditingDateId]     = useState<string | null>(null);
   const [editedDateValue, setEditedDateValue] = useState('');
   const [previewNews, setPreviewNews] = useState<NewsItem | null>(null);
+  const [editingNewsError, setEditingNewsError] = useState<string | null>(null);
+
+  // Explicit Conflict Resolution Confirmation Modal
+  const [conflictTarget, setConflictTarget] = useState<NewsItem | null>(null);
+  const [conflictConfirmChecked, setConflictConfirmChecked] = useState(false);
+  const [conflictResolutionNote, setConflictResolutionNote] = useState('');
+  const [isResolvingConflict, setIsResolvingConflict] = useState(false);
+
+  // Schedule / Reschedule Modal
+  const [scheduleTarget, setScheduleTarget] = useState<NewsItem | null>(null);
+  const [scheduleDateTime, setScheduleDateTime] = useState('');
+  const [scheduleNote, setScheduleNote] = useState('');
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [isScheduling, setIsScheduling] = useState(false);
+
+  // Lazy Admin Audit Trail Drawer
+  const [showAuditDrawer, setShowAuditDrawer] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<NewsAuditLogEntry[]>([]);
+  const [isLoadingAuditLogs, setIsLoadingAuditLogs] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditFilterArticleId, setAuditFilterArticleId] = useState<string | null>(null);
 
   // ── AI Blog Generator ────────────────────────────────────────────────────────
   const [showAIBlogForm, setShowAIBlogForm] = useState(false);
@@ -944,34 +982,60 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   const handleSaveNewsEdits = async () => {
-    if (!editingNews) return;
+    if (!editingNews || isSavingNews) return;
+    setEditingNewsError(null);
+    const finalImages = editingNews.images && editingNews.images.length > 0
+      ? editingNews.images
+      : (editingNews.image ? [editingNews.image] : []);
+    const finalImage = editingNews.image || finalImages[0] || '';
+    const cleanedSlug = editingNews.slug?.trim()
+      ? computeNewsSlug(editingNews.slug, editingNews.title || '')
+      : (publishedNews.find(n => n.id === editingNews.id)?.slug || '');
+
+    // Omit status / isLive / publishAt so plain edits NEVER publish drafts or alter live status
+    const editPayload: Partial<NewsItem> = {
+      title: editingNews.title?.trim() || '',
+      slug: cleanedSlug,
+      category: normalizeNewsCategory(editingNews.category, { title: editingNews.title, inferFromTitle: false }) as UniversityCategory,
+      date: editingNews.date || '',
+      excerpt: editingNews.excerpt || '',
+      source: editingNews.source?.trim() || '',
+      sourceUrl: editingNews.sourceUrl?.trim() || '',
+      seoTitle: editingNews.seoTitle?.trim() || '',
+      seoDescription: editingNews.seoDescription?.trim() || '',
+      image: finalImage,
+      images: finalImages,
+      fullContent: editingNews.fullContent || '',
+      isImportant: Boolean(editingNews.isImportant),
+      isTicker: Boolean(editingNews.isTicker),
+    };
+
+    const validation = validateNewsArticleDraft(editPayload);
+    if (!validation.valid) {
+      setEditingNewsError(validation.errors.join(' '));
+      return;
+    }
+
     setIsSavingNews(true);
     try {
-      const finalImages = editingNews.images && editingNews.images.length > 0
-        ? editingNews.images
-        : (editingNews.image ? [editingNews.image] : []);
-      const finalImage = editingNews.image || finalImages[0] || '';
-      const updatedItem = {
-        ...editingNews,
-        category: normalizeNewsCategory(editingNews.category, { title: editingNews.title, inferFromTitle: false }) as UniversityCategory,
-        image: finalImage,
-        images: finalImages,
-        updatedAt: new Date().toISOString()
-      };
-      await updateNewsItem(editingNews.id, updatedItem);
-      
-      // Refresh local list for immediate visual feedback in Admin Panel
-      setPublishedNews(prev => prev.map(n => n.id === editingNews.id ? updatedItem : n));
-      
-      // Clear cache and notify app
+      const result = await saveNewsEdits(editingNews.id, editPayload);
+      setPublishedNews(prev => prev.map(n => {
+        if (n.id !== editingNews.id) return n;
+        // Preserve existing publication status fields strictly
+        return {
+          ...n,
+          ...editPayload,
+          slug: result.slug || cleanedSlug || n.slug,
+          updatedAt: new Date().toISOString(),
+        };
+      }));
       window.dispatchEvent(new Event('campusai_news_updated'));
       window.dispatchEvent(new Event('campusai_news_sync'));
-      
       setEditingNews(null);
-      alert("✅ Article updated and persisted to Cloud successfully.");
-    } catch (e) {
+      setCmsBanner({ type: 'success', message: 'Article edits saved. Publication status was preserved.' });
+    } catch (e: any) {
       console.error("Save failure:", e);
-      alert("❌ Failed to save news edits. Please check your connection.");
+      setEditingNewsError(e?.message || 'Failed to save article edits. Please check your connection and permissions.');
     } finally {
       setIsSavingNews(false);
     }
@@ -1319,20 +1383,210 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
         window.dispatchEvent(new Event('campusai_news_updated'));
         window.dispatchEvent(new Event('campusai_news_sync'));
         
-        setNewsFilter('pending'); // Switch to pending to show the user what was synced
-        alert(`Synced ${liveData.length} news items. They are now in "Pending Review" for your approval.`);
+        setNewsFilter('pending_review'); // Switch to pending review to show what was synced
+        setCmsBanner({ type: 'success', message: `Synced ${liveData.length} news items into Pending Review.` });
       }
     } finally { setIsContentLoading(false); }
   };
 
-  const handleApproveNews = async (id: string) => {
+  const handleOpenAuditLogs = async (articleId?: string) => {
+    setAuditFilterArticleId(articleId || null);
+    setShowAuditDrawer(true);
+    setIsLoadingAuditLogs(true);
+    setAuditError(null);
     try {
-      await updateNewsItem(id, { isLive: true, status: 'published' });
-      setPublishedNews(prev => prev.map(n => n.id === id ? { ...n, isLive: true, status: 'published' } : n));
-      window.dispatchEvent(new Event('campusai_news_updated'));
-      alert("✅ News published successfully!");
-    } catch (e) {
-      alert("❌ Failed to publish news.");
+      const logs = await fetchNewsAuditLogs(articleId, 50);
+      setAuditLogs(logs);
+    } catch (e: any) {
+      setAuditError(e?.message || 'Unable to load administrative audit logs.');
+    } finally {
+      setIsLoadingAuditLogs(false);
+    }
+  };
+
+  const handleApproveNews = async (id: string) => {
+    const target = publishedNews.find(n => n.id === id);
+    // CRITICAL CONFLICT PROTECTION: never publish a conflicted record without explicit confirmation modal
+    if (target && hasNewsStatusConflict(target)) {
+      setConflictTarget(target);
+      setConflictConfirmChecked(false);
+      setConflictResolutionNote('');
+      return;
+    }
+    if (workflowBusyId === id) return;
+    setWorkflowBusyId(id);
+    setCmsBanner(null);
+    try {
+      const res = await transitionNewsWorkflow({ action: 'approve_publish', id });
+      setPublishedNews(prev => prev.map(n => n.id === id ? {
+        ...n,
+        isLive: true,
+        status: 'published',
+        publishAt: null,
+        approvedAt: res.approvedAt || new Date().toISOString(),
+        approvedBy: res.approvedBy || n.approvedBy,
+      } : n));
+      setCmsBanner({ type: 'success', message: 'Article approved and published.' });
+      if (previewNews?.id === id) setPreviewNews(null);
+    } catch (e: any) {
+      if (e?.code === 'CONFLICT_CONFIRMATION_REQUIRED' && target) {
+        setConflictTarget(target);
+        setConflictConfirmChecked(false);
+        setConflictResolutionNote('');
+      } else {
+        setCmsBanner({ type: 'error', message: e?.message || 'Failed to publish article.' });
+      }
+    } finally {
+      setWorkflowBusyId(null);
+    }
+  };
+
+  const handleConfirmConflictResolution = async (resolution: 'publish' | 'draft' | 'archive') => {
+    if (!conflictTarget || isResolvingConflict) return;
+    if (resolution === 'publish' && !conflictConfirmChecked) return;
+    setIsResolvingConflict(true);
+    setCmsBanner(null);
+    try {
+      const res = await transitionNewsWorkflow({
+        action: 'resolve_conflict',
+        id: conflictTarget.id,
+        resolution,
+        confirmConflictResolution: resolution === 'publish',
+        note: conflictResolutionNote.trim() || undefined,
+      });
+      setPublishedNews(prev => prev.map(n => n.id === conflictTarget.id ? {
+        ...n,
+        isLive: res.isLive,
+        status: res.status,
+        lastConflictResolution: res.resolution,
+      } : n));
+      setCmsBanner({
+        type: 'success',
+        message: resolution === 'publish'
+          ? 'Conflict resolved and article published with audit record.'
+          : resolution === 'archive'
+            ? 'Conflict resolved and article archived.'
+            : 'Conflict resolved and article moved to Drafts (hidden from public).',
+      });
+      if (previewNews?.id === conflictTarget.id) setPreviewNews(null);
+      setConflictTarget(null);
+      setConflictConfirmChecked(false);
+      setConflictResolutionNote('');
+    } catch (e: any) {
+      setCmsBanner({ type: 'error', message: e?.message || 'Failed to resolve publication conflict.' });
+    } finally {
+      setIsResolvingConflict(false);
+    }
+  };
+
+  const handleSubmitForReview = async (item: NewsItem) => {
+    if (workflowBusyId === item.id) return;
+    setWorkflowBusyId(item.id);
+    setCmsBanner(null);
+    try {
+      await transitionNewsWorkflow({ action: 'submit_review', id: item.id });
+      setPublishedNews(prev => prev.map(n => n.id === item.id ? { ...n, isLive: false, status: 'pending_review' } : n));
+      setCmsBanner({ type: 'success', message: 'Article submitted for editorial review.' });
+    } catch (e: any) {
+      setCmsBanner({ type: 'error', message: e?.message || 'Failed to submit article for review.' });
+    } finally {
+      setWorkflowBusyId(null);
+    }
+  };
+
+  const handleArchiveArticle = async (item: NewsItem) => {
+    if (!window.confirm(`Archive "${item.title}"? It will be hidden from public feeds.`)) return;
+    if (workflowBusyId === item.id) return;
+    setWorkflowBusyId(item.id);
+    setCmsBanner(null);
+    try {
+      const res = await transitionNewsWorkflow({ action: 'archive', id: item.id });
+      setPublishedNews(prev => prev.map(n => n.id === item.id ? {
+        ...n,
+        isLive: false,
+        status: 'archived',
+        archivedAt: res.archivedAt || new Date().toISOString(),
+      } : n));
+      setCmsBanner({ type: 'success', message: 'Article archived and removed from public feeds.' });
+    } catch (e: any) {
+      setCmsBanner({ type: 'error', message: e?.message || 'Failed to archive article.' });
+    } finally {
+      setWorkflowBusyId(null);
+    }
+  };
+
+  const handleOpenSchedule = (item: NewsItem) => {
+    if (hasNewsStatusConflict(item)) {
+      setConflictTarget(item);
+      setConflictConfirmChecked(false);
+      setConflictResolutionNote('');
+      return;
+    }
+    setScheduleTarget(item);
+    setScheduleError(null);
+    setScheduleNote('');
+    if (item.publishAt) {
+      const parsed = new Date(item.publishAt);
+      if (!isNaN(parsed.getTime())) {
+        const localIso = new Date(parsed.getTime() - parsed.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+        setScheduleDateTime(localIso);
+        return;
+      }
+    }
+    const defaultFuture = new Date(Date.now() + 2 * 60 * 60 * 1000);
+    setScheduleDateTime(new Date(defaultFuture.getTime() - defaultFuture.getTimezoneOffset() * 60000).toISOString().slice(0, 16));
+  };
+
+  const handleConfirmSchedule = async () => {
+    if (!scheduleTarget || isScheduling) return;
+    setScheduleError(null);
+    const parsedIso = scheduleDateTime ? new Date(scheduleDateTime).toISOString() : '';
+    const check = validateScheduledPublishAt(parsedIso);
+    if (!check.valid) {
+      setScheduleError(check.error || 'Select a future date and time.');
+      return;
+    }
+    setIsScheduling(true);
+    try {
+      const actionType = classifyNewsWorkflowBucket(scheduleTarget) === 'scheduled' ? 'reschedule' : 'schedule';
+      const res = await transitionNewsWorkflow({
+        action: actionType,
+        id: scheduleTarget.id,
+        publishAt: check.isoString,
+        note: scheduleNote.trim() || undefined,
+      });
+      setPublishedNews(prev => prev.map(n => n.id === scheduleTarget.id ? {
+        ...n,
+        isLive: true,
+        status: 'scheduled',
+        publishAt: res.publishAt || check.isoString,
+      } : n));
+      setCmsBanner({ type: 'success', message: `Article scheduled for ${new Date(check.isoString).toLocaleString()}.` });
+      setScheduleTarget(null);
+    } catch (e: any) {
+      setScheduleError(e?.message || 'Failed to schedule article.');
+    } finally {
+      setIsScheduling(false);
+    }
+  };
+
+  const handleCancelSchedule = async (item: NewsItem) => {
+    if (workflowBusyId === item.id) return;
+    setWorkflowBusyId(item.id);
+    setCmsBanner(null);
+    try {
+      await transitionNewsWorkflow({ action: 'cancel_schedule', id: item.id });
+      setPublishedNews(prev => prev.map(n => n.id === item.id ? {
+        ...n,
+        isLive: false,
+        status: 'draft',
+        publishAt: null,
+      } : n));
+      setCmsBanner({ type: 'success', message: 'Schedule cancelled. Article moved back to Drafts.' });
+    } catch (e: any) {
+      setCmsBanner({ type: 'error', message: e?.message || 'Failed to cancel schedule.' });
+    } finally {
+      setWorkflowBusyId(null);
     }
   };
 
@@ -1349,29 +1603,84 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     } finally { setIsContentLoading(false); }
   };
 
-  // ✅ FIX: Always call getNigerianDateStr() fresh at publish time — never use stale state date
-  const handlePublishPost = async () => {
-    if (!newPost.title) return;
+  // Phase 3B: Create article as Draft, Pending Review, Scheduled, or Published
+  const handlePublishPost = async (targetMode: 'draft' | 'pending_review' | 'scheduled' | 'published' = 'draft') => {
+    if (isContentLoading) return;
+    setNewPostError(null);
+    const cleanedSlug = computeNewsSlug(newPost.slug, newPost.title || '');
+    const payload: Partial<NewsItem> = {
+      ...newPost,
+      title: (newPost.title || '').trim(),
+      slug: cleanedSlug,
+      category: normalizeNewsCategory(newPost.category, { title: newPost.title, inferFromTitle: true }),
+      excerpt: (newPost.excerpt || '').trim(),
+      fullContent: (newPost.fullContent || '').trim(),
+      source: (newPost.source || '').trim(),
+      sourceUrl: (newPost.sourceUrl || '').trim(),
+      seoTitle: (newPost.seoTitle || '').trim(),
+      seoDescription: (newPost.seoDescription || '').trim(),
+      date: getNigerianDateStr(),
+      isImportant: Boolean(newPost.isImportant),
+      isTicker: Boolean(newPost.isTicker),
+    };
+
+    const validation = (targetMode === 'draft' || targetMode === 'pending_review')
+      ? validateNewsArticleDraft(payload)
+      : validateNewsArticleForPublish(payload);
+    if (!validation.valid) {
+      setNewPostError(validation.errors.join(' '));
+      return;
+    }
+
+    let scheduledIso: string | undefined;
+    if (targetMode === 'scheduled') {
+      const rawIso = newPostSchedule ? new Date(newPostSchedule).toISOString() : '';
+      const schedCheck = validateScheduledPublishAt(rawIso);
+      if (!schedCheck.valid) {
+        setNewPostError(schedCheck.error || 'Please pick a future publication date and time.');
+        return;
+      }
+      scheduledIso = schedCheck.isoString;
+    }
+
     setIsContentLoading(true);
     try {
-      const freshDate = getNigerianDateStr();
-      await publishNewsUpdate({
-        ...newPost,
-        category: normalizeNewsCategory(newPost.category, { title: newPost.title, inferFromTitle: true }),
-        date: freshDate,
-        isImportant: false
-      } as any);
+      if (targetMode === 'draft') {
+        const created = await createNewsDraft(payload);
+        setPublishedNews(prev => [created.article, ...prev.filter(n => n.id !== created.id)]);
+        setNewsFilter('draft');
+        setCmsBanner({ type: 'success', message: 'Draft saved securely (hidden from public).' });
+      } else {
+        await publishNewsUpdate({
+          ...payload,
+          isLive: targetMode === 'published' || targetMode === 'scheduled',
+          status: targetMode,
+          ...(scheduledIso ? { publishAt: scheduledIso } : {}),
+        } as any);
+        const updatedNews = await getCloudNews(true, true, undefined, undefined, adminNewsLimit);
+        setPublishedNews(updatedNews);
+        setHasMoreAdminNews(updatedNews.length >= adminNewsLimit);
+        setNewsFilter(targetMode);
+        setCmsBanner({
+          type: 'success',
+          message: targetMode === 'scheduled'
+            ? `Article scheduled for ${new Date(scheduledIso!).toLocaleString()}.`
+            : targetMode === 'pending_review'
+              ? 'Article saved to Pending Review.'
+              : 'Article published successfully.',
+        });
+      }
       setShowPostForm(false);
-      // ✅ FIX: Reset form fully so next open always starts clean
       setNewPost({ category: 'National' });
-      const updatedNews = await getCloudNews(true, true, undefined, undefined, adminNewsLimit);
-      setPublishedNews(updatedNews);
-      setHasMoreAdminNews(updatedNews.length >= adminNewsLimit);
-      
-      // Dispatch update event globally to reload all feeds
+      setNewPostSlugEdited(false);
+      setNewPostSchedule('');
       window.dispatchEvent(new Event('campusai_news_updated'));
       window.dispatchEvent(new Event('campusai_news_sync'));
-    } finally { setIsContentLoading(false); }
+    } catch (e: any) {
+      setNewPostError(e?.message || 'Failed to save article.');
+    } finally {
+      setIsContentLoading(false);
+    }
   };
 
   const handleGenerateAIBlog = async () => {
@@ -3783,34 +4092,15 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                   </div>
                   <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                     <h3 className="text-xs font-black uppercase tracking-widest text-gray-400 flex items-center gap-2"><Newspaper size={14} /> Feed Manager</h3>
-                    <div className="flex flex-col sm:flex-row gap-3 sm:items-center items-start">
-                      <div className="flex bg-gray-100 dark:bg-gray-800 p-1 rounded-xl shrink-0">
-                        <button 
-                          onClick={() => { setNewsFilter('live'); setAdminVisibleCount(50); }}
-                          className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all flex items-center gap-1.5 ${newsFilter === 'live' ? 'bg-white dark:bg-gray-700 text-blue-600 shadow-sm' : 'text-gray-400'}`}
-                        >
-                          Live ({publishedNews.filter(n => isNewsArticlePubliclyVisible(n)).length})
-                        </button>
-                        <button 
-                          onClick={() => { setNewsFilter('pending'); setAdminVisibleCount(50); }}
-                          className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all flex items-center gap-1.5 ${newsFilter === 'pending' ? 'bg-white dark:bg-gray-700 text-amber-600 shadow-sm' : 'text-gray-400'}`}
-                        >
-                          Pending ({publishedNews.filter(n => !isNewsArticlePubliclyVisible(n) && !hasNewsStatusConflict(n)).length})
-                          {publishedNews.filter(n => !isNewsArticlePubliclyVisible(n) && !hasNewsStatusConflict(n)).length > 0 && (
-                            <span className="w-2 h-2 bg-amber-500 rounded-full animate-pulse" />
-                          )}
-                        </button>
-                        <button 
-                          onClick={() => { setNewsFilter('conflicts'); setAdminVisibleCount(50); }}
-                          className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all flex items-center gap-1.5 ${newsFilter === 'conflicts' ? 'bg-white dark:bg-gray-700 text-rose-600 shadow-sm' : 'text-gray-400'}`}
-                        >
-                          Conflicts ({publishedNews.filter(n => hasNewsStatusConflict(n)).length})
-                          {publishedNews.filter(n => hasNewsStatusConflict(n)).length > 0 && (
-                            <span className="w-2 h-2 bg-rose-500 rounded-full animate-pulse" />
-                          )}
-                        </button>
-                      </div>
-
+                    <div className="flex flex-col sm:flex-row gap-3 sm:items-center items-start w-full lg:w-auto">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenAuditLogs()}
+                        className="px-3 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-slate-700 dark:text-slate-200 rounded-xl text-[10px] font-black uppercase flex items-center gap-1.5 shrink-0"
+                        title="View administrative CMS audit trail"
+                      >
+                        <ShieldCheck size={12} /> Audit Trail
+                      </button>
                       <div className="flex gap-2 flex-wrap sm:border-l sm:border-gray-200 dark:sm:border-gray-800 sm:pl-4">
                         <button onClick={handlePurgeAllNews} disabled={isContentLoading} className="px-3 py-2 bg-red-600/90 hover:bg-red-600 text-white rounded-xl text-[10px] font-black uppercase flex items-center gap-1 active:scale-95"><Trash2 size={12} /> Purge</button>
                         <button onClick={handleFixFutureDates} disabled={isContentLoading} className="px-3 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-[10px] font-black uppercase flex items-center gap-1 active:scale-95"><Clock size={12} /> Fix Future</button>
@@ -3843,6 +4133,9 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           onClick={() => {
                             if (!showPostForm) {
                               setNewPost({ category: 'National' });
+                              setNewPostSlugEdited(false);
+                              setNewPostSchedule('');
+                              setNewPostError(null);
                             }
                             setShowPostForm(!showPostForm);
                             setShowAIBlogForm(false);
@@ -3850,24 +4143,113 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           }}
                           className="px-3 py-2 bg-blue-600 text-white rounded-xl text-[10px] font-black uppercase"
                         >
-                          {showPostForm ? 'Cancel' : 'Manual'}
+                          {showPostForm ? 'Cancel' : 'New Article'}
                         </button>
                       </div>
                     </div>
                   </div>
 
+                  {/* Phase 3B: All 7 Workflow Filter Tabs with Consistent Counts */}
+                  {(() => {
+                    const counts = {
+                      all: publishedNews.length,
+                      draft: 0,
+                      pending_review: 0,
+                      scheduled: 0,
+                      published: 0,
+                      archived: 0,
+                      conflicts: 0,
+                    };
+                    publishedNews.forEach(item => {
+                      const b = classifyNewsWorkflowBucket(item);
+                      if (b === 'conflict') counts.conflicts++;
+                      else counts[b]++;
+                    });
+                    const tabs: Array<{ id: typeof newsFilter; label: string; count: number; activeCls: string; dotCls?: string }> = [
+                      { id: 'all', label: 'All', count: counts.all, activeCls: 'bg-white dark:bg-gray-700 text-slate-900 dark:text-white shadow-sm' },
+                      { id: 'draft', label: 'Drafts', count: counts.draft, activeCls: 'bg-white dark:bg-gray-700 text-blue-600 shadow-sm' },
+                      { id: 'pending_review', label: 'Pending Review', count: counts.pending_review, activeCls: 'bg-white dark:bg-gray-700 text-amber-600 shadow-sm', dotCls: counts.pending_review > 0 ? 'bg-amber-500' : undefined },
+                      { id: 'scheduled', label: 'Scheduled', count: counts.scheduled, activeCls: 'bg-white dark:bg-gray-700 text-indigo-600 shadow-sm' },
+                      { id: 'published', label: 'Published', count: counts.published, activeCls: 'bg-white dark:bg-gray-700 text-emerald-600 shadow-sm' },
+                      { id: 'archived', label: 'Archived', count: counts.archived, activeCls: 'bg-white dark:bg-gray-700 text-slate-600 dark:text-slate-200 shadow-sm' },
+                      { id: 'conflicts', label: 'Conflicts', count: counts.conflicts, activeCls: 'bg-white dark:bg-gray-700 text-rose-600 shadow-sm', dotCls: counts.conflicts > 0 ? 'bg-rose-500' : undefined },
+                    ];
+                    return (
+                      <div className="flex flex-wrap gap-1 bg-gray-100 dark:bg-gray-800 p-1 rounded-2xl overflow-x-auto">
+                        {tabs.map(t => (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => { setNewsFilter(t.id); setAdminVisibleCount(50); }}
+                            className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase transition-all flex items-center gap-1.5 whitespace-nowrap ${newsFilter === t.id ? t.activeCls : 'text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-white'}`}
+                          >
+                            {t.label} ({t.count})
+                            {t.dotCls && <span className={`w-1.5 h-1.5 ${t.dotCls} rounded-full`} />}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
+
+                  {cmsBanner && (
+                    <div className={`p-3.5 rounded-2xl text-xs font-bold flex items-center justify-between gap-3 border ${cmsBanner.type === 'success' ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300' : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'}`}>
+                      <span>{cmsBanner.message}</span>
+                      <button type="button" onClick={() => setCmsBanner(null)} className="opacity-70 hover:opacity-100"><X size={14} /></button>
+                    </div>
+                  )}
+
+                  {newsFilter === 'conflicts' && (
+                    <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-800 dark:text-rose-200 font-medium flex items-start gap-3">
+                      <AlertTriangle size={16} className="shrink-0 mt-0.5 text-rose-600" />
+                      <div>
+                        <p className="font-black uppercase tracking-wider text-[10px] mb-1">Conflict Protection Active</p>
+                        <p>These articles have contradictory metadata (<code>isLive: true</code> paired with a non-public status such as <code>draft</code>). Viewing this tab never publishes anything. Resolving a conflict by publishing requires explicit confirmation and records your verified admin identity in the audit log.</p>
+                      </div>
+                    </div>
+                  )}
+
                   <AnimatePresence>
                     {showPostForm && (
                       <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }}
                         className="p-6 bg-gray-50 dark:bg-gray-900 rounded-3xl space-y-4 border border-blue-500/20">
-                        <div>
-                          <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">Headline</label>
-                          <input placeholder="Headline" className="w-full p-4 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none text-sm border border-gray-100 dark:border-gray-800 focus:border-blue-500"
-                            value={newPost.title || ''} onChange={e => setNewPost({ ...newPost, title: e.target.value })} />
+                        {newPostError && (
+                          <div className="p-3 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 rounded-xl text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
+                            <AlertTriangle size={14} /> {newPostError}
+                          </div>
+                        )}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div>
+                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">Headline *</label>
+                            <input
+                              placeholder="Enter official article headline"
+                              className="w-full p-4 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none text-sm border border-gray-100 dark:border-gray-800 focus:border-blue-500"
+                              value={newPost.title || ''}
+                              onChange={e => {
+                                const nextTitle = e.target.value;
+                                setNewPost(prev => ({
+                                  ...prev,
+                                  title: nextTitle,
+                                  ...(!newPostSlugEdited ? { slug: computeNewsSlug('', nextTitle) } : {}),
+                                }));
+                              }}
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">URL Slug (auto-generated, editable)</label>
+                            <input
+                              placeholder="e.g. unilag-post-utme-2026-update"
+                              className="w-full p-4 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none text-xs font-mono border border-gray-100 dark:border-gray-800 focus:border-blue-500"
+                              value={newPost.slug || ''}
+                              onChange={e => {
+                                setNewPostSlugEdited(true);
+                                setNewPost(prev => ({ ...prev, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-') }));
+                              }}
+                            />
+                          </div>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                           <div>
-                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">Category</label>
+                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">Canonical Category *</label>
                             <select 
                               className="w-full p-4 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none text-sm border border-gray-100 dark:border-gray-800 focus:border-blue-500"
                               value={newPost.category || 'National'} 
@@ -3879,9 +4261,21 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                             </select>
                           </div>
                           <div>
-                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">Short Excerpt</label>
+                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">Short Excerpt / Summary</label>
                             <input placeholder="A brief summary of the article..." className="w-full p-4 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none text-sm border border-gray-100 dark:border-gray-800 focus:border-blue-500"
                               value={newPost.excerpt || ''} onChange={e => setNewPost({ ...newPost, excerpt: e.target.value })} />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div>
+                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">Source Name (Optional)</label>
+                            <input placeholder="e.g. Official JAMB Portal" className="w-full p-3.5 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none text-sm border border-gray-100 dark:border-gray-800 focus:border-blue-500"
+                              value={newPost.source || ''} onChange={e => setNewPost({ ...newPost, source: e.target.value })} />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">Source URL (Optional)</label>
+                            <input type="url" placeholder="https://..." className="w-full p-3.5 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none text-sm border border-gray-100 dark:border-gray-800 focus:border-blue-500"
+                              value={newPost.sourceUrl || ''} onChange={e => setNewPost({ ...newPost, sourceUrl: e.target.value })} />
                           </div>
                         </div>
                         <ArticleImagesUploader
@@ -3921,7 +4315,46 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           <textarea placeholder="Article content..." className="w-full p-4 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none h-40 text-sm border border-gray-100 dark:border-gray-800 focus:border-blue-500"
                             value={newPost.fullContent || ''} onChange={e => setNewPost({ ...newPost, fullContent: e.target.value })} />
                         </div>
-                        <button onClick={handlePublishPost} className="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-black uppercase text-xs tracking-wider transition-colors">Publish to Cloud</button>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div>
+                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">SEO Title (Optional, max 160 chars)</label>
+                            <input maxLength={160} placeholder="Custom search engine title" className="w-full p-3.5 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none text-xs border border-gray-100 dark:border-gray-800 focus:border-blue-500"
+                              value={newPost.seoTitle || ''} onChange={e => setNewPost({ ...newPost, seoTitle: e.target.value })} />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-black uppercase text-gray-400 block mb-1">SEO Description (Optional, max 320 chars)</label>
+                            <input maxLength={320} placeholder="Concise meta description" className="w-full p-3.5 bg-white dark:bg-gray-950 rounded-xl dark:text-white outline-none text-xs border border-gray-100 dark:border-gray-800 focus:border-blue-500"
+                              value={newPost.seoDescription || ''} onChange={e => setNewPost({ ...newPost, seoDescription: e.target.value })} />
+                          </div>
+                        </div>
+                        <div className="p-4 rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/20 border border-indigo-200/70 dark:border-indigo-900/50 space-y-2">
+                          <label className="text-[10px] font-black uppercase text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                            <Clock size={12} /> Optional Schedule Date &amp; Time
+                          </label>
+                          <input
+                            type="datetime-local"
+                            value={newPostSchedule}
+                            onChange={e => setNewPostSchedule(e.target.value)}
+                            className="w-full sm:w-auto px-4 py-2.5 bg-white dark:bg-gray-950 rounded-xl text-xs font-bold border border-indigo-200 dark:border-indigo-800 dark:text-white outline-none"
+                          />
+                          <p className="text-[10px] text-indigo-700/80 dark:text-indigo-300/80">
+                            Scheduled articles remain hidden from public visitors, SSR, search, and sitemaps until the selected time arrives (enforced server-side by Phase 3A visibility rules).
+                          </p>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
+                          <button type="button" disabled={isContentLoading} onClick={() => handlePublishPost('draft')} className="py-3.5 bg-slate-700 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl font-black uppercase text-[10px] tracking-wider transition-colors">
+                            Save as Draft
+                          </button>
+                          <button type="button" disabled={isContentLoading} onClick={() => handlePublishPost('pending_review')} className="py-3.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-xl font-black uppercase text-[10px] tracking-wider transition-colors">
+                            Submit for Review
+                          </button>
+                          <button type="button" disabled={isContentLoading} onClick={() => handlePublishPost('scheduled')} className="py-3.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl font-black uppercase text-[10px] tracking-wider transition-colors">
+                            Schedule Post
+                          </button>
+                          <button type="button" disabled={isContentLoading} onClick={() => handlePublishPost('published')} className="py-3.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl font-black uppercase text-[10px] tracking-wider transition-colors">
+                            Publish Now
+                          </button>
+                        </div>
                       </motion.div>
                     )}
 
@@ -4188,9 +4621,10 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                   <div className="space-y-3">
                     {(() => {
                       const matchesTab = publishedNews.filter(item => {
-                        if (newsFilter === 'conflicts') return hasNewsStatusConflict(item);
-                        if (newsFilter === 'live') return isNewsArticlePubliclyVisible(item);
-                        return !isNewsArticlePubliclyVisible(item) && !hasNewsStatusConflict(item);
+                        if (newsFilter === 'all') return true;
+                        const bucket = classifyNewsWorkflowBucket(item);
+                        if (newsFilter === 'conflicts') return bucket === 'conflict';
+                        return bucket === newsFilter;
                       });
                       const searchedMatches = matchesTab.filter(item => {
                         if (!newsSearchTerm.trim()) return true;
@@ -4208,59 +4642,125 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                       return (
                         <>
                           {visibleMatches.map(item => {
-                            const itemTime = new Date(item.date).getTime();
-                            const isFuture = !isNaN(itemTime) && itemTime > todayLagosMidnight;
-                            const isConflicted = hasNewsStatusConflict(item);
-                            const isPublic = isNewsArticlePubliclyVisible(item);
+                            const bucket = classifyNewsWorkflowBucket(item);
+                            const isConflicted = bucket === 'conflict';
+                            const isPublic = bucket === 'published';
+                            const isBusy = workflowBusyId === item.id;
+                            const scheduledLabel = item.publishAt ? (() => {
+                              const d = new Date(item.publishAt);
+                              return isNaN(d.getTime()) ? 'Invalid date' : d.toLocaleString();
+                            })() : null;
+                            const badgeCls =
+                              bucket === 'published' ? 'bg-emerald-600 text-white' :
+                              bucket === 'conflict' ? 'bg-rose-600 text-white' :
+                              bucket === 'scheduled' ? 'bg-indigo-600 text-white' :
+                              bucket === 'pending_review' ? 'bg-amber-500 text-white' :
+                              bucket === 'archived' ? 'bg-slate-600 text-white' :
+                              'bg-blue-600 text-white';
                             return (
-                              <div key={item.id} className={`p-4 bg-white dark:bg-gray-900 border rounded-[24px] flex items-center justify-between group transition-all shadow-sm hover:shadow-md ${isConflicted ? 'border-rose-500/40' : isFuture ? 'border-orange-500/30' : 'border-gray-100 dark:border-gray-800'}`}>
+                              <div key={item.id} className={`p-4 bg-white dark:bg-gray-900 border rounded-[24px] flex flex-col md:flex-row md:items-center justify-between gap-3 group transition-all shadow-sm hover:shadow-md ${isConflicted ? 'border-rose-500/40' : bucket === 'scheduled' ? 'border-indigo-500/30' : 'border-gray-100 dark:border-gray-800'}`}>
                                 <div className="flex items-center gap-4 overflow-hidden flex-1">
-                                  <div className={`p-2 rounded-xl ${isConflicted ? 'bg-rose-500/10 text-rose-500' : isFuture ? 'bg-orange-500/10 text-orange-500' : 'bg-gray-50 dark:bg-gray-800 text-gray-500'}`}>
+                                  <div className={`p-2 rounded-xl shrink-0 ${isConflicted ? 'bg-rose-500/10 text-rose-500' : bucket === 'scheduled' ? 'bg-indigo-500/10 text-indigo-500' : 'bg-gray-50 dark:bg-gray-800 text-gray-500'}`}>
                                     <Newspaper size={18} />
                                   </div>
                                   <div className="overflow-hidden flex-1">
                                     <div className="flex items-center gap-2 mb-0.5 flex-wrap">
                                       <p className="font-bold text-sm text-gray-900 dark:text-gray-50 truncate">{item.title}</p>
-                                      {isFuture && <span className="px-2 py-0.5 bg-orange-500 text-white text-[8px] font-black uppercase rounded-full animate-pulse">Future</span>}
-                                      {isConflicted ? (
-                                        <span className="px-2 py-0.5 bg-rose-600 text-white text-[8px] font-black uppercase rounded-full">
-                                          Status Conflict (isLive + {item.status})
-                                        </span>
-                                      ) : !isPublic ? (
-                                        <span className="px-2 py-0.5 bg-amber-500 text-white text-[8px] font-black uppercase rounded-full">
-                                          {item.status ? `${item.status} (Hidden)` : 'Review Required'}
-                                        </span>
-                                      ) : null}
+                                      <span className={`px-2 py-0.5 text-[8px] font-black uppercase rounded-full ${badgeCls}`}>
+                                        {isConflicted ? `Conflict (isLive + ${item.status || 'draft'})` : getNewsWorkflowLabel(bucket)}
+                                      </span>
                                     </div>
-                                    <div className="flex items-center gap-2">
-                                      <p className="text-[10px] text-gray-600 dark:text-slate-300 font-bold uppercase tracking-widest">{item.category} • {formatNewsPostTime(item).combinedCard}</p>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <p className="text-[10px] text-gray-600 dark:text-slate-300 font-bold uppercase tracking-widest">
+                                        {item.category} • {formatNewsPostTime(item).combinedCard}
+                                        {bucket === 'scheduled' && scheduledLabel ? ` • Scheduled: ${scheduledLabel}` : ''}
+                                      </p>
+                                      {item.updatedAt && (
+                                        <span className="text-[9px] text-gray-400 font-medium">
+                                          Updated {formatNewsPostTime({ date: item.updatedAt } as any).combinedCard}
+                                        </span>
+                                      )}
                                       <button onClick={() => { setEditingDateId(item.id); setEditedDateValue(item.date); }} className="p-1 opacity-0 group-hover:opacity-100 text-blue-500 hover:scale-110 transition-all"><Edit size={10} /></button>
                                     </div>
                                   </div>
                                 </div>
-                                <div className="flex items-center gap-2">
-                                  {!isPublic && (
+                                <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewNews(item)}
+                                    className="px-3 py-2 bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 rounded-xl text-[10px] font-black uppercase flex items-center gap-1.5 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-all"
+                                  >
+                                    <Eye size={12} /> Preview
+                                  </button>
+                                  {bucket === 'draft' && (
                                     <button
-                                      onClick={() => setPreviewNews(item)}
-                                      className="px-4 py-2 bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 rounded-xl text-[10px] font-black uppercase flex items-center gap-2 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-all"
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleSubmitForReview(item)}
+                                      className="px-3 py-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 rounded-xl text-[10px] font-black uppercase disabled:opacity-50"
                                     >
-                                      <Eye size={12} /> Review
+                                      Review
+                                    </button>
+                                  )}
+                                  {(bucket === 'draft' || bucket === 'pending_review' || bucket === 'scheduled') && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleOpenSchedule(item)}
+                                      className="px-3 py-2 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 rounded-xl text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-50"
+                                    >
+                                      <Clock size={12} /> {bucket === 'scheduled' ? 'Reschedule' : 'Schedule'}
+                                    </button>
+                                  )}
+                                  {bucket === 'scheduled' && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleCancelSchedule(item)}
+                                      className="px-3 py-2 bg-slate-500/15 hover:bg-slate-500/25 text-slate-700 dark:text-slate-200 rounded-xl text-[10px] font-black uppercase disabled:opacity-50"
+                                    >
+                                      Unschedule
                                     </button>
                                   )}
                                   {!isPublic && (
                                     <button
+                                      type="button"
+                                      disabled={isBusy}
                                       onClick={() => handleApproveNews(item.id)}
-                                      className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-[10px] font-black uppercase flex items-center gap-2 hover:bg-emerald-700 active:scale-95 transition-all shadow-lg shadow-emerald-500/20"
+                                      className={`px-3 py-2 text-white rounded-xl text-[10px] font-black uppercase flex items-center gap-1.5 active:scale-95 transition-all shadow-sm disabled:opacity-50 ${isConflicted ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'}`}
                                     >
-                                      <Check size={12} /> Publish
+                                      {isBusy ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} {isConflicted ? 'Resolve' : 'Publish'}
+                                    </button>
+                                  )}
+                                  {isPublic && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleArchiveArticle(item)}
+                                      className="px-3 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-slate-700 dark:text-slate-200 rounded-xl text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-50"
+                                      title="Archive article"
+                                    >
+                                      <Archive size={12} /> Archive
                                     </button>
                                   )}
                                   <button
-                                    onClick={() => setEditingNews(normalizeNewsRecord(item, { inferCategoryFromTitle: false }))}
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingNewsError(null);
+                                      setEditingNews(normalizeNewsRecord(item, { inferCategoryFromTitle: false }));
+                                    }}
                                     className="p-2 text-blue-500 hover:bg-blue-500/10 rounded-lg transition-colors"
-                                    title="Edit Full Content"
+                                    title="Edit Article"
                                   >
-                                    <Zap size={16} />
+                                    <Edit size={16} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenAuditLogs(item.id)}
+                                    className="p-2 text-slate-500 hover:bg-slate-500/10 rounded-lg transition-colors"
+                                    title="View Article Audit History"
+                                  >
+                                    <ShieldCheck size={15} />
                                   </button>
                                   <button onClick={() => handleDeletePost(item.id)} aria-label="Delete post" className="p-2 text-red-500 hover:bg-red-500/10 rounded-lg transition-colors"><Trash2 size={16} /></button>
                                 </div>
@@ -5735,8 +6235,13 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                       <Zap size={24} />
                     </div>
                     <div>
-                      <h2 className="text-xl font-black text-gray-900 dark:text-white uppercase tracking-tight">Precision Editor</h2>
-                      <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Sanitize and refine intelligence reports</p>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h2 className="text-xl font-black text-gray-900 dark:text-white uppercase tracking-tight">Precision Editor</h2>
+                        <span className="px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest bg-blue-500/15 text-blue-700 dark:text-blue-300">
+                          {getNewsWorkflowLabel(classifyNewsWorkflowBucket(editingNews))}
+                        </span>
+                      </div>
+                      <p className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Saving edits preserves current publication status</p>
                     </div>
                   </div>
                   <div className="flex items-center gap-3">
@@ -5757,14 +6262,30 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
 
                 <div className="p-8 overflow-y-auto space-y-6 flex-1 custom-scrollbar">
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-4">Headline</label>
-                    <input 
-                      type="text"
-                      value={editingNews.title || ''}
-                      onChange={e => setEditingNews({ ...editingNews, title: e.target.value })}
-                      className="w-full px-6 py-4 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-2xl text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all text-gray-900 dark:text-white"
-                    />
+                  {editingNewsError && (
+                    <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
+                      <AlertTriangle size={14} /> {editingNewsError}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-4">Headline</label>
+                      <input 
+                        type="text"
+                        value={editingNews.title || ''}
+                        onChange={e => setEditingNews({ ...editingNews, title: e.target.value })}
+                        className="w-full px-6 py-4 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-2xl text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-4">URL Slug (preserved unless changed)</label>
+                      <input 
+                        type="text"
+                        value={editingNews.slug || ''}
+                        onChange={e => setEditingNews({ ...editingNews, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-') })}
+                        className="w-full px-6 py-4 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-2xl text-xs font-mono font-bold focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all text-gray-900 dark:text-white"
+                      />
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -5802,15 +6323,51 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                     />
                   </div>
 
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-4">Official Source URL (Optional)</label>
-                    <input 
-                      type="url"
-                      value={editingNews.sourceUrl || ''}
-                      onChange={e => setEditingNews({ ...editingNews, sourceUrl: e.target.value })}
-                      placeholder="https://portal.institution.edu.ng/..."
-                      className="w-full px-6 py-4 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-2xl text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all text-gray-900 dark:text-white"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-4">Source Name (Optional)</label>
+                      <input 
+                        type="text"
+                        value={editingNews.source || ''}
+                        onChange={e => setEditingNews({ ...editingNews, source: e.target.value })}
+                        placeholder="e.g. Official JAMB Portal"
+                        className="w-full px-6 py-4 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-2xl text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-4">Official Source URL (Optional)</label>
+                      <input 
+                        type="url"
+                        value={editingNews.sourceUrl || ''}
+                        onChange={e => setEditingNews({ ...editingNews, sourceUrl: e.target.value })}
+                        placeholder="https://portal.institution.edu.ng/..."
+                        className="w-full px-6 py-4 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-2xl text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all text-gray-900 dark:text-white"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-4">SEO Title (Optional)</label>
+                      <input 
+                        type="text"
+                        maxLength={160}
+                        value={editingNews.seoTitle || ''}
+                        onChange={e => setEditingNews({ ...editingNews, seoTitle: e.target.value })}
+                        placeholder="Search engine title (max 160 chars)"
+                        className="w-full px-5 py-3 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-2xl text-xs font-bold focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all text-gray-900 dark:text-white"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-4">SEO Description (Optional)</label>
+                      <input 
+                        type="text"
+                        maxLength={320}
+                        value={editingNews.seoDescription || ''}
+                        onChange={e => setEditingNews({ ...editingNews, seoDescription: e.target.value })}
+                        placeholder="Meta description (max 320 chars)"
+                        className="w-full px-5 py-3 bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800 rounded-2xl text-xs font-bold focus:outline-none focus:ring-2 focus:ring-blue-600 transition-all text-gray-900 dark:text-white"
+                      />
+                    </div>
                   </div>
 
                 <ArticleImagesUploader
@@ -5873,15 +6430,20 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    handleApproveNews(previewNews.id);
-                    setPreviewNews(null);
-                  }}
-                  className="px-6 py-3 bg-emerald-600 text-white rounded-2xl text-[10px] font-black uppercase tracking-widest flex items-center gap-2 shadow-xl shadow-emerald-500/20 hover:scale-[1.02] active:scale-95 transition-all"
-                >
-                  <CheckCircle2 size={16} /> Approve & Publish
-                </button>
+                <span className="hidden sm:inline-flex px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-widest bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                  {getNewsWorkflowLabel(classifyNewsWorkflowBucket(previewNews))}
+                  {previewNews.publishAt && classifyNewsWorkflowBucket(previewNews) === 'scheduled'
+                    ? ` • ${new Date(previewNews.publishAt).toLocaleString()}`
+                    : ''}
+                </span>
+                {classifyNewsWorkflowBucket(previewNews) !== 'published' && (
+                  <button
+                    onClick={() => handleApproveNews(previewNews.id)}
+                    className={`px-6 py-3 text-white rounded-2xl text-[10px] font-black uppercase tracking-widest flex items-center gap-2 shadow-xl hover:scale-[1.02] active:scale-95 transition-all ${hasNewsStatusConflict(previewNews) ? 'bg-rose-600 shadow-rose-500/20' : 'bg-emerald-600 shadow-emerald-500/20'}`}
+                  >
+                    <CheckCircle2 size={16} /> {hasNewsStatusConflict(previewNews) ? 'Resolve Conflict' : 'Approve & Publish'}
+                  </button>
+                )}
               </div>
             </div>
             
@@ -5894,8 +6456,212 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                 onSelectRelated={() => {}} 
                 onLoginRequest={() => {}}
                 isAdmin={true}
+                isPreview={true}
               />
             </div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Phase 3B: Explicit Conflict Resolution Confirmation Modal */}
+      <AnimatePresence>
+        {conflictTarget && (
+          <div className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="w-full max-w-lg bg-white dark:bg-gray-900 rounded-3xl shadow-2xl border border-rose-500/30 p-6 space-y-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-rose-500/15 text-rose-600 flex items-center justify-center shrink-0">
+                    <AlertTriangle size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-black uppercase tracking-wider text-rose-600">Resolve Publication Conflict</h3>
+                    <p className="text-[11px] font-bold text-gray-500">Explicit confirmation required</p>
+                  </div>
+                </div>
+                <button type="button" onClick={() => setConflictTarget(null)} className="p-2 rounded-xl hover:bg-gray-100 dark:hover:bg-gray-800"><X size={18} /></button>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-gray-50 dark:bg-gray-950 border border-gray-100 dark:border-gray-800 space-y-2 text-xs">
+                <p className="font-black text-gray-900 dark:text-white">{conflictTarget.title}</p>
+                <p className="text-gray-600 dark:text-slate-300">
+                  Current status: <code className="text-rose-600 font-bold">isLive: {String(Boolean(conflictTarget.isLive))}</code> &amp; <code className="text-rose-600 font-bold">status: "{conflictTarget.status || 'draft'}"</code>
+                </p>
+                <p className="text-rose-700 dark:text-rose-300 font-medium">
+                  Choosing <strong>Confirm &amp; Publish</strong> will make this article publicly accessible to all visitors, search engines, and sitemaps. Your verified admin identity and timestamp will be recorded in the audit log.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <label className="text-[10px] font-black uppercase tracking-widest text-gray-400">Optional Resolution Note</label>
+                <textarea
+                  rows={2}
+                  value={conflictResolutionNote}
+                  onChange={e => setConflictResolutionNote(e.target.value)}
+                  placeholder="Why is this conflict being resolved this way?"
+                  className="w-full p-3 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-800 rounded-xl text-xs dark:text-white outline-none focus:border-rose-500"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 cursor-pointer text-xs font-bold text-gray-800 dark:text-gray-200">
+                <input
+                  type="checkbox"
+                  checked={conflictConfirmChecked}
+                  onChange={e => setConflictConfirmChecked(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded accent-rose-600"
+                />
+                <span>I understand that publishing this conflicted record will make it publicly visible.</span>
+              </label>
+
+              <div className="flex flex-wrap gap-2 justify-end pt-2 border-t border-gray-100 dark:border-gray-800">
+                <button
+                  type="button"
+                  disabled={isResolvingConflict}
+                  onClick={() => handleConfirmConflictResolution('draft')}
+                  className="px-4 py-2.5 bg-slate-700 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-[10px] font-black uppercase"
+                >
+                  Keep as Draft
+                </button>
+                <button
+                  type="button"
+                  disabled={isResolvingConflict}
+                  onClick={() => handleConfirmConflictResolution('archive')}
+                  className="px-4 py-2.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-xl text-[10px] font-black uppercase"
+                >
+                  Archive
+                </button>
+                <button
+                  type="button"
+                  disabled={isResolvingConflict || !conflictConfirmChecked}
+                  onClick={() => handleConfirmConflictResolution('publish')}
+                  className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white rounded-xl text-[10px] font-black uppercase flex items-center gap-1.5"
+                >
+                  {isResolvingConflict ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} Confirm &amp; Publish
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Phase 3B: Schedule / Reschedule Modal */}
+      <AnimatePresence>
+        {scheduleTarget && (
+          <div className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="w-full max-w-md bg-white dark:bg-gray-900 rounded-3xl shadow-2xl border border-indigo-500/30 p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-black uppercase tracking-wider text-indigo-600 flex items-center gap-2">
+                  <Clock size={16} /> Schedule Publication
+                </h3>
+                <button type="button" onClick={() => setScheduleTarget(null)} className="p-2 rounded-xl hover:bg-gray-100 dark:hover:bg-gray-800"><X size={18} /></button>
+              </div>
+              <p className="text-xs font-bold text-gray-800 dark:text-gray-200">{scheduleTarget.title}</p>
+              {scheduleError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold">
+                  {scheduleError}
+                </div>
+              )}
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-black uppercase tracking-widest text-gray-400">Future Publication Date &amp; Time</label>
+                <input
+                  type="datetime-local"
+                  value={scheduleDateTime}
+                  onChange={e => setScheduleDateTime(e.target.value)}
+                  className="w-full p-3 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-800 rounded-xl text-xs font-bold dark:text-white outline-none focus:border-indigo-500"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-black uppercase tracking-widest text-gray-400">Optional Note</label>
+                <input
+                  type="text"
+                  value={scheduleNote}
+                  onChange={e => setScheduleNote(e.target.value)}
+                  placeholder="Reason for schedule / reschedule"
+                  className="w-full p-3 bg-gray-50 dark:bg-gray-950 border border-gray-200 dark:border-gray-800 rounded-xl text-xs dark:text-white outline-none focus:border-indigo-500"
+                />
+              </div>
+              <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-relaxed">
+                Enforced via Phase 3A read-time gating: this article remains blocked from public feeds, SSR, search, and sitemaps until the scheduled timestamp arrives.
+              </p>
+              <div className="flex justify-end gap-2 pt-2 border-t border-gray-100 dark:border-gray-800">
+                <button type="button" onClick={() => setScheduleTarget(null)} className="px-4 py-2 text-xs font-bold text-gray-500">Cancel</button>
+                <button
+                  type="button"
+                  disabled={isScheduling}
+                  onClick={handleConfirmSchedule}
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-[10px] font-black uppercase flex items-center gap-1.5"
+                >
+                  {isScheduling ? <Loader2 size={12} className="animate-spin" /> : <Clock size={12} />} Save Schedule
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Phase 3B: Read-Only Admin Audit Trail Modal */}
+      <AnimatePresence>
+        {showAuditDrawer && (
+          <div className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0, y: 16 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 16 }}
+              className="w-full max-w-3xl max-h-[85vh] bg-white dark:bg-gray-900 rounded-3xl shadow-2xl border border-gray-200 dark:border-gray-800 flex flex-col overflow-hidden"
+            >
+              <div className="p-5 border-b border-gray-100 dark:border-gray-800 flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-black uppercase tracking-wider text-gray-900 dark:text-white flex items-center gap-2">
+                    <ShieldCheck size={16} className="text-blue-600" /> CMS Audit Trail
+                  </h3>
+                  <p className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">
+                    {auditFilterArticleId ? `Filtered by Article ID: ${auditFilterArticleId}` : 'Latest 50 editorial & publishing actions (immutable)'}
+                  </p>
+                </div>
+                <button type="button" onClick={() => setShowAuditDrawer(false)} className="p-2 rounded-xl hover:bg-gray-100 dark:hover:bg-gray-800"><X size={18} /></button>
+              </div>
+              <div className="p-5 overflow-y-auto flex-1 space-y-2.5">
+                {isLoadingAuditLogs && (
+                  <div className="py-12 flex items-center justify-center gap-2 text-xs font-bold text-gray-400">
+                    <Loader2 size={16} className="animate-spin" /> Loading audit records...
+                  </div>
+                )}
+                {auditError && (
+                  <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 text-xs font-bold">
+                    {auditError}
+                  </div>
+                )}
+                {!isLoadingAuditLogs && !auditError && auditLogs.length === 0 && (
+                  <p className="py-12 text-center text-xs font-bold text-gray-400 uppercase tracking-widest">No audit log entries recorded yet.</p>
+                )}
+                {!isLoadingAuditLogs && auditLogs.map(entry => (
+                  <div key={entry.id} className="p-3.5 rounded-2xl bg-gray-50 dark:bg-gray-950 border border-gray-100 dark:border-gray-800 text-xs space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase bg-blue-500/15 text-blue-700 dark:text-blue-300">
+                        {entry.action}
+                      </span>
+                      <span className="text-[10px] font-mono text-gray-500">
+                        {entry.timestamp ? new Date(entry.timestamp).toLocaleString() : 'Unknown time'}
+                      </span>
+                    </div>
+                    <p className="font-bold text-gray-900 dark:text-white truncate">{entry.articleTitle || entry.articleSlug || entry.articleId}</p>
+                    <p className="text-[11px] text-gray-600 dark:text-slate-300">
+                      {entry.previousStatus} → <strong>{entry.newStatus}</strong> • By <strong>{entry.adminEmail}</strong>
+                    </p>
+                    {entry.note && <p className="text-[11px] italic text-gray-500 dark:text-gray-400">Note: {entry.note}</p>}
+                  </div>
+                ))}
+              </div>
+            </motion.div>
           </div>
         )}
       </AnimatePresence>

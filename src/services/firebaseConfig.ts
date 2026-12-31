@@ -80,7 +80,8 @@ export async function testFirestoreConnection(): Promise<void> {
   }
 }
 
-if (typeof window !== 'undefined' && import.meta.env?.MODE !== 'test') {
+// Only probe connection in local development to avoid 1 uncached server read on every production page load
+if (typeof window !== 'undefined' && import.meta.env?.DEV) {
   void testFirestoreConnection();
 }
 

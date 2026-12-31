@@ -4,7 +4,15 @@ import { X, Save, AlertCircle, Type, FileText, Image as ImageIcon, Link as LinkI
 import { NewsItem, UniversityCategory } from '../types';
 import { ArticleImagesUploader } from './ArticleImagesUploader';
 import { compressImage } from '../services/utils';
-import { getNewsEditorCategories, normalizeNewsCategory, normalizeNewsRecord } from '../utils/newsNormalization';
+import {
+  classifyNewsWorkflowBucket,
+  computeNewsSlug,
+  getNewsEditorCategories,
+  getNewsWorkflowLabel,
+  normalizeNewsCategory,
+  normalizeNewsRecord,
+  validateNewsArticleDraft,
+} from '../utils/newsNormalization';
 
 interface NewsEditModalProps {
   isOpen: boolean;
@@ -16,12 +24,16 @@ interface NewsEditModalProps {
 const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, onSave }) => {
   const [formData, setFormData] = useState<Partial<NewsItem>>({
     title: '',
+    slug: '',
     excerpt: '',
     fullContent: '',
     category: 'National',
     image: '',
     images: [],
+    source: '',
     sourceUrl: '',
+    seoTitle: '',
+    seoDescription: '',
     tags: [],
     isImportant: false,
     isTicker: false
@@ -37,36 +49,64 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
         : (normalized.image ? [normalized.image] : []);
       setFormData({
         title: normalized.title || '',
+        slug: normalized.slug || '',
         excerpt: normalized.excerpt || '',
         fullContent: normalized.fullContent || '',
         category: normalized.category || 'National',
         image: normalized.image || (existingImages[0] || ''),
         images: existingImages,
+        source: normalized.source || '',
         sourceUrl: normalized.sourceUrl || '',
+        seoTitle: normalized.seoTitle || '',
+        seoDescription: normalized.seoDescription || '',
         tags: normalized.tags || [],
         isImportant: Boolean(normalized.isImportant),
         isTicker: Boolean(normalized.isTicker || normalized.isPinned)
       });
+      setError(null);
     }
   }, [news]);
 
+  const workflowBucket = news ? classifyNewsWorkflowBucket(news) : 'draft';
+  const workflowLabel = getNewsWorkflowLabel(workflowBucket);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!news) return;
-    
+    if (!news || isSaving) return;
+
     const finalImages = formData.images && formData.images.length > 0
       ? formData.images
       : (formData.image ? [formData.image] : []);
     const finalImage = formData.image || finalImages[0] || '';
+    const cleanedSlug = formData.slug?.trim()
+      ? computeNewsSlug(formData.slug, formData.title || '')
+      : (news.slug || '');
 
+    // Explicitly omit `isLive`, `status`, and `publishAt` so editing never
+    // accidentally publishes a draft or alters a published/scheduled article.
     const payload: Partial<NewsItem> = {
-      ...formData,
+      title: formData.title?.trim() || '',
+      slug: cleanedSlug,
+      excerpt: formData.excerpt || '',
+      fullContent: formData.fullContent || '',
       category: normalizeNewsCategory(formData.category, { inferFromTitle: false }) as UniversityCategory,
       image: finalImage,
-      images: finalImages
+      images: finalImages,
+      source: formData.source?.trim() || '',
+      sourceUrl: formData.sourceUrl?.trim() || '',
+      seoTitle: formData.seoTitle?.trim() || '',
+      seoDescription: formData.seoDescription?.trim() || '',
+      tags: formData.tags || [],
+      isImportant: Boolean(formData.isImportant),
+      isTicker: Boolean(formData.isTicker),
     };
 
-    console.log("Saving news with data:", payload);
+    const validation = validateNewsArticleDraft(payload);
+    if (!validation.valid) {
+      setError(validation.errors.join(' '));
+      return;
+    }
+
     setIsSaving(true);
     setError(null);
     try {
@@ -107,8 +147,25 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
                 <FileText size={20} />
               </div>
               <div>
-                <h2 className="text-xl font-black text-gray-900 dark:text-white uppercase tracking-tight">Edit News Article</h2>
-                <p className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">Article ID: {news?.id}</p>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-xl font-black text-gray-900 dark:text-white uppercase tracking-tight">Edit News Article</h2>
+                  <span
+                    data-testid="edit-modal-status-badge"
+                    className={`px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest ${
+                      workflowBucket === 'published' ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' :
+                      workflowBucket === 'conflict' ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300' :
+                      workflowBucket === 'scheduled' ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300' :
+                      workflowBucket === 'pending_review' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' :
+                      workflowBucket === 'archived' ? 'bg-slate-500/15 text-slate-600 dark:text-slate-300' :
+                      'bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                    }`}
+                  >
+                    {workflowLabel}
+                  </span>
+                </div>
+                <p className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">
+                  Article ID: {news?.id} • Saving preserves current publication status
+                </p>
               </div>
             </div>
             <button
@@ -199,14 +256,61 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
 
                 <div className="space-y-2">
                   <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest flex items-center gap-2">
-                    <LinkIcon size={12} /> Source URL
+                    <LinkIcon size={12} /> URL Slug (preserved unless edited)
                   </label>
                   <input
-                    type="url"
-                    value={formData.sourceUrl || ''}
-                    onChange={e => setFormData({ ...formData, sourceUrl: e.target.value })}
-                    className="w-full px-5 py-4 bg-gray-50 dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl text-sm font-bold outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 transition-all dark:text-white"
-                    placeholder="https://unilag.edu.ng/..."
+                    type="text"
+                    value={formData.slug || ''}
+                    onChange={e => setFormData({ ...formData, slug: e.target.value })}
+                    className="w-full px-5 py-3 bg-gray-50 dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl text-xs font-mono font-bold outline-none focus:border-blue-500 transition-all dark:text-white"
+                    placeholder="auto-generated-from-headline"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-2">
+                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest flex items-center gap-2">
+                      <FileText size={12} /> Source Name
+                    </label>
+                    <input
+                      type="text"
+                      value={formData.source || ''}
+                      onChange={e => setFormData({ ...formData, source: e.target.value })}
+                      className="w-full px-4 py-3 bg-gray-50 dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl text-xs font-bold outline-none focus:border-blue-500 transition-all dark:text-white"
+                      placeholder="e.g. Official JAMB Portal"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest flex items-center gap-2">
+                      <LinkIcon size={12} /> Source URL
+                    </label>
+                    <input
+                      type="url"
+                      value={formData.sourceUrl || ''}
+                      onChange={e => setFormData({ ...formData, sourceUrl: e.target.value })}
+                      className="w-full px-4 py-3 bg-gray-50 dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl text-xs font-bold outline-none focus:border-blue-500 transition-all dark:text-white"
+                      placeholder="https://jamb.gov.ng/..."
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-3 p-4 bg-gray-50/70 dark:bg-gray-800/50 rounded-2xl border border-gray-100 dark:border-gray-700">
+                  <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">SEO Metadata (Optional)</p>
+                  <input
+                    type="text"
+                    value={formData.seoTitle || ''}
+                    onChange={e => setFormData({ ...formData, seoTitle: e.target.value })}
+                    className="w-full px-4 py-2.5 bg-white dark:bg-gray-900 border border-gray-100 dark:border-gray-700 rounded-xl text-xs font-bold outline-none focus:border-blue-500 dark:text-white"
+                    placeholder="SEO Title (max 160 chars)"
+                    maxLength={160}
+                  />
+                  <textarea
+                    rows={2}
+                    value={formData.seoDescription || ''}
+                    onChange={e => setFormData({ ...formData, seoDescription: e.target.value })}
+                    className="w-full px-4 py-2.5 bg-white dark:bg-gray-900 border border-gray-100 dark:border-gray-700 rounded-xl text-xs font-medium outline-none focus:border-blue-500 dark:text-white resize-none"
+                    placeholder="SEO Description (max 320 chars)"
+                    maxLength={320}
                   />
                 </div>
               </div>

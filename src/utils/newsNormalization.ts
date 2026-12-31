@@ -1016,3 +1016,242 @@ export function normalizeNewsRecord<T extends Record<string, any> = Record<strin
 
   return normalized as any;
 }
+
+// ─── Phase 3B: CMS Workflow Classification, Validation & Transition Guards ────
+
+export type NewsWorkflowBucket =
+  | 'draft'
+  | 'pending_review'
+  | 'scheduled'
+  | 'published'
+  | 'archived'
+  | 'conflict';
+
+export const ALLOWED_WORKFLOW_TRANSITIONS: Record<NewsWorkflowBucket, readonly NewsWorkflowBucket[]> = {
+  draft: ['draft', 'pending_review', 'scheduled', 'published', 'archived'],
+  pending_review: ['draft', 'pending_review', 'scheduled', 'published', 'archived'],
+  scheduled: ['draft', 'scheduled', 'published', 'archived'],
+  published: ['published', 'archived'],
+  archived: ['draft', 'pending_review', 'archived'],
+  conflict: ['draft', 'published', 'archived'],
+};
+
+/**
+ * Classifies any news record into exactly one CMS workflow bucket.
+ * Conflict detection runs FIRST so `isLive: true` + non-public status records
+ * (such as the 63 existing conflicted records) are never misclassified as published.
+ */
+export function classifyNewsWorkflowBucket(
+  item: Record<string, any> | null | undefined,
+  now: number = Date.now()
+): NewsWorkflowBucket {
+  if (!item || typeof item !== 'object') return 'draft';
+
+  if (hasNewsStatusConflict(item)) {
+    return 'conflict';
+  }
+
+  const rawStatus = typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+
+  if (rawStatus === 'archived') {
+    return 'archived';
+  }
+
+  if (rawStatus === 'pending' || rawStatus === 'pending_review' || rawStatus === 'pending-review' || rawStatus === 'review') {
+    return 'pending_review';
+  }
+
+  const timing = evaluateNewsPublicationTiming(item, now);
+
+  if (rawStatus === 'scheduled') {
+    // Scheduled articles remain in the scheduled bucket until their release time arrives
+    // (or stay in scheduled if publishAt is missing/invalid so admins can fix them).
+    if (timing.isScheduledPending || timing.hasInvalidPublishAt) {
+      return 'scheduled';
+    }
+    return isNewsArticlePubliclyVisible(item, { now }) ? 'published' : 'scheduled';
+  }
+
+  if (rawStatus === 'draft' || rawStatus === 'unpublished' || rawStatus === 'rejected') {
+    return 'draft';
+  }
+
+  if (timing.isScheduledPending) {
+    return 'scheduled';
+  }
+
+  if (isNewsArticlePubliclyVisible(item, { now })) {
+    return 'published';
+  }
+
+  if (item.isLive === false) {
+    return 'draft';
+  }
+
+  return 'pending_review';
+}
+
+export function getNewsWorkflowLabel(bucket: NewsWorkflowBucket): string {
+  switch (bucket) {
+    case 'draft':
+      return 'Draft';
+    case 'pending_review':
+      return 'Pending Review';
+    case 'scheduled':
+      return 'Scheduled';
+    case 'published':
+      return 'Published';
+    case 'archived':
+      return 'Archived';
+    case 'conflict':
+      return 'Conflict';
+  }
+}
+
+export function computeNewsSlug(rawSlug: string | undefined | null, title: string): string {
+  const base = (rawSlug && rawSlug.trim()) ? rawSlug.trim() : String(title || '').trim();
+  return base
+    .toLowerCase()
+    .replace(/['"`]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+/, '')
+    .replace(/-+$/, '')
+    .slice(0, 180);
+}
+
+/**
+ * Pure URL validator aligned with server-side SSRF protections.
+ * Allows only safe http/https URLs without credentials or local/private IP hosts.
+ */
+export function isSafeCmsUrl(rawUrl: unknown, allowRelativePath: boolean = false): boolean {
+  if (rawUrl === undefined || rawUrl === null) return true;
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return true;
+
+  if (allowRelativePath && trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return true;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost')
+  ) {
+    return false;
+  }
+
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 127 || a === 10 || a === 0) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+  }
+
+  return true;
+}
+
+export interface NewsValidationResult {
+  valid: boolean;
+  errors: string[];
+}
+
+export function validateNewsArticleDraft(input: Record<string, any> | null | undefined): NewsValidationResult {
+  const errors: string[] = [];
+  const title = firstNonEmptyString(input?.title, input?.headline);
+  if (!title) {
+    errors.push('Article headline is required.');
+  } else if (title.length > 500) {
+    errors.push('Article headline must be 500 characters or fewer.');
+  }
+
+  const rawSlug = typeof input?.slug === 'string' ? input.slug.trim() : '';
+  if (rawSlug) {
+    if (!/^[a-z0-9][a-z0-9-]{0,199}$/.test(rawSlug)) {
+      errors.push('Slug may only contain lowercase letters, numbers, and hyphens.');
+    }
+  }
+
+  if (input?.sourceUrl && !isSafeCmsUrl(input.sourceUrl)) {
+    errors.push('Source URL must be a valid public http:// or https:// URL.');
+  }
+
+  if (input?.image && typeof input.image === 'string' && !input.image.startsWith('data:image/') && !isSafeCmsUrl(input.image, true)) {
+    errors.push('Featured image URL must be a valid public http:// or https:// URL.');
+  }
+
+  if (Array.isArray(input?.images)) {
+    for (const img of input.images) {
+      if (typeof img === 'string' && img.trim() && !img.startsWith('data:image/') && !isSafeCmsUrl(img, true)) {
+        errors.push('One or more gallery image URLs are invalid or unsafe.');
+        break;
+      }
+    }
+  }
+
+  if (typeof input?.seoTitle === 'string' && input.seoTitle.length > 160) {
+    errors.push('SEO title should be 160 characters or fewer.');
+  }
+  if (typeof input?.seoDescription === 'string' && input.seoDescription.length > 320) {
+    errors.push('SEO description should be 320 characters or fewer.');
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+export function validateNewsArticleForPublish(input: Record<string, any> | null | undefined): NewsValidationResult {
+  const base = validateNewsArticleDraft(input);
+  const errors = [...base.errors];
+
+  const excerpt = firstNonEmptyString(input?.excerpt, input?.summary, input?.description);
+  if (!excerpt) {
+    errors.push('Excerpt / summary is required before publishing.');
+  }
+
+  const body = selectCompleteArticleBody(input || {});
+  if (!body) {
+    errors.push('Full article content is required before publishing.');
+  }
+
+  const category = firstNonEmptyString(input?.category);
+  if (!category) {
+    errors.push('A canonical category is required before publishing.');
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+export function validateScheduledPublishAt(
+  rawPublishAt: unknown,
+  now: number = Date.now()
+): { valid: boolean; isoString: string; timestampMs: number; error?: string } {
+  if (!hasNonEmptyValue(rawPublishAt)) {
+    return { valid: false, isoString: '', timestampMs: 0, error: 'A future publication date and time is required.' };
+  }
+  const parsed = normalizeNewsDate(rawPublishAt);
+  if (!parsed.isValid) {
+    return { valid: false, isoString: '', timestampMs: 0, error: 'Scheduled publication date/time is invalid.' };
+  }
+  if (parsed.timestampMs <= now) {
+    return { valid: false, isoString: '', timestampMs: 0, error: 'Scheduled publication date/time must be in the future.' };
+  }
+  return { valid: true, isoString: parsed.isoDate, timestampMs: parsed.timestampMs };
+}

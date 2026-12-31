@@ -281,6 +281,7 @@ const AppContent: React.FC = () => {
 
   // Real-time synchronization and live desktop/mobile push alerts across all users
   const lastSeenSyncRef = useRef<number>(0);
+  const lastSyncCheckRef = useRef<number>(0);
   const isFirstSyncRef = useRef<boolean>(true);
 
   useEffect(() => {
@@ -295,6 +296,11 @@ const AppContent: React.FC = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
         return; // Skip background tabs completely to preserve quota
       }
+      const now = Date.now();
+      if (now - lastSyncCheckRef.current < 60_000) {
+        return; // Debounce rapid tab focus events
+      }
+      lastSyncCheckRef.current = now;
 
       const { getGlobalSyncMetadata } = await import('../services/dbService');
       const data = await getGlobalSyncMetadata();
