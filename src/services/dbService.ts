@@ -262,21 +262,31 @@ let cachedRawNews: NewsItem[] | null = null;
 let lastRawFetchTime = 0;
 let cachedPoolLimit = 0;
 let cachedPoolHasMore = true;
+let lastNewsDocCursor: any = null;
+let lastProxyCursor: any = null;
+let orderedFetchExhausted = false;
 let pendingNewsFetch: Promise<NewsItem[]> | null = null;
 let pendingNewsLimit = 0;
 let lastCloudFetchError: string | null = null;
 const RAW_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes cache
+const RAW_FETCH_BATCH_SIZE = 100;
+const MIN_PUBLIC_INITIAL_ARTICLES = 24;
+const MAX_INITIAL_CURSOR_BATCHES = 4; // Cap auto-skipping drafts/conflicts to preserve daily quota
 const DEFAULT_PUBLIC_NEWS_POOL_LIMIT = 100;
 const MAX_PUBLIC_NEWS_FETCH_LIMIT = 250;
 const MAX_ADMIN_NEWS_FETCH_LIMIT = 500;
 
 export const getLastCloudNewsError = (): string | null => lastCloudFetchError;
+export const getNewsPoolHasMore = (): boolean => cachedPoolHasMore;
 
 export const clearNewsCache = () => {
   cachedRawNews = null;
   lastRawFetchTime = 0;
   cachedPoolLimit = 0;
   cachedPoolHasMore = true;
+  lastNewsDocCursor = null;
+  lastProxyCursor = null;
+  orderedFetchExhausted = false;
   pendingNewsFetch = null;
   pendingNewsLimit = 0;
   lastCloudFetchError = null;
@@ -598,16 +608,43 @@ const persistPublicNewsCache = (mergedNews: NewsItem[], now: number) => {
   } catch {}
 };
 
+const mergeRawPoolDocs = (existing: NewsItem[], incoming: NewsItem[]): NewsItem[] => {
+  const byId = new Map<string, NewsItem>();
+  for (const item of existing) {
+    if (item && item.id) byId.set(item.id, item);
+  }
+  for (const item of incoming) {
+    if (item && item.id) byId.set(item.id, item);
+  }
+  return Array.from(byId.values());
+};
+
+const extractCursorValue = (docData: any): any => {
+  if (!docData || typeof docData !== 'object') return null;
+  return docData.createdAt ?? null;
+};
+
 export const getCloudNews = async (includeFuture: boolean = false, includeJunk: boolean = false, category?: string, lastCreatedAt?: any, limitOverride?: number): Promise<NewsItem[]> => {
   const now = Date.now();
   const isAdminFetch = Boolean(includeFuture && includeJunk);
   const maxAllowedLimit = isAdminFetch ? MAX_ADMIN_NEWS_FETCH_LIMIT : MAX_PUBLIC_NEWS_FETCH_LIMIT;
 
   let offsetHint = 0;
-  if (lastCreatedAt && typeof lastCreatedAt === 'object' && typeof lastCreatedAt.__offset === 'number') {
-    offsetHint = Math.max(0, lastCreatedAt.__offset);
-  } else if (category && typeof category === 'object' && !Array.isArray(category) && typeof (category as any).__offset === 'number') {
-    offsetHint = Math.max(0, (category as any).__offset);
+  let forceNextBatch = false;
+  if (lastCreatedAt && typeof lastCreatedAt === 'object') {
+    if (typeof lastCreatedAt.__offset === 'number') {
+      offsetHint = Math.max(0, lastCreatedAt.__offset);
+    }
+    if (lastCreatedAt.__loadNextBatch === true) {
+      forceNextBatch = true;
+    }
+  } else if (category && typeof category === 'object' && !Array.isArray(category)) {
+    if (typeof (category as any).__offset === 'number') {
+      offsetHint = Math.max(0, (category as any).__offset);
+    }
+    if ((category as any).__loadNextBatch === true) {
+      forceNextBatch = true;
+    }
   }
 
   const requestedWindow = (typeof limitOverride === 'number' && limitOverride > 0)
@@ -619,7 +656,7 @@ export const getCloudNews = async (includeFuture: boolean = false, includeJunk: 
   );
 
   const isCacheValid = cachedRawNews !== null && (now - lastRawFetchTime < RAW_CACHE_TTL_MS);
-  const cacheCoversRequest = isCacheValid && (!cachedPoolHasMore || cachedPoolLimit >= targetFetchLimit);
+  const cacheCoversRequest = !forceNextBatch && isCacheValid && (!cachedPoolHasMore || cachedPoolLimit >= targetFetchLimit);
 
   // Serve directly from cached pool without re-fetching
   if (cachedRawNews !== null && cacheCoversRequest) {
@@ -627,45 +664,68 @@ export const getCloudNews = async (includeFuture: boolean = false, includeJunk: 
     return sliceCloudNewsResults(processed, category, lastCreatedAt, limitOverride, now);
   }
 
-  // Deduplicate concurrent cold fetches so parallel widgets & StrictMode share 1 Firestore query
-  const fetchPool = async (fetchLimit: number): Promise<NewsItem[]> => {
-    const fetchStart = Date.now();
-
-    // 1. Direct client-side Firestore fetch (bounded with orderBy createdAt desc)
+  const fetchNextFirestoreBatch = async (
+    batchLimit: number
+  ): Promise<{ ok: boolean; docs: NewsItem[]; rawCount: number; hasMore: boolean }> => {
+    // 1. Direct client-side Firestore cursor fetch
     if (db) {
       try {
         const newsRef = collection(db, "news");
-        const q = query(newsRef, orderBy("createdAt", "desc"), limit(fetchLimit));
+        let q: any;
+        if (!orderedFetchExhausted) {
+          q = lastNewsDocCursor
+            ? query(newsRef, orderBy("createdAt", "desc"), startAfter(lastNewsDocCursor), limit(batchLimit))
+            : query(newsRef, orderBy("createdAt", "desc"), limit(batchLimit));
+        } else {
+          // Fallback bounded scan for legacy docs missing createdAt (no orderBy exclusion)
+          q = lastNewsDocCursor
+            ? query(newsRef, startAfter(lastNewsDocCursor), limit(batchLimit))
+            : query(newsRef, limit(batchLimit));
+        }
 
         const querySnapshot = await Promise.race([
           getDocs(q),
           new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore client fetch timeout")), 6000))
         ]) as any;
 
-        const cloudNews: NewsItem[] = [];
-        querySnapshot.forEach((docSnap: any) => {
-          const data = docSnap.data();
-          cloudNews.push(normalizeNewsRecord({
-            id: docSnap.id,
-            ...data,
-          }, { fallbackId: docSnap.id, defaultIsLive: true }));
-        });
+        const batchDocs: NewsItem[] = [];
+        const docList = Array.isArray(querySnapshot?.docs) ? querySnapshot.docs : [];
+        if (docList.length > 0) {
+          docList.forEach((docSnap: any) => {
+            const data = docSnap.data();
+            batchDocs.push(normalizeNewsRecord({
+              id: docSnap.id,
+              ...data,
+            }, { fallbackId: docSnap.id, defaultIsLive: true }));
+          });
+          lastNewsDocCursor = docList[docList.length - 1];
+          lastProxyCursor = extractCursorValue(docList[docList.length - 1]?.data?.());
+        } else if (typeof querySnapshot?.forEach === 'function') {
+          querySnapshot.forEach((docSnap: any) => {
+            const data = docSnap.data();
+            batchDocs.push(normalizeNewsRecord({
+              id: docSnap.id,
+              ...data,
+            }, { fallbackId: docSnap.id, defaultIsLive: true }));
+          });
+        }
 
-        const mergedNews = mergeWithLocalAndBookmarks(cloudNews);
-        cachedRawNews = mergedNews;
-        lastRawFetchTime = fetchStart;
-        cachedPoolLimit = fetchLimit;
-        cachedPoolHasMore = cloudNews.length >= fetchLimit;
-        lastCloudFetchError = null;
-        persistPublicNewsCache(mergedNews, fetchStart);
-        return mergedNews;
+        if (batchDocs.length < batchLimit) {
+          if (!orderedFetchExhausted) {
+            // Ordered createdAt docs exhausted — switch cursor for optional legacy fallback
+            orderedFetchExhausted = true;
+            lastNewsDocCursor = null;
+          }
+          return { ok: true, docs: batchDocs, rawCount: batchDocs.length, hasMore: false };
+        }
+        return { ok: true, docs: batchDocs, rawCount: batchDocs.length, hasMore: true };
       } catch (e: any) {
-        console.debug?.("[Cloud News] Direct fetch note, using proxy/cached fallback:", e?.message || e);
+        console.debug?.("[Cloud News] Direct cursor fetch note, trying fallback:", e?.message || e);
       }
     }
 
     // 2. Bounded proxy fallback if direct db failed or is unavailable
-    const proxyLimit = Math.min(fetchLimit, 100);
+    const proxyLimit = Math.min(batchLimit, 100);
     const apiUrl = getApiUrl('/api/fstore-query');
     try {
       const res = await axios.post(apiUrl, {
@@ -673,27 +733,109 @@ export const getCloudNews = async (includeFuture: boolean = false, includeJunk: 
         orderByField: 'createdAt',
         orderDirection: 'desc',
         limitCount: proxyLimit,
+        ...(lastProxyCursor ? { startAfterValue: lastProxyCursor } : {}),
       }, { timeout: 6000 });
 
       if (res.data?.success && Array.isArray(res.data?.data)) {
-        const cloudNews = res.data.data.map((item: any) =>
+        const batchDocs = res.data.data.map((item: any) =>
           normalizeNewsRecord(item, { fallbackId: item?.id, defaultIsLive: true })
         );
-        const mergedNews = mergeWithLocalAndBookmarks(cloudNews);
-        cachedRawNews = mergedNews;
-        lastRawFetchTime = fetchStart;
-        cachedPoolLimit = proxyLimit;
-        cachedPoolHasMore = cloudNews.length >= proxyLimit;
-        lastCloudFetchError = null;
-        persistPublicNewsCache(mergedNews, fetchStart);
-        return mergedNews;
+        if (batchDocs.length > 0) {
+          lastProxyCursor = extractCursorValue(res.data.data[res.data.data.length - 1]);
+        }
+        return {
+          ok: true,
+          docs: batchDocs,
+          rawCount: batchDocs.length,
+          hasMore: batchDocs.length >= proxyLimit,
+        };
       }
     } catch (e: any) {
       console.debug?.("[Cloud News] Proxy fetch note:", e?.message || e);
     }
 
+    return { ok: false, docs: [], rawCount: 0, hasMore: cachedPoolHasMore };
+  };
+
+  // Deduplicate concurrent fetches so parallel widgets & StrictMode share 1 Firestore sequence
+  const fetchPool = async (fetchLimit: number, appendNextBatch: boolean): Promise<NewsItem[]> => {
+    const fetchStart = Date.now();
+    const isFreshStart = !appendNextBatch || !isCacheValid || cachedRawNews === null;
+
+    if (isFreshStart) {
+      lastNewsDocCursor = null;
+      lastProxyCursor = null;
+      orderedFetchExhausted = false;
+    }
+
+    let workingCloudPool: NewsItem[] = isFreshStart ? [] : [...(cachedRawNews || [])];
+    let anySuccess = false;
+    let hasMore = true;
+
+    const batchSize = isAdminFetch ? Math.min(fetchLimit, MAX_ADMIN_NEWS_FETCH_LIMIT) : RAW_FETCH_BATCH_SIZE;
+    const maxBatches = appendNextBatch ? 1 : (isAdminFetch ? 1 : MAX_INITIAL_CURSOR_BATCHES);
+    const desiredVisibleMin = isAdminFetch ? 1 : MIN_PUBLIC_INITIAL_ARTICLES;
+
+    for (let i = 0; i < maxBatches; i++) {
+      const batch = await fetchNextFirestoreBatch(batchSize);
+      if (!batch.ok) {
+        if (i === 0 && workingCloudPool.length === 0) {
+          break;
+        }
+        hasMore = cachedPoolHasMore;
+        break;
+      }
+
+      anySuccess = true;
+      workingCloudPool = mergeRawPoolDocs(workingCloudPool, batch.docs);
+      hasMore = batch.hasMore;
+
+      // Stop as soon as we have enough publicly visible articles to fill the grid
+      const visibleNow = filterAndSortNews(mergeWithLocalAndBookmarks(workingCloudPool), includeFuture, Date.now(), includeJunk);
+      if (visibleNow.length >= desiredVisibleMin) {
+        break;
+      }
+
+      // If ordered createdAt results came back completely empty on batch 1, try one
+      // unordered bounded fetch to cover legacy docs missing createdAt.
+      if (!hasMore && orderedFetchExhausted && !isAdminFetch && db && i < maxBatches - 1 && visibleNow.length < desiredVisibleMin) {
+        try {
+          const fallbackSnap = await Promise.race([
+            getDocs(query(collection(db, "news"), limit(batchSize))),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore fallback fetch timeout")), 6000))
+          ]) as any;
+          const fbDocs: NewsItem[] = [];
+          fallbackSnap.forEach((docSnap: any) => {
+            const data = docSnap.data();
+            fbDocs.push(normalizeNewsRecord({
+              id: docSnap.id,
+              ...data,
+            }, { fallbackId: docSnap.id, defaultIsLive: true }));
+          });
+          workingCloudPool = mergeRawPoolDocs(workingCloudPool, fbDocs);
+          hasMore = fbDocs.length >= batchSize;
+        } catch (fbErr) {
+          console.debug?.("[Cloud News] Legacy unordered fallback note:", fbErr);
+        }
+        break;
+      }
+
+      if (!hasMore) break;
+    }
+
+    if (anySuccess) {
+      const mergedNews = mergeWithLocalAndBookmarks(workingCloudPool);
+      cachedRawNews = mergedNews;
+      lastRawFetchTime = fetchStart;
+      cachedPoolLimit = Math.max(isFreshStart ? 0 : cachedPoolLimit, workingCloudPool.length);
+      cachedPoolHasMore = hasMore;
+      lastCloudFetchError = null;
+      persistPublicNewsCache(mergedNews, fetchStart);
+      return mergedNews;
+    }
+
     // Cloud and proxy both failed: never substitute MOCK_NEWS
-    lastCloudFetchError = 'Unable to load news archive from cloud. Please try again.';
+    lastCloudFetchError = 'Unable to load news archive from cloud. Please check your connection or retry.';
     if (cachedRawNews !== null) {
       return cachedRawNews;
     }
@@ -701,10 +843,10 @@ export const getCloudNews = async (includeFuture: boolean = false, includeJunk: 
   };
 
   let mergedNews: NewsItem[];
-  if (pendingNewsFetch && pendingNewsLimit >= targetFetchLimit) {
+  if (!forceNextBatch && pendingNewsFetch && pendingNewsLimit >= targetFetchLimit) {
     mergedNews = await pendingNewsFetch;
   } else {
-    const activePromise = fetchPool(targetFetchLimit).finally(() => {
+    const activePromise = fetchPool(targetFetchLimit, forceNextBatch).finally(() => {
       if (pendingNewsFetch === activePromise) {
         pendingNewsFetch = null;
         pendingNewsLimit = 0;

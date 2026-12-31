@@ -11,7 +11,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { UniversityCategory, NewsItem } from '../types';
 import { fetchLiveNews, smartSearchAndVerifyNews } from '../services/geminiService';
 import { 
-  getCloudNews, getLastCloudNewsError, archiveNewsItems, getGlobalSyncMetadata, 
+  getCloudNews, getLastCloudNewsError, getNewsPoolHasMore, archiveNewsItems, getGlobalSyncMetadata, 
   updateGlobalSyncMetadata, updateNewsItem, deleteNewsUpdate,
   logUserActivity, getStableNewsKey, normalizeCategory,
   getCloudNewsCount, getUserActivities, getSyncTime,
@@ -513,8 +513,11 @@ const NewsGrid: React.FC<NewsGridProps> = ({
       setNewsList(sorted);
       setVisibleCount(INITIAL_VISIBLE_COUNT);
 
-      if (fetchErr && sorted.length === 0) {
+      if (fetchErr) {
         setArchiveError(fetchErr);
+      }
+
+      if (fetchErr && sorted.length === 0) {
         setHasMore(false);
         setCategoryTotalCount(0);
       } else {
@@ -535,10 +538,11 @@ const NewsGrid: React.FC<NewsGridProps> = ({
           }
         } catch {}
 
-        const moreAvailable = sorted.length >= pageSize && catCount > sorted.length;
+        const rawHasMore = typeof getNewsPoolHasMore === 'function' ? getNewsPoolHasMore() : false;
+        const moreAvailable = rawHasMore || (sorted.length >= pageSize && catCount > sorted.length);
         setHasMore(moreAvailable);
         setTotalArchivedCount(prev => (overallCount > 0 ? overallCount : (sorted.length > 0 ? Math.max(prev, sorted.length) : 0)));
-        setCategoryTotalCount(moreAvailable ? catCount : sorted.length);
+        setCategoryTotalCount(moreAvailable ? Math.max(catCount, sorted.length) : sorted.length);
       }
 
       setBookmarks(readBookmarks());
@@ -590,10 +594,13 @@ const NewsGrid: React.FC<NewsGridProps> = ({
       const category = categoryFilter && ['Latest', 'Hot', 'All', 'Bookmarks'].includes(categoryFilter) ? undefined : categoryFilter;
       const pageSize = 100;
       const currentLoaded = newsListRef.current.length;
-      const newNews = await getCloudNews(false, false, category, { __offset: currentLoaded }, pageSize);
+      const newNews = await getCloudNews(false, false, category, { __offset: currentLoaded, __loadNextBatch: true }, pageSize);
+      const rawHasMore = typeof getNewsPoolHasMore === 'function' ? getNewsPoolHasMore() : false;
+      const fetchErr = typeof getLastCloudNewsError === 'function' ? getLastCloudNewsError() : null;
+      if (fetchErr) setArchiveError(fetchErr);
 
       if (!newNews || newNews.length === 0) {
-        setHasMore(false);
+        setHasMore(rawHasMore);
       } else {
         let addedCount = 0;
         setNewsList(prev => {
@@ -606,7 +613,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
           return [...prev, ...uniqueNew];
         });
         const newTotalLoaded = currentLoaded + addedCount;
-        setHasMore(addedCount > 0 && newNews.length >= pageSize && (categoryTotalCount === 0 || newTotalLoaded < categoryTotalCount));
+        setHasMore(rawHasMore || (addedCount > 0 && newNews.length >= pageSize && (categoryTotalCount === 0 || newTotalLoaded < categoryTotalCount)));
       }
     } catch (e) {
       console.error("NewsGrid: fetchMoreNews error:", e);
@@ -1348,6 +1355,20 @@ const NewsGrid: React.FC<NewsGridProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Surface cloud errors even when bookmarked/local articles exist */}
+      {archiveError && filteredNews.length > 0 && (
+        <div className="mb-4 px-4 py-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200 font-semibold">
+          <span>{archiveError} Showing cached/saved articles only.</span>
+          <button
+            type="button"
+            onClick={() => loadLocalNews(filter)}
+            className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-xl text-[10px] font-black uppercase tracking-wider cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Load more */}
       {(!isLocalLoading && filteredNews.length > 0) && (() => {
