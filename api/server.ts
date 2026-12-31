@@ -35,6 +35,8 @@ import {
 } from "./firebaseAdmin.js";
 import { injectSEO as seoInject, injectSEOWithStatus, clearSeoCache, type SeoInjectionResult } from "./seo.js";
 import { handleOgImageRequest, generateOgImageSvg } from "./ogImage.js";
+import { registerNewsIngestRoutes } from "./newsIngest.js";
+import { registerGptActionRoutes } from "./gptActions.js";
 import { R2ConfigurationError, runR2SmokeTest } from "./r2.js";
 import {
   cleanupVerifyPrefix,
@@ -4838,6 +4840,25 @@ export async function handleAdminNewsAction(req: any, res: any) {
 }
 
 app.post("/api/admin/news/action", requireAdminAuth as any, handleAdminNewsAction as any);
+
+registerNewsIngestRoutes(app, {
+  getAdminDb,
+  AdminTimestamp,
+  requireAdminAuth,
+  isSafeExternalUrl,
+  writeAuditLog: writeNewsAuditLog,
+  getVerifiedAdminActor,
+});
+
+registerGptActionRoutes(app, {
+  getAdminDb,
+  AdminTimestamp,
+  isSafeExternalUrl,
+  invalidatePublicNewsCache: () => {
+    cachedPublicNewsBatch = null;
+  },
+  writeAuditLog: writeNewsAuditLog,
+});
 
 // Error handlers to prevent crashing
 process.on('unhandledRejection', (reason) => console.error('[Server Unhandled Rejection]', reason));
