@@ -2054,7 +2054,7 @@ export const getAdminNotifications = async (): Promise<AdminNotification[]> => {
   }
 };
 
-let cachedTrafficStats: { pageViews: number; uniqueVisitors: number; totalCalculations: number } | null = { pageViews: 4758, uniqueVisitors: 1908, totalCalculations: 310 };
+let cachedTrafficStats: { pageViews: number; uniqueVisitors: number; totalCalculations: number } | null = null;
 let lastTrafficStatsFetchTime = 0;
 const TRAFFIC_STATS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
 
@@ -2071,9 +2071,9 @@ export const getTrafficStats = async (): Promise<{ pageViews: number; uniqueVisi
       const data = await res.json();
       if (data.success) {
         const stats = {
-          pageViews: Number(data.pageViews) || 4758,
-          uniqueVisitors: Number(data.uniqueVisitors) || 1908,
-          totalCalculations: Number(data.totalCalculations) || 310
+          pageViews: Math.max(0, Number(data.pageViews) || 0),
+          uniqueVisitors: Math.max(0, Number(data.uniqueVisitors) || 0),
+          totalCalculations: Math.max(0, Number(data.totalCalculations) || 0),
         };
         cachedTrafficStats = stats;
         lastTrafficStatsFetchTime = now;
@@ -2082,7 +2082,7 @@ export const getTrafficStats = async (): Promise<{ pageViews: number; uniqueVisi
     }
   } catch (e) {}
 
-  return cachedTrafficStats || { pageViews: 4758, uniqueVisitors: 1908, totalCalculations: 310 };
+  return cachedTrafficStats || { pageViews: 0, uniqueVisitors: 0, totalCalculations: 0 };
 };
 
 export const incrementGlobalCalculationCount = async () => {

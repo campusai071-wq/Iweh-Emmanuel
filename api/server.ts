@@ -2377,13 +2377,7 @@ let memoryCachedMetrics: {
   uniqueVisitors: number;
   totalCalculations: number;
   timestamp: number;
-} = {
-  userCount: 87,
-  pageViews: 4758,
-  uniqueVisitors: 1908,
-  totalCalculations: 310,
-  timestamp: Date.now()
-};
+} | null = null;
 
 const METRICS_CACHE_TTL_MS = 15 * 60 * 1000; // 15 Minutes Cache
 
@@ -2410,13 +2404,20 @@ app.all(["/api/users/count", "/api/stats/users-count", "/api/admin/users-count"]
       source = "memory_cache_fallback";
     }
 
-    const finalCount = count > 0 ? count : (memoryCachedMetrics?.userCount || 87);
-    memoryCachedMetrics.userCount = finalCount;
-    memoryCachedMetrics.timestamp = now;
+    const finalCount = count > 0 ? count : (memoryCachedMetrics?.userCount || 0);
+    if (count > 0) {
+      memoryCachedMetrics = {
+        userCount: finalCount,
+        pageViews: memoryCachedMetrics?.pageViews || 0,
+        uniqueVisitors: memoryCachedMetrics?.uniqueVisitors || 0,
+        totalCalculations: memoryCachedMetrics?.totalCalculations || 0,
+        timestamp: now,
+      };
+    }
 
     return res.json({ success: true, count: finalCount, source, timestamp: new Date().toISOString() });
   } catch (err: any) {
-    return res.json({ success: true, count: memoryCachedMetrics?.userCount || 87, source: "quota_fallback", timestamp: new Date().toISOString() });
+    return res.json({ success: true, count: memoryCachedMetrics?.userCount || 0, source: "unavailable", timestamp: new Date().toISOString() });
   }
 });
 
@@ -2459,10 +2460,10 @@ app.all(["/api/stats/platform-real-metrics", "/api/stats/real-metrics"], async (
       }
     } catch (e: any) {}
 
-    const finalUserCount = userCount > 0 ? userCount : (memoryCachedMetrics?.userCount || 87);
-    const finalPageViews = pageViews > 0 ? pageViews : (memoryCachedMetrics?.pageViews || 4758);
-    const finalUniqueVisitors = uniqueVisitors > 0 ? uniqueVisitors : (memoryCachedMetrics?.uniqueVisitors || 1908);
-    const finalCalculations = totalCalculations > 0 ? totalCalculations : (memoryCachedMetrics?.totalCalculations || 310);
+    const finalUserCount = userCount;
+    const finalPageViews = pageViews;
+    const finalUniqueVisitors = uniqueVisitors;
+    const finalCalculations = totalCalculations;
 
     memoryCachedMetrics = {
       userCount: finalUserCount,
@@ -2478,17 +2479,17 @@ app.all(["/api/stats/platform-real-metrics", "/api/stats/real-metrics"], async (
       pageViews: finalPageViews,
       uniqueVisitors: finalUniqueVisitors,
       totalCalculations: finalCalculations,
-      source: "firestore",
+      source: adb ? "firestore" : "unavailable",
       timestamp: new Date().toISOString()
     });
   } catch (err: any) {
     return res.json({
       success: true,
-      userCount: memoryCachedMetrics?.userCount || 87,
-      pageViews: memoryCachedMetrics?.pageViews || 4758,
-      uniqueVisitors: memoryCachedMetrics?.uniqueVisitors || 1908,
-      totalCalculations: memoryCachedMetrics?.totalCalculations || 310,
-      source: "quota_fallback",
+      userCount: memoryCachedMetrics?.userCount || 0,
+      pageViews: memoryCachedMetrics?.pageViews || 0,
+      uniqueVisitors: memoryCachedMetrics?.uniqueVisitors || 0,
+      totalCalculations: memoryCachedMetrics?.totalCalculations || 0,
+      source: "unavailable",
       timestamp: new Date().toISOString()
     });
   }

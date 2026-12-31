@@ -582,7 +582,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   const [allActivities, setAllActivities] = useState<UserActivity[]>([]);
   const [adminLogs, setAdminLogs] = useState<AdminNotification[]>([]);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
-  const [trafficStats, setTrafficStats]   = useState({ pageViews: 0, uniqueVisitors: 0, totalCalculations: 310 });
+  const [trafficStats, setTrafficStats]   = useState({ pageViews: 0, uniqueVisitors: 0, totalCalculations: 0 });
   const [isResettingTraffic, setIsResettingTraffic] = useState(false);
   const [isPurgingLogs, setIsPurgingLogs] = useState(false);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
@@ -1082,8 +1082,6 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       setAllActivities(logs);
       if (stats) setTrafficStats(stats);
       if (adminLogsResult) setAdminLogs(adminLogsResult);
-      // Also fetch tool users data in parallel
-      loadToolUsersData();
     } catch (e) {
       console.error("Analytics load error:", e);
     } finally {
@@ -1178,7 +1176,9 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     if (!isOpen || !admin.isLoggedIn) return;
     loadInitialData();
     loadUsers();
-    loadAnalyticsData();
+    // Quota optimization: fetch only the 15-min cached aggregated counters (~2 reads)
+    // instead of scanning 1,100+ activity/CBT/CGPA documents on every Admin Panel open.
+    getTrafficStats().then(stats => { if (stats) setTrafficStats(stats); }).catch(() => {});
     reloadKeySummaries();
 
     const handleUserRegistered = () => {
@@ -1191,9 +1191,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       if (activityDebounceTimer) return;
       activityDebounceTimer = setTimeout(() => {
         activityDebounceTimer = null;
-        loadAnalyticsData();
-        loadUsers();
-      }, 30000); // Debounce to at most once per 30 seconds
+        getTrafficStats().then(stats => { if (stats) setTrafficStats(stats); }).catch(() => {});
+      }, 60000); // Debounce lightweight counter refresh to at most once per minute
     };
     window.addEventListener('campusai_activity_logged', handleActivity);
     return () => {
@@ -2071,10 +2070,10 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const finalHelpful     = helpfulCount;
   const finalUnhelpful   = unhelpfulCount;
-  const helpfulRatio     = (finalHelpful + finalUnhelpful) > 0 ? Math.round((finalHelpful / (finalHelpful + finalUnhelpful)) * 100) : 100;
+  const helpfulRatio     = (finalHelpful + finalUnhelpful) > 0 ? Math.round((finalHelpful / (finalHelpful + finalUnhelpful)) * 100) : null;
   const finalAdmitted    = admittedCount;
   const finalNotAdmitted = notAdmittedCount;
-  const admissionRatio   = (finalAdmitted + finalNotAdmitted) > 0 ? Math.round((finalAdmitted / (finalAdmitted + finalNotAdmitted)) * 100) : 100;
+  const admissionRatio   = (finalAdmitted + finalNotAdmitted) > 0 ? Math.round((finalAdmitted / (finalAdmitted + finalNotAdmitted)) * 100) : null;
   const activeTodayCount = uniqueActiveToday.size;
   const grandCalculations = trafficStats.totalCalculations || 0;
   const effectiveGuestCalculations = guestCalculations;
@@ -2520,7 +2519,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                         <Star size={14} className="text-amber-400 fill-amber-400" />
                       </div>
                       <div className="text-2xl sm:text-3xl font-black text-white font-mono tracking-tight">
-                        {helpfulRatio}%
+                        {helpfulRatio !== null ? `${helpfulRatio}%` : '—'}
                       </div>
                       <p className="text-[10px] text-amber-400/90 mt-1 font-semibold truncate">
                         {finalHelpful} helpful · {finalUnhelpful} feedback
@@ -2534,7 +2533,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                         <GraduationCap size={14} className="text-purple-400" />
                       </div>
                       <div className="text-2xl sm:text-3xl font-black text-white font-mono tracking-tight">
-                        {admissionRatio}%
+                        {admissionRatio !== null ? `${admissionRatio}%` : '—'}
                       </div>
                       <p className="text-[10px] text-purple-400/90 mt-1 font-semibold truncate">
                         {finalAdmitted} admitted candidates
@@ -3067,7 +3066,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                       <h4 className="text-[10px] font-mono font-black text-gray-550 dark:text-slate-300 uppercase tracking-widest flex items-center gap-1.5"><span>👍</span> Accuracy Index</h4>
                       <div className="flex items-end justify-between">
                         <div>
-                          <p className="text-3xl font-black text-emerald-600 dark:text-emerald-400">{helpfulRatio}%</p>
+                          <p className="text-3xl font-black text-emerald-600 dark:text-emerald-400">{helpfulRatio !== null ? `${helpfulRatio}%` : '—'}</p>
                           <p className="text-[8px] text-gray-500 uppercase tracking-widest mt-1">Accuracy acceptance ratio</p>
                         </div>
                         <div className="text-right text-[10px] font-bold text-gray-600 dark:text-slate-300 space-y-0.5">
