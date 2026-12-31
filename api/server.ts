@@ -2130,7 +2130,33 @@ app.post(["/api/proxy-firestore", "/api/fstore-query"], async (req: any, res: an
             skippedNonPublic++;
             return;
           }
-          visibleDocs.push(raw);
+          const primaryImage = typeof raw.image === 'string' ? raw.image.trim() : '';
+          const sanitizedRaw = Array.isArray(raw.images)
+            ? {
+                ...raw,
+                images: raw.images.filter(
+                  (img: any) =>
+                    typeof img === 'string' &&
+                    img.trim() &&
+                    img.trim() !== primaryImage &&
+                    !(primaryImage && img.startsWith('data:'))
+                ),
+              }
+            : raw;
+          if (!primaryImage && Array.isArray(raw.images)) {
+            const firstImg = raw.images.find((img: any) => typeof img === 'string' && img.trim());
+            if (firstImg) {
+              sanitizedRaw.image = firstImg.trim();
+              sanitizedRaw.images = raw.images.filter(
+                (img: any) =>
+                  typeof img === 'string' &&
+                  img.trim() &&
+                  img.trim() !== firstImg.trim() &&
+                  !img.startsWith('data:')
+              );
+            }
+          }
+          visibleDocs.push(sanitizedRaw);
         });
       };
 

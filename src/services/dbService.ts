@@ -583,6 +583,19 @@ const sliceCloudNewsResults = (
   return startIndex > 0 ? categoryFiltered.slice(startIndex) : categoryFiltered;
 };
 
+const stripOversizedCacheImages = (item: NewsItem): NewsItem => {
+  const isDataUri = (val: unknown) => typeof val === 'string' && val.startsWith('data:');
+  const cleanImage = isDataUri(item.image) ? '' : item.image;
+  const cleanImages = Array.isArray(item.images)
+    ? item.images.filter((img): img is string => typeof img === 'string' && !isDataUri(img))
+    : item.images;
+  return {
+    ...item,
+    image: cleanImage,
+    ...(Array.isArray(cleanImages) ? { images: cleanImages.slice(0, 1) } : {}),
+  };
+};
+
 const mergeWithLocalAndBookmarks = (cloudNews: NewsItem[]): NewsItem[] => {
   const localPublished = getPublishedNews();
   const bookmarkedArticles = Object.values(readBookmarkedArticles()).map(item => normalizeNewsRecord(item));
@@ -590,7 +603,7 @@ const mergeWithLocalAndBookmarks = (cloudNews: NewsItem[]): NewsItem[] => {
     !localPublished.some((l: any) =>
       l.id === c.id ||
       (l.slug && c.slug && c.slug.toLowerCase() === l.slug.toLowerCase()) ||
-      (l.title && c.title && c.title.trim().toLowerCase() === c.title.trim().toLowerCase())
+      (l.title && c.title && l.title.trim().toLowerCase() === c.title.trim().toLowerCase())
     )
   );
   return [...localPublished, ...bookmarkedArticles, ...filteredCloudNews];
@@ -603,7 +616,9 @@ const persistPublicNewsCache = (mergedNews: NewsItem[], now: number) => {
       includeUnpublished: false,
       includeJunk: false,
       now,
-    }).slice(0, 30);
+    })
+      .slice(0, 30)
+      .map(stripOversizedCacheImages);
     localStorage.setItem('campusai_cached_news', JSON.stringify(publicCache));
   } catch {}
 };

@@ -1187,6 +1187,86 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     return base.sort((a, b) => sortNewsBySyncAndDate(a, b));
   }, [newsList, filter, bookmarks, searchQuery, user?.role]);
 
+  // ── Admin toggle for Breaking / Lead Story / Important / Ticker ────────────
+  const handleToggleEditorialFlag = useCallback(async (
+    item: NewsItem,
+    flag: 'isPinned' | 'isBreaking' | 'isImportant' | 'isTicker'
+  ) => {
+    if (!isUserAdmin) return;
+    const nextVal = !Boolean((item as any)[flag]);
+    setNewsList(prev => prev.map(n => (n.id === item.id ? { ...n, [flag]: nextVal } : n)));
+    try {
+      await updateNewsItem(item.id, { [flag]: nextVal } as Partial<NewsItem>);
+      window.dispatchEvent(new Event('campusai_news_updated'));
+      const label =
+        flag === 'isPinned' ? (nextVal ? 'Pinned as Front Page Lead Story' : 'Unpinned from Lead Story') :
+        flag === 'isBreaking' ? (nextVal ? 'Added to Breaking News Strip' : 'Removed from Breaking News Strip') :
+        flag === 'isTicker' ? (nextVal ? 'Added to Top Scrolling Ticker' : 'Removed from Top Scrolling Ticker') :
+        (nextVal ? 'Marked as Top Headline' : 'Removed from Top Headlines');
+      showSyncToast(label);
+    } catch (err) {
+      console.error('Failed to update editorial flag:', err);
+      setNewsList(prev => prev.map(n => (n.id === item.id ? { ...n, [flag]: !nextVal } : n)));
+      showSyncToast('Could not save placement change. Please retry.');
+    }
+  }, [isUserAdmin, showSyncToast]);
+
+  // ── Full news page layout state (must run before any early return) ─────────
+  const isFrontPageMode =
+    !isLocalLoading &&
+    filter === 'All' &&
+    !searchQuery.trim() &&
+    filteredNews.length > 0;
+
+  const frontPageLayout = useMemo(() => {
+    if (isMiniPreview || !isFrontPageMode) return null;
+    const pool = filteredNews;
+    // Respect admin placement overrides first, then newest chronological story
+    const lead = pool.find(n => n.isPinned) || pool.find(n => n.isImportant) || pool[0] || null;
+    const topCandidates = pool.filter(n => n.id !== lead?.id);
+    const prioritizedTop = [
+      ...topCandidates.filter(n => n.isImportant || n.isBreaking || n.isTicker),
+      ...topCandidates.filter(n => !n.isImportant && !n.isBreaking && !n.isTicker),
+    ];
+    const topSide = prioritizedTop.slice(0, 4);
+    const breakingItems = (() => {
+      const manual = pool.filter(n => n.isBreaking);
+      return manual.length > 0 ? manual.slice(0, 6) : pool.slice(0, 4);
+    })();
+    const usedIds = new Set<string>(
+      [lead, ...topSide].filter(Boolean).map(n => n!.id)
+    );
+
+    const sections: Array<{ category: string; lead: NewsItem; items: NewsItem[] }> = [];
+    for (const cat of VANGUARD_PRIORITY_SECTIONS) {
+      const catMatches = pool.filter(n => !usedIds.has(n.id) && matchesNewsCategory(n.category, cat));
+      if (catMatches.length >= 2) {
+        const secLead = catMatches[0];
+        const secItems = catMatches.slice(1, 5);
+        usedIds.add(secLead.id);
+        secItems.forEach(i => usedIds.add(i.id));
+        sections.push({ category: cat, lead: secLead, items: secItems });
+        if (sections.length >= 4) break;
+      }
+    }
+
+    const remaining = pool.filter(n => !usedIds.has(n.id));
+    const trending = [...pool]
+      .sort((a, b) => (getEffectiveArticleViews(b) * 2 + getHotIndexScore(b)) - (getEffectiveArticleViews(a) * 2 + getHotIndexScore(a)))
+      .slice(0, 6);
+    const latestWire = pool.slice(0, 8);
+
+    return { lead, topSide, breakingItems, sections, remaining, trending, latestWire };
+  }, [isMiniPreview, isFrontPageMode, filteredNews]);
+
+  const sidebarTrending = useMemo(() => {
+    if (isMiniPreview) return [];
+    if (frontPageLayout) return frontPageLayout.trending;
+    return [...filteredNews]
+      .sort((a, b) => (getEffectiveArticleViews(b) * 2 + getHotIndexScore(b)) - (getEffectiveArticleViews(a) * 2 + getHotIndexScore(a)))
+      .slice(0, 6);
+  }, [isMiniPreview, frontPageLayout, filteredNews]);
+
   // ── Mini preview mode ───────────────────────────────────────────────────────
 
   if (isMiniPreview) {
@@ -1277,85 +1357,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     );
   }
 
-  // ── Admin toggle for Breaking / Lead Story / Important / Ticker ────────────
-  const handleToggleEditorialFlag = useCallback(async (
-    item: NewsItem,
-    flag: 'isPinned' | 'isBreaking' | 'isImportant' | 'isTicker'
-  ) => {
-    if (!isUserAdmin) return;
-    const nextVal = !Boolean((item as any)[flag]);
-    setNewsList(prev => prev.map(n => (n.id === item.id ? { ...n, [flag]: nextVal } : n)));
-    try {
-      await updateNewsItem(item.id, { [flag]: nextVal } as Partial<NewsItem>);
-      window.dispatchEvent(new Event('campusai_news_updated'));
-      const label =
-        flag === 'isPinned' ? (nextVal ? 'Pinned as Front Page Lead Story' : 'Unpinned from Lead Story') :
-        flag === 'isBreaking' ? (nextVal ? 'Added to Breaking News Strip' : 'Removed from Breaking News Strip') :
-        flag === 'isTicker' ? (nextVal ? 'Added to Top Scrolling Ticker' : 'Removed from Top Scrolling Ticker') :
-        (nextVal ? 'Marked as Top Headline' : 'Removed from Top Headlines');
-      showSyncToast(label);
-    } catch (err) {
-      console.error('Failed to update editorial flag:', err);
-      setNewsList(prev => prev.map(n => (n.id === item.id ? { ...n, [flag]: !nextVal } : n)));
-      showSyncToast('Could not save placement change. Please retry.');
-    }
-  }, [isUserAdmin, showSyncToast]);
-
   // ── Full news page (Vanguard-style Nigerian Editorial News Portal) ─────────
-
-  const isFrontPageMode =
-    !isLocalLoading &&
-    filter === 'All' &&
-    !searchQuery.trim() &&
-    filteredNews.length > 0;
-
-  const frontPageLayout = useMemo(() => {
-    if (!isFrontPageMode) return null;
-    const pool = filteredNews;
-    // Respect admin placement overrides first, then newest chronological story
-    const lead = pool.find(n => n.isPinned) || pool.find(n => n.isImportant) || pool[0] || null;
-    const topCandidates = pool.filter(n => n.id !== lead?.id);
-    const prioritizedTop = [
-      ...topCandidates.filter(n => n.isImportant || n.isBreaking || n.isTicker),
-      ...topCandidates.filter(n => !n.isImportant && !n.isBreaking && !n.isTicker),
-    ];
-    const topSide = prioritizedTop.slice(0, 4);
-    const breakingItems = (() => {
-      const manual = pool.filter(n => n.isBreaking);
-      return manual.length > 0 ? manual.slice(0, 6) : pool.slice(0, 4);
-    })();
-    const usedIds = new Set<string>(
-      [lead, ...topSide].filter(Boolean).map(n => n!.id)
-    );
-
-    const sections: Array<{ category: string; lead: NewsItem; items: NewsItem[] }> = [];
-    for (const cat of VANGUARD_PRIORITY_SECTIONS) {
-      const catMatches = pool.filter(n => !usedIds.has(n.id) && matchesNewsCategory(n.category, cat));
-      if (catMatches.length >= 2) {
-        const secLead = catMatches[0];
-        const secItems = catMatches.slice(1, 5);
-        usedIds.add(secLead.id);
-        secItems.forEach(i => usedIds.add(i.id));
-        sections.push({ category: cat, lead: secLead, items: secItems });
-        if (sections.length >= 4) break;
-      }
-    }
-
-    const remaining = pool.filter(n => !usedIds.has(n.id));
-    const trending = [...pool]
-      .sort((a, b) => (getEffectiveArticleViews(b) * 2 + getHotIndexScore(b)) - (getEffectiveArticleViews(a) * 2 + getHotIndexScore(a)))
-      .slice(0, 6);
-    const latestWire = pool.slice(0, 8);
-
-    return { lead, topSide, breakingItems, sections, remaining, trending, latestWire };
-  }, [isFrontPageMode, filteredNews]);
-
-  const sidebarTrending = useMemo(() => {
-    if (frontPageLayout) return frontPageLayout.trending;
-    return [...filteredNews]
-      .sort((a, b) => (getEffectiveArticleViews(b) * 2 + getHotIndexScore(b)) - (getEffectiveArticleViews(a) * 2 + getHotIndexScore(a)))
-      .slice(0, 6);
-  }, [frontPageLayout, filteredNews]);
 
   return (
     <section id="news" className="py-6 md:py-8 relative z-10 news-grid">
