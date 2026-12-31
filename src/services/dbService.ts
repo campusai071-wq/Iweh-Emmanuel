@@ -733,8 +733,9 @@ export const getCloudNews = async (includeFuture: boolean = false, includeJunk: 
         orderByField: 'createdAt',
         orderDirection: 'desc',
         limitCount: proxyLimit,
+        ...(!isAdminFetch && !lastProxyCursor ? { publicFeed: true } : {}),
         ...(lastProxyCursor ? { startAfterValue: lastProxyCursor } : {}),
-      }, { timeout: 6000 });
+      }, { timeout: 10000 });
 
       if (res.data?.success && Array.isArray(res.data?.data)) {
         const batchDocs = res.data.data.map((item: any) =>
@@ -747,7 +748,7 @@ export const getCloudNews = async (includeFuture: boolean = false, includeJunk: 
           ok: true,
           docs: batchDocs,
           rawCount: batchDocs.length,
-          hasMore: batchDocs.length >= proxyLimit,
+          hasMore: typeof res.data.hasMore === 'boolean' ? res.data.hasMore : batchDocs.length >= proxyLimit,
         };
       }
     } catch (e: any) {

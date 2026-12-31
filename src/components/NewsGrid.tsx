@@ -365,6 +365,184 @@ const getRelevantCategories = (role?: string): UniversityCategory[] => {
   return [];
 };
 
+// ─── Editorial Sub-components (Vanguard-style Newspaper Layout) ──────────────
+
+const EditorialThumb: React.FC<{ news: NewsItem; className?: string; rounded?: string }> = ({
+  news,
+  className = 'w-24 h-20',
+  rounded = 'rounded-lg',
+}) => {
+  const [imgErr, setImgErr] = useState(false);
+  const src = useMemo(() => {
+    if (imgErr) return null;
+    if (news.image && typeof news.image === 'string' && news.image.trim()) return news.image.trim();
+    if (Array.isArray(news.images)) {
+      const valid = news.images.find(i => i && typeof i === 'string' && i.trim());
+      if (valid) return valid.trim();
+    }
+    return null;
+  }, [imgErr, news.image, news.images]);
+
+  return (
+    <div className={`${className} ${rounded} shrink-0 overflow-hidden bg-slate-900`}>
+      {src ? (
+        <img
+          src={src}
+          alt={news.title}
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          decoding="async"
+          onError={() => setImgErr(true)}
+          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+        />
+      ) : (
+        <UniversityAvatar category={news.category} title={news.title} />
+      )}
+    </div>
+  );
+};
+
+const EditorialLeadHeroCard: React.FC<{
+  news: NewsItem;
+  onRead: () => void;
+  isBookmarked: boolean;
+  onToggleBookmark: (id: string) => void;
+}> = ({ news, onRead, isBookmarked, onToggleBookmark }) => {
+  const [imgErr, setImgErr] = useState(false);
+  const viewsCount = getEffectiveArticleViews(news);
+  const src = useMemo(() => {
+    if (imgErr) return null;
+    if (news.image && typeof news.image === 'string' && news.image.trim()) return news.image.trim();
+    if (Array.isArray(news.images)) {
+      const valid = news.images.find(i => i && typeof i === 'string' && i.trim());
+      if (valid) return valid.trim();
+    }
+    return null;
+  }, [imgErr, news.image, news.images]);
+
+  return (
+    <article
+      onClick={onRead}
+      className="group relative h-full min-h-[320px] md:min-h-[430px] rounded-2xl overflow-hidden bg-slate-950 border border-gray-200 dark:border-slate-800 cursor-pointer flex flex-col justify-end shadow-lg"
+    >
+      <div className="absolute inset-0">
+        {src ? (
+          <img
+            src={src}
+            alt={news.title}
+            referrerPolicy="no-referrer"
+            loading="eager"
+            onError={() => setImgErr(true)}
+            className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-500"
+          />
+        ) : (
+          <UniversityAvatar category={news.category} title={news.title} />
+        )}
+        <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/55 to-black/15" />
+      </div>
+
+      <div className="relative z-10 p-5 md:p-7 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-block px-2.5 py-1 bg-red-600 text-white text-[10px] font-black uppercase tracking-widest rounded">
+            {news.category || 'TOP STORY'}
+          </span>
+          <button
+            type="button"
+            onClick={e => { e.stopPropagation(); onToggleBookmark(news.id); }}
+            className={`p-2 rounded-lg backdrop-blur-md border transition-colors cursor-pointer ${isBookmarked ? 'bg-amber-500 text-white border-amber-400' : 'bg-black/40 text-white border-white/20 hover:bg-black/70'}`}
+            aria-label="Bookmark article"
+          >
+            {isBookmarked ? <BookmarkCheck size={14} /> : <Bookmark size={14} />}
+          </button>
+        </div>
+
+        <h3 className="text-2xl md:text-3xl font-black text-white leading-tight tracking-tight group-hover:text-cyan-300 transition-colors line-clamp-3">
+          {news.title}
+        </h3>
+
+        {news.excerpt && (
+          <p className="text-xs md:text-sm text-slate-200 line-clamp-2 max-w-2xl leading-relaxed">
+            {news.excerpt}
+          </p>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold text-slate-300 pt-1">
+          <span className="inline-flex items-center gap-1">
+            <Clock size={12} className="text-red-400" /> {formatFallbackDate(news)}
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <Eye size={12} className="text-cyan-400" /> {viewsCount.toLocaleString()} views
+          </span>
+        </div>
+      </div>
+    </article>
+  );
+};
+
+const EditorialCompactRow: React.FC<{
+  news: NewsItem;
+  onRead: () => void;
+  showCategory?: boolean;
+}> = ({ news, onRead, showCategory = true }) => (
+  <article
+    onClick={onRead}
+    className="group flex gap-3 py-3 border-b border-gray-200/80 dark:border-slate-800/80 last:border-b-0 cursor-pointer items-start"
+  >
+    <EditorialThumb news={news} className="w-24 h-[72px]" rounded="rounded-md" />
+    <div className="flex-1 min-w-0 space-y-1">
+      {showCategory && news.category && (
+        <span className="text-[9px] font-black uppercase tracking-widest text-red-600 dark:text-red-400 block">
+          {news.category}
+        </span>
+      )}
+      <h4 className="text-sm font-extrabold text-gray-900 dark:text-white leading-snug line-clamp-2 group-hover:text-red-600 dark:group-hover:text-cyan-400 transition-colors">
+        {news.title}
+      </h4>
+      <div className="flex items-center gap-2 text-[10px] font-semibold text-gray-500 dark:text-slate-400">
+        <span>{formatFallbackDate(news)}</span>
+        <span>•</span>
+        <span>{getEffectiveArticleViews(news).toLocaleString()} views</span>
+      </div>
+    </div>
+  </article>
+);
+
+const EditorialSectionHeader: React.FC<{
+  title: string;
+  accentClass?: string;
+  onViewAll?: () => void;
+}> = ({ title, accentClass = 'border-red-600', onViewAll }) => (
+  <div className={`flex items-center justify-between border-b-2 ${accentClass} pb-2 mb-4`}>
+    <h3 className="text-sm md:text-base font-black uppercase tracking-wider text-gray-900 dark:text-white flex items-center gap-2">
+      <span className="inline-block w-2 h-4 bg-red-600 rounded-[2px]" />
+      {title}
+    </h3>
+    {onViewAll && (
+      <button
+        type="button"
+        onClick={onViewAll}
+        className="text-[10px] font-black uppercase tracking-widest text-red-600 dark:text-cyan-400 hover:underline flex items-center gap-1 cursor-pointer"
+      >
+        More <ArrowRight size={11} />
+      </button>
+    )}
+  </div>
+);
+
+const VANGUARD_PRIORITY_SECTIONS: string[] = [
+  'JAMB',
+  'Admission',
+  'Federal',
+  'State',
+  'WAEC / NECO',
+  'Scholarships',
+  'University Update',
+  'Polytechnic',
+  'NYSC',
+  'Jobs',
+  'National',
+];
+
 // ─── Main Component ───────────────────────────────────────────────────────────
 
 interface NewsGridProps {
@@ -1019,171 +1197,216 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     );
   }
 
-  // ── Full news page ──────────────────────────────────────────────────────────
+  // ── Full news page (Vanguard-style Nigerian Editorial News Portal) ─────────
+
+  const isFrontPageMode =
+    !isLocalLoading &&
+    filter === 'All' &&
+    !searchQuery.trim() &&
+    filteredNews.length > 0;
+
+  const frontPageLayout = useMemo(() => {
+    if (!isFrontPageMode) return null;
+    const pool = filteredNews;
+    const lead = pool[0] || null;
+    const topSide = pool.slice(1, 5);
+    const usedIds = new Set<string>(
+      [lead, ...topSide].filter(Boolean).map(n => n!.id)
+    );
+
+    const sections: Array<{ category: string; lead: NewsItem; items: NewsItem[] }> = [];
+    for (const cat of VANGUARD_PRIORITY_SECTIONS) {
+      const catMatches = pool.filter(n => !usedIds.has(n.id) && matchesNewsCategory(n.category, cat));
+      if (catMatches.length >= 2) {
+        const secLead = catMatches[0];
+        const secItems = catMatches.slice(1, 5);
+        usedIds.add(secLead.id);
+        secItems.forEach(i => usedIds.add(i.id));
+        sections.push({ category: cat, lead: secLead, items: secItems });
+        if (sections.length >= 4) break;
+      }
+    }
+
+    const remaining = pool.filter(n => !usedIds.has(n.id));
+    const trending = [...pool]
+      .sort((a, b) => (getEffectiveArticleViews(b) * 2 + getHotIndexScore(b)) - (getEffectiveArticleViews(a) * 2 + getHotIndexScore(a)))
+      .slice(0, 6);
+    const latestWire = pool.slice(0, 8);
+
+    return { lead, topSide, sections, remaining, trending, latestWire };
+  }, [isFrontPageMode, filteredNews]);
+
+  const sidebarTrending = useMemo(() => {
+    if (frontPageLayout) return frontPageLayout.trending;
+    return [...filteredNews]
+      .sort((a, b) => (getEffectiveArticleViews(b) * 2 + getHotIndexScore(b)) - (getEffectiveArticleViews(a) * 2 + getHotIndexScore(a)))
+      .slice(0, 6);
+  }, [frontPageLayout, filteredNews]);
 
   return (
-    <section id="news" className="py-12 relative z-10 news-grid">
-      {/* Header */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between mb-12 gap-8">
-        <div className="space-y-4 max-w-xl">
-          <h2 className="text-4xl md:text-5xl font-black text-gray-900 dark:text-white tracking-tighter leading-tight">
-            Campus Updates & Admission News <br />
-            <span className="text-cyan-400 font-black tracking-tight">(2026 Cycle)</span>
-          </h2>
-
-          <div className="flex flex-col gap-2.5">
-            <div className="inline-flex items-center gap-2.5 px-5 py-2 bg-black/10 dark:bg-black/40 border border-gray-100 dark:border-white/10 rounded-full w-fit shadow-sm">
-              <Box size={16} className="text-cyan-400" />
-              <span className="text-sm font-black dark:text-white uppercase tracking-widest">
+    <section id="news" className="py-6 md:py-8 relative z-10 news-grid">
+      {/* ── Newspaper Masthead ── */}
+      <div className="border-b-4 border-gray-900 dark:border-white pb-5 mb-4">
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-[10px] font-black uppercase tracking-widest">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-red-600 text-white rounded">
+                <span className={`w-1.5 h-1.5 rounded-full bg-white ${isLoading ? 'animate-ping' : ''}`} />
+                LIVE NEWSROOM
+              </span>
+              <span className="text-gray-600 dark:text-slate-300 flex items-center gap-1">
+                <Calendar size={11} className="text-red-600 dark:text-red-400" />
+                {getNigerianDateDisplay()}
+              </span>
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-gray-100 dark:bg-slate-800 text-gray-800 dark:text-slate-200 rounded">
+                <Box size={11} className="text-cyan-500" />
                 {archiveError && totalArchivedCount === 0
                   ? 'ARCHIVE UNAVAILABLE'
                   : `${totalArchivedCount} ARCHIVED`}
               </span>
-            </div>
-
-            <div className="inline-flex items-center gap-2 px-4 py-1.5 bg-emerald-500/5 border border-emerald-500/10 rounded-full w-fit">
-              <div className={`w-1.5 h-1.5 rounded-full bg-emerald-500 ${isLoading ? 'animate-ping' : ''}`} />
-              <span className="text-[9px] font-black uppercase text-emerald-600 dark:text-emerald-500/80 tracking-widest">
-                CLOUD ARCHIVE ACTIVE {lastAutoSyncTime && `• SYNCED ${lastAutoSyncTime.toUpperCase()}`}
-              </span>
-            </div>
-
-            <div className="inline-flex items-center gap-2 px-4 py-1.5 bg-cyan-500/10 border border-cyan-500/20 rounded-full w-fit">
-              <Calendar size={11} className="text-cyan-500" />
-              <span className="text-[9px] font-black uppercase text-cyan-600 dark:text-cyan-400 tracking-widest">
-                TODAY IS {getNigerianDateDisplay()}
-              </span>
-            </div>
-
-            {notifPermission !== 'granted' ? (
-              <button onClick={requestFeedPermission} className="inline-flex items-center gap-2 px-4 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/20 rounded-full w-fit text-[9px] font-black uppercase tracking-widest transition-all active:scale-95">
-                <RefreshCw size={10} className="animate-spin" style={{ animationDuration: '4s' }} />
-                Enable Browser Push Alerts
-              </button>
-            ) : (
-              <div className="inline-flex items-center gap-2 px-4 py-1.5 bg-blue-500/10 border border-blue-500/20 rounded-full w-fit text-[9px] font-black uppercase text-blue-600 dark:text-blue-400 tracking-widest">
-                <ShieldCheck size={10} /> OS Push Alerts Active
-              </div>
-            )}
-
-            {isUserAdmin && (
-              <button 
-                  onClick={() => handleSyncLiveNews(false)} 
-                  disabled={isLoading}
-                  className="inline-flex items-center gap-2 px-4 py-1.5 bg-purple-500/10 hover:bg-purple-500/20 text-purple-600 dark:text-purple-400 border border-purple-500/20 rounded-full w-fit text-[9px] font-black uppercase tracking-widest transition-all active:scale-95"
-              >
-                <RefreshCw size={10} className={isLoading ? "animate-spin" : ""} />
-                {isLoading ? "Syncing..." : "Sync Live News"}
-              </button>
-            )}
-
-            {usagePercent > 70 && (
-              <div className="inline-flex items-center gap-2 px-4 py-1.5 bg-orange-500/5 border border-orange-500/10 rounded-full w-fit">
-                <Activity size={10} className="text-orange-500" />
-                <span className="text-[9px] font-black uppercase text-orange-600 tracking-widest">
-                  Signal Capacity: {100 - Math.round(usagePercent)}% Remaining
+              {lastAutoSyncTime && (
+                <span className="text-emerald-600 dark:text-emerald-400 hidden sm:inline">
+                  • Synced {lastAutoSyncTime}
                 </span>
-              </div>
-            )}
+              )}
+            </div>
+
+            <h2 className="text-3xl md:text-5xl font-black text-gray-900 dark:text-white tracking-tight leading-none">
+              CampusAI <span className="text-red-600 dark:text-red-500">News</span>
+            </h2>
+            <p className="text-xs md:text-sm font-bold text-gray-600 dark:text-slate-300">
+              Verified Nigerian Education, JAMB, Post-UTME, Admissions, Scholarships &amp; Campus Dispatches.
+            </p>
           </div>
 
-          <p className="text-gray-500 dark:text-slate-300 font-bold text-lg mt-6">
-            Investigative reports for the Nigerian scholar journey.
-          </p>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
+            <div className="relative w-full sm:w-72">
+              <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" size={15} />
+              <input
+                type="text"
+                placeholder="Search headlines, schools, JAMB..."
+                value={searchQuery}
+                onChange={e => { setSearchQuery(e.target.value); setSmartSearchResult(null); }}
+                className="w-full pl-10 pr-20 py-2.5 bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-700 rounded-lg text-xs font-bold outline-none focus:border-red-600 dark:focus:border-cyan-400 transition-colors"
+              />
+              {searchQuery.trim() && (
+                <button
+                  onClick={handleSmartSearchOnline}
+                  disabled={isSmartSearching}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 text-[8px] font-black text-blue-600 dark:text-cyan-400 uppercase tracking-widest hover:underline bg-white/95 dark:bg-slate-900 py-1 px-1.5 rounded border border-gray-200 dark:border-slate-700"
+                  title="Launch dynamic AI Fact-check Online"
+                >
+                  <Sparkles size={9} className={isSmartSearching ? "animate-spin" : "animate-pulse"} />
+                  {isSmartSearching ? 'Checking' : 'Fact Check'}
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {notifPermission !== 'granted' && (
+                <button
+                  onClick={requestFeedPermission}
+                  className="px-3 py-2.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30 rounded-lg text-[9px] font-black uppercase tracking-wider whitespace-nowrap cursor-pointer"
+                >
+                  Enable Alerts
+                </button>
+              )}
+              {isUserAdmin && (
+                <button
+                  onClick={() => handleSyncLiveNews(false)}
+                  disabled={isLoading}
+                  className="inline-flex items-center gap-1.5 px-3 py-2.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-[9px] font-black uppercase tracking-wider whitespace-nowrap cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw size={11} className={isLoading ? "animate-spin" : ""} />
+                  {isLoading ? "Syncing..." : "Sync News"}
+                </button>
+              )}
+            </div>
+          </div>
         </div>
+      </div>
 
-        {/* Search + filter bar */}
-        <div className="flex flex-col sm:flex-row items-center gap-4 w-full xl:w-auto">
-          <div className="relative w-full sm:w-64">
-            <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" size={16} />
-            <input
-              type="text"
-              placeholder="Search news..."
-              value={searchQuery}
-              onChange={e => { setSearchQuery(e.target.value); setSmartSearchResult(null); }}
-              className="w-full pl-10 pr-16 py-3.5 bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl text-xs font-bold outline-none focus:border-blue-500 transition-all shadow-sm"
-            />
-            {searchQuery.trim() && (
+      {/* ── Newspaper Category Navigation Strip ── */}
+      <nav
+        aria-label="News Categories"
+        className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-gray-200 dark:border-slate-800 pb-0 mb-5"
+      >
+        <button
+          onClick={() => setFilter('Hot' as any)}
+          className={`flex items-center gap-1 px-3 py-2.5 text-[10px] font-black uppercase tracking-wider whitespace-nowrap border-b-2 transition-colors cursor-pointer ${filter === 'Hot' ? 'border-red-600 text-red-600 dark:text-red-400' : 'border-transparent text-gray-600 dark:text-slate-300 hover:text-red-600'}`}
+        >
+          <Flame size={11} /> Hot
+        </button>
+        <button
+          onClick={() => setFilter('Latest' as any)}
+          className={`flex items-center gap-1 px-3 py-2.5 text-[10px] font-black uppercase tracking-wider whitespace-nowrap border-b-2 transition-colors cursor-pointer ${filter === 'Latest' ? 'border-cyan-500 text-cyan-600 dark:text-cyan-400' : 'border-transparent text-gray-600 dark:text-slate-300 hover:text-cyan-500'}`}
+        >
+          <Timer size={11} /> Latest
+        </button>
+        <span className="w-px h-4 bg-gray-300 dark:bg-slate-700 mx-1 shrink-0" />
+        {['All', ...NEWS_CATEGORIES, 'Bookmarks'].map(cat => {
+          const isActive =
+            filter === cat ||
+            (filter !== 'All' && filter !== 'Bookmarks' && filter !== 'Hot' && filter !== 'Latest' && cat !== 'All' && cat !== 'Bookmarks' && matchesNewsCategory(filter, cat));
+          return (
+            <button
+              key={cat}
+              onClick={() => {
+                setFilter(cat as any);
+                if (cat === 'All' || cat === 'Bookmarks') {
+                  navigate('/news');
+                } else {
+                  navigate(`/news/${getNewsCategorySlug(cat)}`);
+                }
+              }}
+              className={`px-3 py-2.5 text-[10px] font-black uppercase tracking-wider whitespace-nowrap border-b-2 transition-colors cursor-pointer ${
+                isActive
+                  ? 'border-red-600 text-red-600 dark:text-cyan-400 dark:border-cyan-400'
+                  : 'border-transparent text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
+              }`}
+            >
+              {cat}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* ── Breaking News Headlines Wire ── */}
+      {isFrontPageMode && filteredNews.length > 0 && (
+        <div className="mb-6 flex items-center gap-3 bg-gray-100 dark:bg-slate-900/80 border border-gray-200 dark:border-slate-800 rounded-lg px-3 py-2 overflow-x-auto no-scrollbar">
+          <span className="shrink-0 px-2 py-0.5 bg-red-600 text-white text-[9px] font-black uppercase tracking-widest rounded">
+            Breaking
+          </span>
+          <div className="flex items-center gap-4 text-xs font-bold whitespace-nowrap">
+            {filteredNews.slice(0, 4).map(item => (
               <button
-                onClick={handleSmartSearchOnline}
-                disabled={isSmartSearching}
-                className="absolute right-3.5 top-1/2 -translate-y-1/2 flex items-center gap-1 text-[8px] font-black text-blue-600 dark:text-cyan-400 uppercase tracking-widest hover:underline bg-white/90 dark:bg-gray-800/90 py-1 px-1.5 rounded-lg border border-gray-100 dark:border-gray-700"
-                title="Launch dynamic AI Fact-check Online"
+                key={`brk-${item.id}`}
+                type="button"
+                onClick={() => onReadArticle(item)}
+                className="text-gray-800 dark:text-slate-200 hover:text-red-600 dark:hover:text-cyan-400 transition-colors cursor-pointer"
               >
-                <Sparkles size={9} className={isSmartSearching ? "animate-spin" : "animate-pulse"} style={{ animationDuration: isSmartSearching ? '1.5s' : '3s' }} />
-                {isSmartSearching ? 'Checking' : 'Fact Check'}
-              </button>
-            )}
-          </div>
-
-          <div className="flex bg-white dark:bg-gray-800 p-1 rounded-2xl shadow-sm border border-gray-100 dark:border-gray-700 overflow-x-auto no-scrollbar w-full sm:max-w-md">
-            <button onClick={() => setFilter('Hot' as any)} className={`flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all whitespace-nowrap ${filter === 'Hot' ? 'bg-orange-500 text-white shadow-lg shadow-orange-500/20' : 'text-gray-500 hover:text-orange-500'}`}>
-              <Flame size={11} /> Hot
-            </button>
-            <button onClick={() => setFilter('Latest' as any)} className={`flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all whitespace-nowrap ${filter === 'Latest' ? 'bg-cyan-500 text-white shadow-lg shadow-cyan-500/20' : 'text-gray-500 hover:text-cyan-500'}`}>
-              <Timer size={11} /> Latest
-            </button>
-            <div className="w-px bg-gray-100 dark:bg-gray-700 mx-1 my-1.5 shrink-0" />
-            {['All', ...NEWS_CATEGORIES, 'Bookmarks'].map(cat => (
-              <button 
-                key={cat} 
-                onClick={() => {
-                  setFilter(cat as any);
-                  if (cat === 'All' || cat === 'Bookmarks') {
-                    navigate('/news');
-                  } else {
-                    navigate(`/news/${getNewsCategorySlug(cat)}`);
-                  }
-                }} 
-                className={`px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all whitespace-nowrap cursor-pointer ${
-                  filter === cat || (filter !== 'All' && filter !== 'Bookmarks' && filter !== 'Hot' && filter !== 'Latest' && cat !== 'All' && cat !== 'Bookmarks' && matchesNewsCategory(filter, cat))
-                    ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/20'
-                    : 'text-gray-500 hover:text-blue-600'
-                }`}
-              >
-                {cat}
+                {item.title}
               </button>
             ))}
           </div>
         </div>
-      </div>
-
-      <div className="mb-10">
-        <AdUnit type="leaderboard" placement="native" />
-      </div>
-
-      {/* Active filter badge */}
-      {(filter === 'Hot' || filter === 'Latest') && (
-        <div className={`mb-6 inline-flex items-center gap-2 px-4 py-2 rounded-full text-[10px] font-black uppercase tracking-widest ${filter === 'Hot' ? 'bg-orange-500/10 text-orange-500 border border-orange-500/20' : 'bg-cyan-500/10 text-cyan-500 border border-cyan-500/20'}`}>
-          {filter === 'Hot' ? <Flame size={12} /> : <Timer size={12} />}
-          {filter === 'Hot' ? 'Showing trending & high-interest reports' : 'Showing most recent reports first'}
-        </div>
       )}
 
-      {/* Toast Feedback */}
+      {/* Toast & Sync error */}
       {syncToast && (
-        <div className="mb-6 p-4 bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 rounded-2xl text-xs font-bold flex items-center justify-between shadow-md">
+        <div className="mb-5 p-3.5 bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 rounded-xl text-xs font-bold flex items-center justify-between">
           <span>{syncToast}</span>
-          <button onClick={() => setSyncToast(null)} className="text-emerald-500 hover:text-emerald-700 ml-3 text-sm cursor-pointer">✕</button>
+          <button onClick={() => setSyncToast(null)} className="ml-3 cursor-pointer">✕</button>
         </div>
       )}
 
-      {/* Sync error */}
       {syncError && (
-        <div className="mb-8 p-4 bg-amber-500/10 dark:bg-amber-950/20 border border-amber-500/30 text-amber-700 dark:text-amber-400 rounded-3xl text-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 font-bold leading-relaxed shadow-lg">
-          <div className="space-y-1">
-            <p className="flex items-center gap-2">⚠️ {syncError}</p>
-            <p className="text-[10px] text-gray-500 dark:text-slate-300 uppercase tracking-widest leading-normal">
-              Displaying fully detailed offline news archives. Core calculation logic stays 100% functional.
-            </p>
-          </div>
+        <div className="mb-6 p-4 bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400 rounded-xl text-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 font-bold">
+          <span>⚠️ {syncError}</span>
           {isUserAdmin && (
             <button
-              onClick={() => {
-                setSyncError(null);
-                handleSyncLiveNews(false);
-              }}
-              className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-2xl text-[9px] font-black uppercase tracking-widest transition-all cursor-pointer whitespace-nowrap shadow-sm active:scale-95"
+              onClick={() => { setSyncError(null); handleSyncLiveNews(false); }}
+              className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-[9px] font-black uppercase tracking-widest cursor-pointer"
             >
               Retry Sync
             </button>
@@ -1191,51 +1414,246 @@ const NewsGrid: React.FC<NewsGridProps> = ({
         </div>
       )}
 
-      {/* Cards grid */}
+      {/* ── Main Content Loading Skeleton ── */}
       {isLocalLoading ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 md:gap-8">
-          {[...Array(8)].map((_, i) => (
-            <div key={i} className="animate-pulse bg-white dark:bg-gray-900 border border-gray-150 dark:border-gray-800 rounded-[32px] p-6 h-96 flex flex-col justify-between shadow-xs">
-              <div className="space-y-4">
-                <div className="h-4 bg-gray-200 dark:bg-gray-800 rounded-full w-1/3" />
-                <div className="h-8 bg-gray-200 dark:bg-gray-800 rounded-2xl w-full" />
-                <div className="space-y-2">
-                  <div className="h-3 bg-gray-200 dark:bg-gray-800 rounded-full w-full" />
-                  <div className="h-3 bg-gray-200 dark:bg-gray-800 rounded-full w-5/6" />
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-7 h-[380px] rounded-2xl bg-gray-200 dark:bg-slate-800 animate-pulse" />
+          <div className="lg:col-span-5 space-y-4">
+            {[1, 2, 3, 4].map(i => (
+              <div key={i} className="h-20 rounded-lg bg-gray-200 dark:bg-slate-800 animate-pulse" />
+            ))}
+          </div>
+        </div>
+      ) : frontPageLayout ? (
+        <div className="space-y-10">
+          {/* ── Top Stories Hero (Vanguard 2-Column Front Page) ── */}
+          <div className={`grid grid-cols-1 ${frontPageLayout.topSide.length > 0 ? 'lg:grid-cols-12' : ''} gap-6`}>
+            {frontPageLayout.lead && (
+              <div className={frontPageLayout.topSide.length > 0 ? 'lg:col-span-7' : ''}>
+                <EditorialLeadHeroCard
+                  news={frontPageLayout.lead}
+                  onRead={() => onReadArticle(frontPageLayout.lead!)}
+                  isBookmarked={bookmarks.includes(frontPageLayout.lead.id)}
+                  onToggleBookmark={toggleBookmark}
+                />
+              </div>
+            )}
+            {frontPageLayout.topSide.length > 0 && (
+              <div className="lg:col-span-5 bg-white dark:bg-slate-900/50 border border-gray-200 dark:border-slate-800 rounded-2xl px-4 py-3 flex flex-col justify-between">
+                <EditorialSectionHeader title="Top Headlines" accentClass="border-red-600" />
+                <div className="divide-y divide-gray-200/80 dark:divide-slate-800/80 flex-1">
+                  {frontPageLayout.topSide.map(item => (
+                    <EditorialCompactRow
+                      key={`top-${item.id}`}
+                      news={item}
+                      onRead={() => onReadArticle(item)}
+                    />
+                  ))}
                 </div>
               </div>
-              <div className="h-10 bg-gray-200 dark:bg-gray-800 rounded-xl w-full mt-4" />
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 md:gap-8">
-          {filteredNews.slice(0, visibleCount).map((news, index) => {
-            const rel = getRelevantCategories(user?.role);
-            return (
-              <React.Fragment key={`${news.id}-${index}`}>
-                <NewsCard
-                  news={news}
-                  onRead={() => onReadArticle(news)}
-                  onDiscuss={() => handleDiscussAi(news)}
-                  isBookmarked={bookmarks.includes(news.id)}
-                  isRelevant={rel.some(cat => matchesNewsCategory(news.category, cat))}
-                  onTagClick={tag => setSearchQuery(tag)}
-                  onToggleBookmark={toggleBookmark}
-                  isAdmin={isUserAdmin}
-                  onEdit={() => handleEditNews(news)}
-                  onDelete={() => handleDeleteNews(news)}
-                />
-                {index > 0 && index % 8 === 0 && (
-                  <div className="col-span-1 sm:col-span-2 lg:col-span-3 xl:col-span-4 py-4">
-                    <AdUnit type="leaderboard" placement="native" />
+            )}
+          </div>
+
+          <AdUnit type="leaderboard" placement="native" />
+
+          {/* ── Main Editorial Body (8 cols) + Sticky Right Sidebar (4 cols) ── */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            <div className="lg:col-span-8 space-y-10">
+              {/* Category Newspaper Desks */}
+              {frontPageLayout.sections.map(sec => (
+                <section key={`sec-${sec.category}`} aria-label={sec.category}>
+                  <EditorialSectionHeader
+                    title={sec.category}
+                    accentClass="border-red-600"
+                    onViewAll={() => {
+                      setFilter(sec.category as any);
+                      navigate(`/news/${getNewsCategorySlug(sec.category)}`);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                  />
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
+                    <div
+                      onClick={() => onReadArticle(sec.lead)}
+                      className="md:col-span-6 group cursor-pointer space-y-2.5"
+                    >
+                      <EditorialThumb news={sec.lead} className="w-full h-48 md:h-56" rounded="rounded-xl" />
+                      <h4 className="text-lg font-black text-gray-900 dark:text-white leading-snug group-hover:text-red-600 dark:group-hover:text-cyan-400 transition-colors">
+                        {sec.lead.title}
+                      </h4>
+                      {sec.lead.excerpt && (
+                        <p className="text-xs text-gray-600 dark:text-slate-300 line-clamp-2 leading-relaxed">
+                          {sec.lead.excerpt}
+                        </p>
+                      )}
+                      <div className="text-[10px] font-bold text-gray-500 dark:text-slate-400">
+                        {formatFallbackDate(sec.lead)} • {getEffectiveArticleViews(sec.lead).toLocaleString()} views
+                      </div>
+                    </div>
+                    <div className="md:col-span-6">
+                      {sec.items.map(item => (
+                        <EditorialCompactRow
+                          key={`sec-item-${item.id}`}
+                          news={item}
+                          onRead={() => onReadArticle(item)}
+                          showCategory={false}
+                        />
+                      ))}
+                    </div>
                   </div>
-                )}
-              </React.Fragment>
-            );
-          })}
+                </section>
+              ))}
+
+              {/* More Stories Archive Stream */}
+              {frontPageLayout.remaining.length > 0 && (
+                <section aria-label="More Stories">
+                  <EditorialSectionHeader title="More Stories" accentClass="border-gray-900 dark:border-cyan-400" />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {frontPageLayout.remaining.slice(0, visibleCount).map((news, index) => {
+                      const rel = getRelevantCategories(user?.role);
+                      return (
+                        <React.Fragment key={`rem-${news.id}-${index}`}>
+                          <NewsCard
+                            news={news}
+                            onRead={() => onReadArticle(news)}
+                            onDiscuss={() => handleDiscussAi(news)}
+                            isBookmarked={bookmarks.includes(news.id)}
+                            isRelevant={rel.some(cat => matchesNewsCategory(news.category, cat))}
+                            onTagClick={tag => setSearchQuery(tag)}
+                            onToggleBookmark={toggleBookmark}
+                            isAdmin={isUserAdmin}
+                            onEdit={() => handleEditNews(news)}
+                            onDelete={() => handleDeleteNews(news)}
+                          />
+                          {index > 0 && index % 8 === 0 && (
+                            <div className="sm:col-span-2 py-2">
+                              <AdUnit type="leaderboard" placement="native" />
+                            </div>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+            </div>
+
+            {/* ── Sticky Right Sidebar (Vanguard Most Read + Wire + Ad + Tools) ── */}
+            <aside className="lg:col-span-4 space-y-6 lg:sticky lg:top-24">
+              {sidebarTrending.length > 0 && (
+                <div className="bg-white dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 rounded-2xl p-5">
+                  <EditorialSectionHeader title="Most Read" accentClass="border-red-600" />
+                  <ol className="divide-y divide-gray-200/80 dark:divide-slate-800/80">
+                    {sidebarTrending.map((item, idx) => (
+                      <li
+                        key={`trend-${item.id}`}
+                        onClick={() => onReadArticle(item)}
+                        className="group flex items-start gap-3 py-3 cursor-pointer"
+                      >
+                        <span className="text-2xl font-black text-red-600/80 dark:text-red-500/80 leading-none tabular-nums w-7 shrink-0">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <span className="text-[9px] font-black uppercase tracking-widest text-blue-600 dark:text-cyan-400">
+                            {item.category}
+                          </span>
+                          <p className="text-xs font-extrabold text-gray-900 dark:text-white leading-snug line-clamp-2 group-hover:text-red-600 dark:group-hover:text-cyan-400 transition-colors">
+                            {item.title}
+                          </p>
+                          <p className="text-[10px] font-semibold text-gray-500 dark:text-slate-400">
+                            {getEffectiveArticleViews(item).toLocaleString()} views
+                          </p>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
+
+              <AdUnit type="sidebar" placement="sidebar" />
+
+              <div className="bg-slate-950 text-white border border-slate-800 rounded-2xl p-5 space-y-3">
+                <h4 className="text-xs font-black uppercase tracking-widest text-cyan-400 flex items-center gap-1.5">
+                  <Zap size={13} /> Student Quick Tools
+                </h4>
+                <div className="grid grid-cols-1 gap-2 text-xs font-bold">
+                  <button type="button" onClick={() => navigate('/calculator')} className="w-full text-left px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-between cursor-pointer">
+                    <span>Aggregate Score Calculator</span> <ArrowRight size={13} className="text-cyan-400" />
+                  </button>
+                  <button type="button" onClick={() => navigate('/jamb-caps')} className="w-full text-left px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-between cursor-pointer">
+                    <span>Live JAMB CAPS Monitor</span> <ArrowRight size={13} className="text-cyan-400" />
+                  </button>
+                  <button type="button" onClick={() => navigate('/universities')} className="w-full text-left px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-between cursor-pointer">
+                    <span>Universities Cut-Off Directory</span> <ArrowRight size={13} className="text-cyan-400" />
+                  </button>
+                </div>
+              </div>
+            </aside>
+          </div>
         </div>
-      )}
+      ) : filteredNews.length > 0 ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          <div className="lg:col-span-8 space-y-6">
+            <EditorialSectionHeader
+              title={searchQuery.trim() ? `Search: "${searchQuery.trim()}"` : String(filter)}
+              accentClass={filter === 'Hot' ? 'border-orange-500' : 'border-red-600'}
+            />
+            <AdUnit type="leaderboard" placement="native" />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {filteredNews.slice(0, visibleCount).map((news, index) => {
+                const rel = getRelevantCategories(user?.role);
+                return (
+                  <React.Fragment key={`${news.id}-${index}`}>
+                    <NewsCard
+                      news={news}
+                      onRead={() => onReadArticle(news)}
+                      onDiscuss={() => handleDiscussAi(news)}
+                      isBookmarked={bookmarks.includes(news.id)}
+                      isRelevant={rel.some(cat => matchesNewsCategory(news.category, cat))}
+                      onTagClick={tag => setSearchQuery(tag)}
+                      onToggleBookmark={toggleBookmark}
+                      isAdmin={isUserAdmin}
+                      onEdit={() => handleEditNews(news)}
+                      onDelete={() => handleDeleteNews(news)}
+                    />
+                    {index > 0 && index % 8 === 0 && (
+                      <div className="sm:col-span-2 py-2">
+                        <AdUnit type="leaderboard" placement="native" />
+                      </div>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          </div>
+
+          <aside className="lg:col-span-4 space-y-6 lg:sticky lg:top-24">
+            {sidebarTrending.length > 0 && (
+              <div className="bg-white dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 rounded-2xl p-5">
+                <EditorialSectionHeader title="Most Read" accentClass="border-red-600" />
+                <ol className="divide-y divide-gray-200/80 dark:divide-slate-800/80">
+                  {sidebarTrending.map((item, idx) => (
+                    <li
+                      key={`st-${item.id}`}
+                      onClick={() => onReadArticle(item)}
+                      className="group flex items-start gap-3 py-3 cursor-pointer"
+                    >
+                      <span className="text-2xl font-black text-red-600/80 leading-none tabular-nums w-7 shrink-0">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-extrabold text-gray-900 dark:text-white leading-snug line-clamp-2 group-hover:text-red-600 dark:group-hover:text-cyan-400 transition-colors">
+                          {item.title}
+                        </p>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+            <AdUnit type="sidebar" placement="sidebar" />
+          </aside>
+        </div>
+      ) : null}
 
       {/* Empty / searching states */}
       <AnimatePresence>

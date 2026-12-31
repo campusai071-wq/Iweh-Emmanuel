@@ -2038,23 +2038,166 @@ app.post("/api/indexnow", requireAdminAuth as any, async (req: any, res: any) =>
 // your service account could see, not just `news`.
 const READABLE_COLLECTIONS = new Set(["news"]);
 
+// Bounded, cached public news feed to keep Firestore reads tiny while guaranteeing
+// a full Vanguard-style front page even when drafts/conflicts/missing-createdAt
+// docs sit at the top of the collection.
+const PUBLIC_NEWS_SERVER_CACHE_TTL_MS = 10 * 60 * 1000;
+let cachedPublicNewsBatch: {
+  data: any[];
+  hasMore: boolean;
+  timestamp: number;
+  rawScanned: number;
+  visibleCount: number;
+  skippedConflicts: number;
+  skippedNonPublic: number;
+} | null = null;
+
+function invalidatePublicNewsServerCache() {
+  cachedPublicNewsBatch = null;
+}
+
 app.post(["/api/proxy-firestore", "/api/fstore-query"], async (req: any, res: any) => {
   try {
     if (!isAllowedOrigin(req)) {
       return res.status(403).json({ success: false, error: "Origin not allowed" });
     }
 
-    const { collectionName, orderByField, orderDirection, limitCount, whereField, whereOperator, whereValue, startAfterValue } = req.body;
+    const {
+      collectionName,
+      orderByField,
+      orderDirection,
+      limitCount,
+      whereField,
+      whereOperator,
+      whereValue,
+      startAfterValue,
+      publicFeed,
+    } = req.body || {};
 
     if (!READABLE_COLLECTIONS.has(collectionName)) {
       return res.status(400).json({ success: false, error: "Collection not allowed via public proxy" });
     }
 
-    console.log(`[Proxy] Fetching collection: ${collectionName}, Order: ${orderByField}, Limit: ${limitCount}, Filter: ${whereField} ${whereOperator} ${whereValue}, StartAfter: ${startAfterValue}`);
+    console.log(`[Proxy] Fetching collection: ${collectionName}, Order: ${orderByField}, Limit: ${limitCount}, PublicFeed: ${Boolean(publicFeed)}, StartAfter: ${startAfterValue}`);
 
     const maxLimit = 100;
     const safeLimit = Math.min(Math.max(1, Number(limitCount) || 30), maxLimit);
     const adb = getAdminDb();
+
+    // Fast path for public front-page news feed: cached 10m + auto-skips drafts/conflicts
+    if (publicFeed === true && collectionName === "news" && !whereField && !startAfterValue && adb) {
+      const now = Date.now();
+      if (cachedPublicNewsBatch && (now - cachedPublicNewsBatch.timestamp < PUBLIC_NEWS_SERVER_CACHE_TTL_MS)) {
+        return res.json({
+          success: true,
+          data: cachedPublicNewsBatch.data,
+          hasMore: cachedPublicNewsBatch.hasMore,
+          cached: true,
+          meta: {
+            rawScanned: cachedPublicNewsBatch.rawScanned,
+            visibleCount: cachedPublicNewsBatch.visibleCount,
+            skippedConflicts: cachedPublicNewsBatch.skippedConflicts,
+            skippedNonPublic: cachedPublicNewsBatch.skippedNonPublic,
+          },
+        });
+      }
+
+      const newsCol = adb.collection("news");
+      const seenIds = new Set<string>();
+      const visibleDocs: any[] = [];
+      let rawScanned = 0;
+      let skippedConflicts = 0;
+      let skippedNonPublic = 0;
+      let hasMore = true;
+      let lastOrderedSnap: any = null;
+      let orderedExhausted = false;
+      const MIN_VISIBLE_TARGET = 40;
+      const BATCH_SIZE = 100;
+      const MAX_BATCHES = 5; // Cap server cold-fill at 500 reads max, shared across all users for 10 min
+
+      const collectFromSnap = (snap: any) => {
+        snap.forEach((doc: any) => {
+          if (seenIds.has(doc.id)) return;
+          seenIds.add(doc.id);
+          rawScanned++;
+          const raw = { id: doc.id, ...doc.data() };
+          const normalized = normalizeNewsRecord(raw, { fallbackId: doc.id, defaultIsLive: true });
+          if (hasNewsStatusConflict(normalized)) {
+            skippedConflicts++;
+            return;
+          }
+          if (!isNewsArticlePubliclyVisible(normalized, { now })) {
+            skippedNonPublic++;
+            return;
+          }
+          visibleDocs.push(raw);
+        });
+      };
+
+      for (let i = 0; i < MAX_BATCHES; i++) {
+        let snap: any;
+        if (!orderedExhausted) {
+          let q: any = newsCol.orderBy("createdAt", "desc");
+          if (lastOrderedSnap) q = q.startAfter(lastOrderedSnap);
+          snap = await q.limit(BATCH_SIZE).get();
+          const docs = snap?.docs || [];
+          collectFromSnap(snap);
+          if (docs.length > 0) {
+            lastOrderedSnap = docs[docs.length - 1];
+          }
+          if (docs.length < BATCH_SIZE) {
+            orderedExhausted = true;
+            hasMore = false;
+          }
+        } else {
+          break;
+        }
+        if (visibleDocs.length >= MIN_VISIBLE_TARGET || !hasMore) break;
+      }
+
+      // If ordered createdAt results came up short (e.g. legacy docs missing createdAt),
+      // run one bounded unordered fallback scan so legacy live articles still appear.
+      if (visibleDocs.length < MIN_VISIBLE_TARGET) {
+        try {
+          const fbSnap = await newsCol.limit(200).get();
+          collectFromSnap(fbSnap);
+          if ((fbSnap?.docs?.length || 0) >= 200) {
+            hasMore = true;
+          }
+        } catch (fbErr: any) {
+          console.warn("[Proxy] Legacy unordered news fallback note:", fbErr?.message || fbErr);
+        }
+      }
+
+      console.log(
+        `[Proxy] PublicFeed news: rawScanned=${rawScanned}, visible=${visibleDocs.length}, skippedConflicts=${skippedConflicts}, skippedNonPublic=${skippedNonPublic}, hasMore=${hasMore}`
+      );
+
+      if (visibleDocs.length > 0) {
+        cachedPublicNewsBatch = {
+          data: visibleDocs,
+          hasMore,
+          timestamp: now,
+          rawScanned,
+          visibleCount: visibleDocs.length,
+          skippedConflicts,
+          skippedNonPublic,
+        };
+      }
+
+      return res.json({
+        success: true,
+        data: visibleDocs,
+        hasMore,
+        meta: {
+          rawScanned,
+          visibleCount: visibleDocs.length,
+          skippedConflicts,
+          skippedNonPublic,
+        },
+      });
+    }
+
     let data: any[] = [];
 
     if (adb) {
@@ -2112,7 +2255,7 @@ app.post(["/api/proxy-firestore", "/api/fstore-query"], async (req: any, res: an
       });
     }
 
-    res.json({ success: true, data });
+    res.json({ success: true, data, hasMore: data.length >= safeLimit });
   } catch (err: any) {
     console.error(`[Proxy] Error: ${err.message}`);
     res.status(500).json({ success: false, error: err.message });
@@ -4003,6 +4146,7 @@ export async function handleAdminNewsAction(req: any, res: any) {
       const previousStatus = existingSnap.exists ? classifyNewsWorkflowBucket(existingData) : "missing";
       clearSeoCache(existingData.slug || id);
       clearSeoCache(id);
+      invalidatePublicNewsServerCache();
       clearArticleImageCache(existingData.slug || id);
       clearArticleImageCache(id);
       await targetRef.delete();
@@ -4022,6 +4166,7 @@ export async function handleAdminNewsAction(req: any, res: any) {
 
     if (action === "purge") {
       clearSeoCache();
+      invalidatePublicNewsServerCache();
       clearArticleImageCache();
       const snapshot = await newsCollection.limit(500).get();
       const batch = adb.batch();
@@ -4145,6 +4290,7 @@ export async function handleAdminNewsAction(req: any, res: any) {
       }
 
       clearSeoCache(slug);
+      invalidatePublicNewsServerCache();
       clearArticleImageCache(slug);
       const todayStr = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "Africa/Lagos" });
       const parsedIncomingDate = normalizeNewsDate(cleanNews.date ?? cleanNews.publishDate ?? cleanNews.publishedAt);
@@ -4438,6 +4584,7 @@ export async function handleAdminNewsAction(req: any, res: any) {
 
       await targetRef.set(patch, { merge: true });
       clearSeoCache(existingData.slug || targetRef.id);
+      invalidatePublicNewsServerCache();
       clearArticleImageCache(existingData.slug || targetRef.id);
       await writeNewsAuditLog(adb, {
         articleId: targetRef.id,
@@ -4511,6 +4658,7 @@ export async function handleAdminNewsAction(req: any, res: any) {
 
       await targetRef.set(patch, { merge: true });
       clearSeoCache(existingData.slug || targetRef.id);
+      invalidatePublicNewsServerCache();
       clearArticleImageCache(existingData.slug || targetRef.id);
       await writeNewsAuditLog(adb, {
         articleId: targetRef.id,
