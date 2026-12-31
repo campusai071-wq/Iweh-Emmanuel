@@ -118,33 +118,33 @@ const HeroSection: React.FC<HeroSectionProps> = ({
       
       {/* Hero Content */}
       <div className="container mx-auto px-4 md:px-8 relative z-10">
-        <div className="grid md:grid-cols-2 gap-12 items-center">
-          <div className="text-left">
-            <p className="mb-4 text-xs font-semibold tracking-wider text-emerald-400 uppercase">
+        <div className="grid md:grid-cols-2 gap-8 md:gap-12 items-center min-w-0">
+          <div className="text-left min-w-0">
+            <p className="mb-4 text-xs font-semibold tracking-wider text-emerald-400 uppercase break-words">
               {badgeText}
             </p>
-            <h1 className="text-4xl md:text-6xl font-black mb-6 tracking-tighter leading-[1.1] text-white">
+            <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-black mb-6 tracking-tighter leading-[1.1] text-white break-words">
               {title || (
                 <>2027 Admission <span className="text-emerald-400">Prep</span> &amp; <br/>2026 <span className="text-cyan-400">Intelligence</span> Hub</>
               )}
             </h1>
-            <p className="text-base md:text-xl text-gray-400 mb-10 leading-relaxed max-w-xl">
+            <p className="text-sm sm:text-base md:text-xl text-gray-400 mb-8 md:mb-10 leading-relaxed max-w-xl">
               {subtitle || "Prepare for the 2027 JAMB UTME cycle with verified 2026 institutional intelligence. Practice live CBT exams with step-by-step AI solutions, calculate Post-UTME aggregates, and track your university CGPA."}
             </p>
             
             {/* Action Buttons Row */}
             <div className="flex flex-col sm:flex-row flex-wrap justify-start items-stretch sm:items-center gap-3.5 relative z-30">
               {/* PRIMARY HERO CTA: Calculate Your Aggregate */}
-              <div className="relative inline-block text-left" ref={dropdownRef}>
-                <div className="flex rounded-2xl shadow-xl shadow-blue-600/30 overflow-hidden bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 transition-all border border-blue-400/30">
+              <div className="relative w-full sm:w-auto inline-block text-left" ref={dropdownRef}>
+                <div className="flex w-full sm:w-auto rounded-2xl shadow-xl shadow-blue-600/30 overflow-hidden bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 transition-all border border-blue-400/30">
                   <motion.button 
                     whileTap={{ scale: 0.98 }}
                     onClick={() => handleSelectTool('/calculator')}
-                    className="text-white font-black py-4 pl-7 pr-3 text-sm uppercase tracking-wider cursor-pointer flex items-center gap-2.5"
+                    className="flex-1 sm:flex-none justify-center text-white font-black py-3.5 sm:py-4 pl-4 sm:pl-7 pr-3 text-xs sm:text-sm uppercase tracking-wider cursor-pointer flex items-center gap-2 min-w-0"
                     aria-label="Calculate Your Aggregate"
                   >
-                    <Calculator size={18} className="text-cyan-200" />
-                    <span>Calculate Your Aggregate</span>
+                    <Calculator size={18} className="text-cyan-200 shrink-0" />
+                    <span className="truncate">Calculate Your Aggregate</span>
                   </motion.button>
                   <motion.button
                     whileTap={{ scale: 0.95 }}

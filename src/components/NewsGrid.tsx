@@ -89,7 +89,11 @@ const getHotIndexScore = (item: NewsItem): number => {
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
 
-export const UniversityAvatar: React.FC<{ category: string; title?: string }> = ({ category, title }) => {
+export const UniversityAvatar: React.FC<{
+  category: string;
+  title?: string;
+  variant?: 'full' | 'background' | 'compact';
+}> = ({ category, title, variant = 'full' }) => {
   const gradient: Record<string, string> = {
     Federal:             'from-blue-900 via-indigo-950 to-slate-950 text-blue-200 border-blue-500/30',
     State:               'from-emerald-900 via-teal-950 to-slate-950 text-emerald-200 border-emerald-500/30',
@@ -108,6 +112,43 @@ export const UniversityAvatar: React.FC<{ category: string; title?: string }> = 
   };
 
   const bgStyle = gradient[category || 'Update'] || gradient['Update'];
+
+  // Background-only cover (used behind hero cards that render their own badge, headline & metadata)
+  if (variant === 'background') {
+    return (
+      <div
+        aria-hidden="true"
+        className={`relative w-full h-full bg-gradient-to-br ${bgStyle} overflow-hidden select-none`}
+      >
+        <div className="absolute -right-8 -top-8 w-56 h-56 rounded-full bg-white/5 blur-3xl pointer-events-none" />
+        <div className="absolute -right-6 -bottom-6 opacity-10 pointer-events-none transform -rotate-12">
+          <Newspaper size={220} />
+        </div>
+        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-white/5 pointer-events-none" />
+      </div>
+    );
+  }
+
+  // Compact icon cover (used for small thumbnails and section leads beside their own headline)
+  if (variant === 'compact') {
+    return (
+      <div
+        aria-hidden="true"
+        className={`relative w-full h-full bg-gradient-to-br ${bgStyle} flex flex-col items-center justify-center p-3 overflow-hidden select-none`}
+      >
+        <div className="absolute -right-4 -bottom-4 opacity-15 pointer-events-none transform -rotate-12">
+          <Newspaper size={88} />
+        </div>
+        <div className="absolute inset-0 bg-gradient-to-t from-black/40 via-transparent to-white/5 pointer-events-none" />
+        <div className="relative z-10 flex flex-col items-center gap-1.5 text-center">
+          <Newspaper size={22} className="text-white/80 drop-shadow" />
+          <span className="px-2 py-0.5 rounded-full bg-black/40 border border-white/15 text-[7px] font-black uppercase tracking-widest text-white/90 max-w-full truncate">
+            {category || 'UPDATE'}
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={`relative w-full h-full bg-gradient-to-br ${bgStyle} flex flex-col justify-between p-5 overflow-hidden select-none border-b border-white/10`}>
@@ -222,7 +263,7 @@ export const NewsCard: React.FC<{
               className="w-full h-full object-cover" 
             />
           ) : (
-            <UniversityAvatar category={news.category} title={news.title} />
+            <UniversityAvatar category={news.category} variant="compact" />
           )}
         </div>
 
@@ -396,7 +437,7 @@ const EditorialThumb: React.FC<{ news: NewsItem; className?: string; rounded?: s
           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
         />
       ) : (
-        <UniversityAvatar category={news.category} title={news.title} />
+        <UniversityAvatar category={news.category} variant="compact" />
       )}
     </div>
   );
@@ -426,9 +467,9 @@ const EditorialLeadHeroCard: React.FC<{
   return (
     <article
       onClick={onRead}
-      className="group relative h-full min-h-[320px] md:min-h-[430px] rounded-2xl overflow-hidden bg-slate-950 border border-gray-200 dark:border-slate-800 cursor-pointer flex flex-col justify-end shadow-lg"
+      className="group relative w-full min-w-0 h-full min-h-[280px] sm:min-h-[340px] md:min-h-[420px] rounded-2xl overflow-hidden bg-slate-950 border border-gray-200 dark:border-slate-800 cursor-pointer flex flex-col justify-end shadow-lg"
     >
-      <div className="absolute inset-0">
+      <div className="absolute inset-0 pointer-events-none">
         {src ? (
           <img
             src={src}
@@ -439,14 +480,14 @@ const EditorialLeadHeroCard: React.FC<{
             className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-500"
           />
         ) : (
-          <UniversityAvatar category={news.category} title={news.title} />
+          <UniversityAvatar category={news.category} variant="background" />
         )}
         <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/55 to-black/15" />
       </div>
 
-      <div className="relative z-10 p-5 md:p-7 space-y-3">
+      <div className="relative z-10 w-full min-w-0 p-4 sm:p-5 md:p-7 space-y-2.5 sm:space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-1.5 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
             <span className="inline-block px-2.5 py-1 bg-red-600 text-white text-[10px] font-black uppercase tracking-widest rounded">
               {news.category || 'TOP STORY'}
             </span>
@@ -461,7 +502,7 @@ const EditorialLeadHeroCard: React.FC<{
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
             {isAdmin && (
               <>
                 <button
@@ -502,22 +543,22 @@ const EditorialLeadHeroCard: React.FC<{
           </div>
         </div>
 
-        <h3 className="text-2xl md:text-3xl font-black text-white leading-tight tracking-tight group-hover:text-cyan-300 transition-colors line-clamp-3">
+        <h3 className="text-xl sm:text-2xl md:text-3xl font-black text-white leading-tight tracking-tight group-hover:text-cyan-300 transition-colors line-clamp-3 break-words">
           {news.title}
         </h3>
 
         {news.excerpt && (
-          <p className="text-xs md:text-sm text-slate-200 line-clamp-2 max-w-2xl leading-relaxed">
+          <p className="text-xs md:text-sm text-slate-200 line-clamp-2 max-w-2xl leading-relaxed break-words">
             {news.excerpt}
           </p>
         )}
 
-        <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold text-slate-300 pt-1">
-          <span className="inline-flex items-center gap-1">
-            <Clock size={12} className="text-red-400" /> {formatFallbackDate(news)}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-bold text-slate-300 pt-1">
+          <span className="inline-flex items-center gap-1 whitespace-nowrap">
+            <Clock size={12} className="text-red-400 shrink-0" /> {formatFallbackDate(news)}
           </span>
-          <span className="inline-flex items-center gap-1">
-            <Eye size={12} className="text-cyan-400" /> {viewsCount.toLocaleString()} views
+          <span className="inline-flex items-center gap-1 whitespace-nowrap">
+            <Eye size={12} className="text-cyan-400 shrink-0" /> {viewsCount.toLocaleString()} views
           </span>
         </div>
       </div>
@@ -1366,9 +1407,9 @@ const NewsGrid: React.FC<NewsGridProps> = ({
   // ── Full news page (Vanguard-style Nigerian Editorial News Portal) ─────────
 
   return (
-    <section id="news" className="py-6 md:py-8 relative z-10 news-grid">
+    <section id="news" className="w-full max-w-full min-w-0 overflow-x-clip py-6 md:py-8 relative z-10 news-grid">
       {/* ── Newspaper Masthead ── */}
-      <div className="border-b-4 border-gray-900 dark:border-white pb-5 mb-4">
+      <div className="border-b-4 border-gray-900 dark:border-white pb-5 mb-4 w-full min-w-0">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-2 text-[10px] font-black uppercase tracking-widest">
@@ -1401,8 +1442,8 @@ const NewsGrid: React.FC<NewsGridProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
-            <div className="relative w-full sm:w-72">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full lg:w-auto min-w-0">
+            <div className="relative w-full sm:flex-1 sm:min-w-0 sm:max-w-xs lg:w-72">
               <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" size={15} />
               <input
                 type="text"
@@ -1449,63 +1490,79 @@ const NewsGrid: React.FC<NewsGridProps> = ({
       </div>
 
       {/* ── Newspaper Category Navigation Strip ── */}
-      <nav
-        aria-label="News Categories"
-        className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-gray-200 dark:border-slate-800 pb-0 mb-5"
-      >
-        <button
-          onClick={() => setFilter('Hot' as any)}
-          className={`flex items-center gap-1 px-3 py-2.5 text-[10px] font-black uppercase tracking-wider whitespace-nowrap border-b-2 transition-colors cursor-pointer ${filter === 'Hot' ? 'border-red-600 text-red-600 dark:text-red-400' : 'border-transparent text-gray-600 dark:text-slate-300 hover:text-red-600'}`}
+      <div className="relative w-full min-w-0 mb-5">
+        <nav
+          aria-label="News Categories"
+          className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-gray-200 dark:border-slate-800 pb-0 pr-8"
         >
-          <Flame size={11} /> Hot
-        </button>
-        <button
-          onClick={() => setFilter('Latest' as any)}
-          className={`flex items-center gap-1 px-3 py-2.5 text-[10px] font-black uppercase tracking-wider whitespace-nowrap border-b-2 transition-colors cursor-pointer ${filter === 'Latest' ? 'border-cyan-500 text-cyan-600 dark:text-cyan-400' : 'border-transparent text-gray-600 dark:text-slate-300 hover:text-cyan-500'}`}
-        >
-          <Timer size={11} /> Latest
-        </button>
-        <span className="w-px h-4 bg-gray-300 dark:bg-slate-700 mx-1 shrink-0" />
-        {['All', ...NEWS_CATEGORIES, 'Bookmarks'].map(cat => {
-          const isActive =
-            filter === cat ||
-            (filter !== 'All' && filter !== 'Bookmarks' && filter !== 'Hot' && filter !== 'Latest' && cat !== 'All' && cat !== 'Bookmarks' && matchesNewsCategory(filter, cat));
-          return (
-            <button
-              key={cat}
-              onClick={() => {
-                setFilter(cat as any);
-                if (cat === 'All' || cat === 'Bookmarks') {
-                  navigate('/news');
-                } else {
-                  navigate(`/news/${getNewsCategorySlug(cat)}`);
-                }
-              }}
-              className={`px-3 py-2.5 text-[10px] font-black uppercase tracking-wider whitespace-nowrap border-b-2 transition-colors cursor-pointer ${
-                isActive
-                  ? 'border-red-600 text-red-600 dark:text-cyan-400 dark:border-cyan-400'
-                  : 'border-transparent text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
-              }`}
-            >
-              {cat}
-            </button>
-          );
-        })}
-      </nav>
+          <button
+            onClick={() => setFilter('Hot' as any)}
+            className={`flex items-center gap-1 px-3 py-2.5 text-[10px] font-black uppercase tracking-wider whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${filter === 'Hot' ? 'border-red-600 text-red-600 dark:text-red-400' : 'border-transparent text-gray-600 dark:text-slate-300 hover:text-red-600'}`}
+          >
+            <Flame size={11} /> Hot
+          </button>
+          <button
+            onClick={() => setFilter('Latest' as any)}
+            className={`flex items-center gap-1 px-3 py-2.5 text-[10px] font-black uppercase tracking-wider whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${filter === 'Latest' ? 'border-cyan-500 text-cyan-600 dark:text-cyan-400' : 'border-transparent text-gray-600 dark:text-slate-300 hover:text-cyan-500'}`}
+          >
+            <Timer size={11} /> Latest
+          </button>
+          <span className="w-px h-4 bg-gray-300 dark:bg-slate-700 mx-1 shrink-0" />
+          {['All', ...NEWS_CATEGORIES, 'Bookmarks'].map(cat => {
+            const isActive =
+              filter === cat ||
+              (filter !== 'All' && filter !== 'Bookmarks' && filter !== 'Hot' && filter !== 'Latest' && cat !== 'All' && cat !== 'Bookmarks' && matchesNewsCategory(filter, cat));
+            return (
+              <button
+                key={cat}
+                onClick={() => {
+                  setFilter(cat as any);
+                  if (cat === 'All' || cat === 'Bookmarks') {
+                    navigate('/news');
+                  } else {
+                    navigate(`/news/${getNewsCategorySlug(cat)}`);
+                  }
+                }}
+                className={`px-3 py-2.5 text-[10px] font-black uppercase tracking-wider whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+                  isActive
+                    ? 'border-red-600 text-red-600 dark:text-cyan-400 dark:border-cyan-400'
+                    : 'border-transparent text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
+                }`}
+              >
+                {cat}
+              </button>
+            );
+          })}
+        </nav>
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute right-0 top-0 bottom-[1px] w-8 bg-gradient-to-l from-white dark:from-[#020617] to-transparent"
+        />
+      </div>
 
       {/* ── Breaking News Headlines Wire ── */}
       {isFrontPageMode && frontPageLayout && frontPageLayout.breakingItems.length > 0 && (
-        <div className="mb-6 flex items-center gap-3 bg-gray-100 dark:bg-slate-900/80 border border-gray-200 dark:border-slate-800 rounded-lg px-3 py-2 overflow-x-auto no-scrollbar">
+        <div className="mb-6 w-full max-w-full min-w-0 flex items-center gap-2.5 sm:gap-3 bg-gray-100 dark:bg-slate-900/80 border border-gray-200 dark:border-slate-800 rounded-lg px-3 py-2 overflow-hidden">
           <span className="shrink-0 px-2 py-0.5 bg-red-600 text-white text-[9px] font-black uppercase tracking-widest rounded">
             Breaking
           </span>
-          <div className="flex items-center gap-4 text-xs font-bold whitespace-nowrap flex-1">
+          <div
+            className={
+              frontPageLayout.breakingItems.length === 1
+                ? 'min-w-0 flex-1 text-xs font-bold'
+                : 'min-w-0 flex-1 flex items-center gap-4 text-xs font-bold overflow-x-auto no-scrollbar whitespace-nowrap'
+            }
+          >
             {frontPageLayout.breakingItems.map(item => (
               <button
                 key={`brk-${item.id}`}
                 type="button"
                 onClick={() => onReadArticle(item)}
-                className="text-gray-800 dark:text-slate-200 hover:text-red-600 dark:hover:text-cyan-400 transition-colors cursor-pointer"
+                className={
+                  frontPageLayout.breakingItems.length === 1
+                    ? 'block w-full min-w-0 text-left line-clamp-2 sm:truncate text-gray-800 dark:text-slate-200 hover:text-red-600 dark:hover:text-cyan-400 transition-colors cursor-pointer'
+                    : 'shrink-0 text-gray-800 dark:text-slate-200 hover:text-red-600 dark:hover:text-cyan-400 transition-colors cursor-pointer'
+                }
               >
                 {item.title}
               </button>
@@ -1557,11 +1614,11 @@ const NewsGrid: React.FC<NewsGridProps> = ({
           </div>
         </div>
       ) : frontPageLayout ? (
-        <div className="space-y-10">
+        <div className="space-y-10 w-full min-w-0">
           {/* ── Top Stories Hero (Vanguard 2-Column Front Page) ── */}
-          <div className={`grid grid-cols-1 ${frontPageLayout.topSide.length > 0 ? 'lg:grid-cols-12' : ''} gap-6`}>
+          <div className={`grid grid-cols-1 ${frontPageLayout.topSide.length > 0 ? 'lg:grid-cols-12' : ''} gap-6 min-w-0`}>
             {frontPageLayout.lead && (
-              <div className={frontPageLayout.topSide.length > 0 ? 'lg:col-span-7' : ''}>
+              <div className={`min-w-0 ${frontPageLayout.topSide.length > 0 ? 'lg:col-span-7' : ''}`}>
                 <EditorialLeadHeroCard
                   news={frontPageLayout.lead}
                   onRead={() => onReadArticle(frontPageLayout.lead!)}
@@ -1574,7 +1631,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
               </div>
             )}
             {frontPageLayout.topSide.length > 0 && (
-              <div className="lg:col-span-5 bg-white dark:bg-slate-900/50 border border-gray-200 dark:border-slate-800 rounded-2xl px-4 py-3 flex flex-col justify-between">
+              <div className="min-w-0 lg:col-span-5 bg-white dark:bg-slate-900/50 border border-gray-200 dark:border-slate-800 rounded-2xl px-4 py-3 flex flex-col justify-between">
                 <EditorialSectionHeader title="Top Headlines" accentClass="border-red-600" />
                 <div className="divide-y divide-gray-200/80 dark:divide-slate-800/80 flex-1">
                   {frontPageLayout.topSide.map(item => (
@@ -1595,8 +1652,8 @@ const NewsGrid: React.FC<NewsGridProps> = ({
           <AdUnit type="leaderboard" placement="native" />
 
           {/* ── Main Editorial Body (8 cols) + Sticky Right Sidebar (4 cols) ── */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-            <div className="lg:col-span-8 space-y-10">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start min-w-0">
+            <div className="min-w-0 lg:col-span-8 space-y-10">
               {/* Category Newspaper Desks */}
               {frontPageLayout.sections.map(sec => (
                 <section key={`sec-${sec.category}`} aria-label={sec.category}>
@@ -1612,7 +1669,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
                     <div
                       onClick={() => onReadArticle(sec.lead)}
-                      className="md:col-span-6 group cursor-pointer space-y-2.5"
+                      className="min-w-0 md:col-span-6 group cursor-pointer space-y-2.5"
                     >
                       <EditorialThumb news={sec.lead} className="w-full h-48 md:h-56" rounded="rounded-xl" />
                       <h4 className="text-lg font-black text-gray-900 dark:text-white leading-snug group-hover:text-red-600 dark:group-hover:text-cyan-400 transition-colors">
@@ -1627,7 +1684,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
                         {formatFallbackDate(sec.lead)} • {getEffectiveArticleViews(sec.lead).toLocaleString()} views
                       </div>
                     </div>
-                    <div className="md:col-span-6">
+                    <div className="min-w-0 md:col-span-6">
                       {sec.items.map(item => (
                         <EditorialCompactRow
                           key={`sec-item-${item.id}`}
@@ -1679,7 +1736,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
             </div>
 
             {/* ── Sticky Right Sidebar (Vanguard Most Read + Wire + Ad + Tools) ── */}
-            <aside className="lg:col-span-4 space-y-6 lg:sticky lg:top-24">
+            <aside className="min-w-0 lg:col-span-4 space-y-6 lg:sticky lg:top-[calc(var(--app-header-height,110px)+1rem)]">
               {sidebarTrending.length > 0 && (
                 <div className="bg-white dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 rounded-2xl p-5">
                   <EditorialSectionHeader title="Most Read" accentClass="border-red-600" />
@@ -1767,7 +1824,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
             </div>
           </div>
 
-          <aside className="lg:col-span-4 space-y-6 lg:sticky lg:top-24">
+          <aside className="min-w-0 lg:col-span-4 space-y-6 lg:sticky lg:top-[calc(var(--app-header-height,110px)+1rem)]">
             {sidebarTrending.length > 0 && (
               <div className="bg-white dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 rounded-2xl p-5">
                 <EditorialSectionHeader title="Most Read" accentClass="border-red-600" />

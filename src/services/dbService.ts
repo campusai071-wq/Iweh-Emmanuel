@@ -121,6 +121,7 @@ export interface GetNewsBySlugOptions {
   includeUnpublished?: boolean;
   includeFuture?: boolean;
   now?: number;
+  onStatus?: (status: 'found' | 'not_found' | 'error') => void;
 }
 
 export const getNewsItemBySlug = async (
@@ -197,12 +198,17 @@ export const getNewsItemBySlug = async (
 
       const res = await Promise.race([
         fetchCloud(),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500))
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000))
       ]);
 
       dbCheckedSuccessfully = true;
       if (res.found) {
-        return isAllowed(res.item) ? res.item : null;
+        if (isAllowed(res.item)) {
+          options.onStatus?.('found');
+          return res.item;
+        }
+        options.onStatus?.('not_found');
+        return null;
       }
     } catch (e) {
       dbCheckedSuccessfully = false;
@@ -211,6 +217,7 @@ export const getNewsItemBySlug = async (
 
   // If Firestore succeeded and found no matching document, return null (do not fabricate an article)
   if (dbCheckedSuccessfully) {
+    options.onStatus?.('not_found');
     return null;
   }
 
@@ -239,13 +246,19 @@ export const getNewsItemBySlug = async (
           );
           if (match) {
             const normalized = normalizeNewsRecord(match, { fallbackId: cleanSlug });
-            return isAllowed(normalized) ? normalized : null;
+            if (isAllowed(normalized)) {
+              options.onStatus?.('found');
+              return normalized;
+            }
+            options.onStatus?.('not_found');
+            return null;
           }
         }
       }
     } catch (e) {}
   }
 
+  options.onStatus?.('error');
   return null;
 };
 

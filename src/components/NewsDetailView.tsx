@@ -41,6 +41,7 @@ import { getAuthHeaders } from '../lib/authHeaders';
 interface NewsDetailViewProps {
   news?: NewsItem;
   resolvedNotFound?: boolean;
+  lookupError?: boolean;
   user: any;
   onClose: () => void;
   relatedNews: NewsItem[];
@@ -177,7 +178,7 @@ const XVideoEmbed: React.FC<{ tweetId: string; cleanHref: string }> = ({ tweetId
 };
 
 const NewsDetailView: React.FC<NewsDetailViewProps> = ({
-  news: initialNews, resolvedNotFound = false, user, onClose, relatedNews, onSelectRelated, onLoginRequest, isAdmin, isPreview = false
+  news: initialNews, resolvedNotFound = false, lookupError = false, user, onClose, relatedNews, onSelectRelated, onLoginRequest, isAdmin, isPreview = false
 }) => {
   const { slug }    = useParams();
   const location    = useLocation();
@@ -194,7 +195,8 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
   const [commentText, setCommentText]     = useState('');
   const [isSubmitting, setIsSubmitting]   = useState(false);
   const [isLoadingComments, setIsLoadingComments] = useState(true);
-  const [isLoadingNews, setIsLoadingNews] = useState(!initialNews && !location.state?.article && !resolvedNotFound);
+  const [isLoadingNews, setIsLoadingNews] = useState(!initialNews && !location.state?.article && !resolvedNotFound && !lookupError);
+  const [hasLookupError, setHasLookupError] = useState(Boolean(lookupError));
   const [isExpanding, setIsExpanding]     = useState(false);
   const [related, setRelated]             = useState<{ title: string; url: string }[]>([]);
   const [expansionError, setExpansionError] = useState<string | null>(null);
@@ -382,16 +384,20 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
   const loadNews = useCallback(async () => {
     if (!slug) return;
     setIsLoadingNews(true);
+    let lookupStatus: 'found' | 'not_found' | 'error' | null = null;
     try {
       const data = await getNewsItemBySlug(slug, {
         includeUnpublished: Boolean(isAdmin),
         includeFuture: Boolean(isAdmin),
+        onStatus: (status) => { lookupStatus = status; },
       });
       const normalized = data ? normalizeNewsRecord(data) : null;
       const visible = normalized && (isAdmin || isNewsArticlePubliclyVisible(normalized)) ? normalized : null;
       setNews(visible);
+      setHasLookupError(!visible && lookupStatus === 'error');
     } catch {
       setNews(null);
+      setHasLookupError(true);
     } finally {
       setIsLoadingNews(false);
     }
@@ -402,20 +408,28 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
 
     setIsLoadingNews(true);
     setRestoreError(null);
+    let lookupStatus: 'found' | 'not_found' | 'error' | null = null;
     try {
       const data = await getNewsItemBySlug(slug, {
         includeUnpublished: Boolean(isAdmin),
         includeFuture: Boolean(isAdmin),
+        onStatus: (status) => { lookupStatus = status; },
       });
       const normalized = data ? normalizeNewsRecord(data) : null;
       const visible = normalized && (isAdmin || isNewsArticlePubliclyVisible(normalized)) ? normalized : null;
       if (visible) {
         setNews(visible);
+        setHasLookupError(false);
+      } else if (lookupStatus === 'error') {
+        setHasLookupError(true);
+        setRestoreError("A connection error occurred while checking this article. Please try again.");
       } else {
+        setHasLookupError(false);
         setRestoreError("This article does not exist, has not been published yet, or has been archived.");
       }
     } catch (err: any) {
       console.error("Retry fetch error:", err);
+      setHasLookupError(true);
       setRestoreError("A connection error occurred while checking this article. Please try again.");
     } finally {
       setIsLoadingNews(false);
@@ -426,12 +440,19 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
     if (initialNews) {
       const normalized = normalizeNewsRecord(initialNews);
       setNews(isAdmin || isNewsArticlePubliclyVisible(normalized) ? normalized : null);
+      setHasLookupError(false);
       setIsLoadingNews(false);
     } else if (resolvedNotFound) {
       setNews(null);
+      setHasLookupError(false);
+      setIsLoadingNews(false);
+    } else if (lookupError) {
+      setNews(null);
+      setHasLookupError(true);
       setIsLoadingNews(false);
     } else if (slug) {
       setNews(null); // Clear state to show loader and reset related news
+      setHasLookupError(false);
       loadNews();
     } else {
       setIsLoadingNews(false);
@@ -445,7 +466,7 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
     return () => {
       window.removeEventListener('campusai_news_updated', handleNewsUpdated);
     };
-  }, [slug, loadNews, initialNews, resolvedNotFound, isAdmin]);
+  }, [slug, loadNews, initialNews, resolvedNotFound, lookupError, isAdmin]);
 
   // ── Load comments + bookmark state when article id is available ───────────
   const loadComments = useCallback(async (newsId: string) => {
@@ -652,20 +673,29 @@ const NewsDetailView: React.FC<NewsDetailViewProps> = ({
   }
 
   if (!news) {
+    const isTransientLookupError = hasLookupError && !resolvedNotFound;
     return (
       <div className="bg-white dark:bg-gray-950 text-gray-900 dark:text-gray-100 min-h-screen w-full flex flex-col items-center justify-center space-y-6 p-6">
-        <SEO
-          title="Article Not Found | CampusAI News"
-          description="The requested CampusAI news article could not be found or is no longer publicly available. Browse verified Nigerian admission news on CampusAI."
-          canonical={slug ? `/news/${slug.trim()}` : '/news'}
-          noindex={true}
-        />
+        {!isTransientLookupError && (
+          <SEO
+            title="Article Not Found | CampusAI News"
+            description="The requested CampusAI news article could not be found or is no longer publicly available. Browse verified Nigerian admission news on CampusAI."
+            canonical={slug ? `/news/${slug.trim()}` : '/news'}
+            noindex={true}
+          />
+        )}
         <div className="w-20 h-20 bg-gray-100 dark:bg-gray-900 rounded-[32px] flex items-center justify-center text-gray-400">
           <ShieldCheck size={40} />
         </div>
         <div className="text-center max-w-lg">
-          <h2 className="text-2xl font-black dark:text-white uppercase tracking-tight mb-2">Article Not Found</h2>
-          <p className="text-gray-500 dark:text-slate-300 font-bold">The requested report does not exist, has not been published yet, or has been archived.</p>
+          <h2 className="text-2xl font-black dark:text-white uppercase tracking-tight mb-2">
+            {isTransientLookupError ? 'Temporarily Unable to Load Article' : 'Article Not Found'}
+          </h2>
+          <p className="text-gray-500 dark:text-slate-300 font-bold">
+            {isTransientLookupError
+              ? 'We hit a temporary connection timeout while loading this report. Please retry in a moment.'
+              : 'The requested report does not exist, has not been published yet, or has been archived.'}
+          </p>
           {slug && <p className="text-[10px] text-gray-400 dark:text-gray-500 mt-2 uppercase font-black tracking-widest">Slug: {slug}</p>}
         </div>
 

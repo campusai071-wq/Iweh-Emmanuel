@@ -198,7 +198,7 @@ const CollapsibleSection: React.FC<CollapsibleCardProps> = ({
 }) => (
   <section
     id={id}
-    className="scroll-mt-[124px] bg-white/[0.03] border border-white/10 rounded-2xl overflow-hidden transition-colors"
+    className="scroll-mt-[calc(var(--app-header-height,110px)+58px)] bg-white/[0.03] border border-white/10 rounded-2xl overflow-hidden transition-colors"
   >
     <button
       type="button"
@@ -732,8 +732,8 @@ export const AdmissionReportView: React.FC<AdmissionReportViewProps> = ({
         </button>
       </div>
 
-      {/* Compact Sticky Horizontal Jump Bar (<= 44px height, clears Navbar safely) */}
-      <div className="sticky top-[70px] z-30 bg-gray-950/95 backdrop-blur-md border border-white/10 rounded-xl px-2 py-1.5 shadow-xl">
+      {/* Compact Sticky Horizontal Jump Bar (<= 44px height, clears dynamic Navbar height) */}
+      <div className="sticky top-[calc(var(--app-header-height,70px)+8px)] z-30 bg-gray-950/95 backdrop-blur-md border border-white/10 rounded-xl px-2 py-1.5 shadow-xl">
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {SECTION_TABS.map((tab, idx) => (
             <button

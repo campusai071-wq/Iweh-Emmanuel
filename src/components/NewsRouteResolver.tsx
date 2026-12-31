@@ -29,7 +29,7 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
   const { slug } = useParams<{ slug: string }>();
   const navigate = useNavigate();
   const [fetchedArticle, setFetchedArticle] = useState<NewsItem | null>(null);
-  const [resolvedSlugState, setResolvedSlugState] = useState<{ slug: string; found: boolean } | null>(null);
+  const [resolvedSlugState, setResolvedSlugState] = useState<{ slug: string; found: boolean; status: 'found' | 'not_found' | 'error' } | null>(null);
 
   const slugTrimmed = (slug || '').trim();
   const slugClean = slugTrimmed.toLowerCase();
@@ -62,9 +62,13 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
     setFetchedArticle(null);
     setResolvedSlugState(null);
 
+    let lookupStatus: 'found' | 'not_found' | 'error' | null = null;
     getNewsItemBySlug(slugTrimmed, {
       includeUnpublished: Boolean(isAuthorizedAdmin),
       includeFuture: Boolean(isAuthorizedAdmin),
+      onStatus: (status) => {
+        lookupStatus = status;
+      },
     })
       .then(art => {
         if (cancelled) return;
@@ -73,13 +77,18 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
           normalized && (isAuthorizedAdmin || isNewsArticlePubliclyVisible(normalized))
             ? normalized
             : null;
+        const finalStatus: 'found' | 'not_found' | 'error' = visibleArticle
+          ? 'found'
+          : lookupStatus === 'error'
+            ? 'error'
+            : 'not_found';
         setFetchedArticle(visibleArticle);
-        setResolvedSlugState({ slug: slugTrimmed, found: Boolean(visibleArticle) });
+        setResolvedSlugState({ slug: slugTrimmed, found: Boolean(visibleArticle), status: finalStatus });
       })
       .catch(() => {
         if (cancelled) return;
         setFetchedArticle(null);
-        setResolvedSlugState({ slug: slugTrimmed, found: false });
+        setResolvedSlugState({ slug: slugTrimmed, found: false, status: 'error' });
       });
 
     return () => {
@@ -89,7 +98,7 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
 
   if (!slugTrimmed) {
     return (
-      <div className="container mx-auto px-4 md:px-8 pt-4 sm:pt-6 md:pt-8 pb-20 min-h-screen">
+      <div className="container mx-auto w-full max-w-full overflow-x-clip px-4 md:px-8 pt-4 sm:pt-6 md:pt-8 pb-24 min-h-screen">
         <SEO 
           title="2026/2027 JAMB & Admission News Hub | CampusAI" 
           description="Stay updated with official 2027 UTME prep alerts, Post-UTME guidelines, and university screening schedules for the 2026/2027 Nigerian academic cycle."
@@ -103,7 +112,7 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
   // Check if `:slug` is a known category (e.g. /news/jamb, /news/federal, /news/waec, /news/admission, etc.)
   if (resolvedCategory) {
     return (
-      <div className="container mx-auto px-4 md:px-8 pt-4 sm:pt-6 md:pt-8 pb-20 min-h-screen">
+      <div className="container mx-auto w-full max-w-full overflow-x-clip px-4 md:px-8 pt-4 sm:pt-6 md:pt-8 pb-24 min-h-screen">
         <SEO 
           title={`${resolvedCategory.meta.title} | CampusAI.ng`} 
           description={resolvedCategory.meta.description}
@@ -136,7 +145,14 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
   }
 
   const isResolvingArticle = !currentNews && resolvedSlugState?.slug !== slugTrimmed;
-  const isConfirmedNotFound = !currentNews && resolvedSlugState?.slug === slugTrimmed && !resolvedSlugState.found;
+  const isConfirmedNotFound =
+    !currentNews &&
+    resolvedSlugState?.slug === slugTrimmed &&
+    resolvedSlugState.status === 'not_found';
+  const isLookupError =
+    !currentNews &&
+    resolvedSlugState?.slug === slugTrimmed &&
+    resolvedSlugState.status === 'error';
 
   // Otherwise, treat `:slug` as an individual article slug (e.g., /news/unilag-post-utme-2026)
   const filteredRelated = currentNews 
@@ -172,6 +188,7 @@ export const NewsRouteResolver: React.FC<NewsRouteResolverProps> = ({
           key={slugTrimmed}
           news={currentNews || undefined}
           resolvedNotFound={isConfirmedNotFound}
+          lookupError={isLookupError}
           user={user} 
           isAdmin={isAuthorizedAdmin}
           onClose={closeArticle} 

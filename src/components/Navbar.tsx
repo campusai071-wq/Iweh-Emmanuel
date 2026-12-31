@@ -52,7 +52,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
     // Dynamically calculate and publish actual rendered header height for flawless page content top offset
     const updateHeaderHeight = () => {
       if (navRef.current) {
-        const height = navRef.current.offsetHeight;
+        const height = Math.ceil(navRef.current.getBoundingClientRect().height);
         if (height > 0) {
           document.documentElement.style.setProperty('--app-header-height', `${height}px`);
         }
@@ -88,6 +88,24 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
   }, []);
+
+  // Re-measure header height whenever conditional banners/tickers mount or collapse across routes & scroll states
+  useEffect(() => {
+    const syncHeight = () => {
+      if (navRef.current) {
+        const height = Math.ceil(navRef.current.getBoundingClientRect().height);
+        if (height > 0) {
+          document.documentElement.style.setProperty('--app-header-height', `${height}px`);
+        }
+      }
+    };
+    const raf = requestAnimationFrame(syncHeight);
+    const t = window.setTimeout(syncHeight, 320);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(t);
+    };
+  }, [currentPage, showImportantBanner, isScrolled]);
 
   const triggerUnifiedSearch = async (queryToSearch: string) => {
     const q = queryToSearch.trim();
@@ -315,10 +333,10 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
       {currentPage !== 'home' && <AdmissionCountdown />}
       {currentPage !== 'home' && <TopHeaderBanner showImportantBanner={showImportantBanner} onNavigate={onNavigate} />}
 
-      <div className={`container mx-auto px-3 sm:px-4 md:px-6 flex justify-between items-center gap-2 ${
+      <div className={`container mx-auto px-3 sm:px-4 md:px-6 flex justify-between items-center gap-2 min-w-0 ${
         isScrolled ? 'py-2.5' : 'py-3'
       }`}>
-        <div className="flex items-center gap-2 sm:gap-3.5 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3.5 min-w-0 shrink">
           {onOpenSidebar && (
             <button
               onClick={onOpenSidebar}
@@ -346,7 +364,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
                   {asuuStatus || '2027 Cycle Active'}
                 </span>
               </div>
-              <span className="text-[7px] font-black uppercase tracking-widest text-gray-300 dark:text-gray-600">•</span>
+              <span className="hidden sm:inline text-[7px] font-black uppercase tracking-widest text-gray-300 dark:text-gray-600">•</span>
               <span className="text-[7px] font-black uppercase tracking-widest text-cyan-700 dark:text-cyan-300 font-bold hidden sm:inline">
                 {new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}
               </span>
@@ -370,7 +388,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
         </div>
 
         {/* Desktop Search Bar */}
-        <div className="hidden xl:flex flex-1 max-w-[210px] 2xl:max-w-xs mx-2 relative shrink">
+        <div className="hidden xl:flex flex-1 min-w-0 max-w-[210px] 2xl:max-w-xs mx-2 relative shrink">
           <form onSubmit={handleSearch} className="w-full relative group">
             <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-400 dark:text-gray-500 group-focus-within:text-cyan-600 dark:group-focus-within:text-cyan-400 transition-colors">
               <Search size={13} />
@@ -624,7 +642,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
         </div>
 
         {/* Desktop Primary Menu */}
-        <div className="hidden lg:flex items-center space-x-3 xl:space-x-5">
+        <div className="hidden lg:flex items-center space-x-2.5 xl:space-x-4 2xl:space-x-5 min-w-0 shrink">
           {navItems.map((item) => (
             <button
               key={item.id}
@@ -802,7 +820,7 @@ const Navbar: React.FC<NavbarProps> = ({ onNavigate, currentPage, user, admin, s
                </div>
             )}
             
-            <button onClick={() => onNavigate('settings')} aria-label="Settings" className="hidden sm:flex p-2 sm:p-2.5 rounded-xl transition-all bg-gray-100 hover:bg-gray-200 dark:bg-gray-900 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-gray-800 cursor-pointer shrink-0">
+            <button onClick={() => onNavigate('settings')} aria-label="Settings" className={`${user ? 'hidden xl:flex' : 'hidden md:flex'} p-2 sm:p-2.5 rounded-xl transition-all bg-gray-100 hover:bg-gray-200 dark:bg-gray-900 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-gray-800 cursor-pointer shrink-0`}>
               <Settings size={16} />
             </button>
 
