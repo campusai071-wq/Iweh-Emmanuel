@@ -19,6 +19,7 @@ export interface NewsIngestFeed {
   name: string;
   url: string;
   defaultCategory: string;
+  type?: "rss" | "jamb_html";
 }
 
 export interface ParsedRssItem {
@@ -30,6 +31,13 @@ export interface ParsedRssItem {
 }
 
 export const DEFAULT_EDUCATION_FEEDS: NewsIngestFeed[] = [
+  {
+    id: "jamb_direct",
+    name: "JAMB Official Portal",
+    url: "https://www.jamb.gov.ng/News",
+    defaultCategory: "JAMB",
+    type: "jamb_html",
+  },
   {
     id: "jamb_official",
     name: "JAMB & UTME Updates",
@@ -61,30 +69,51 @@ const INGEST_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
 let lastIngestRunAt = 0;
 
 function decodeXmlEntities(input: string): string {
-  return String(input || "")
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, dec) => {
-      const code = Number(dec);
-      return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
-      const code = parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : "";
-    });
+  const decodeOnce = (str: string) =>
+    str
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+      .replace(/&nbsp;|&#160;|&#xA0;/gi, " ")
+      .replace(/&rsquo;|&lsquo;/gi, "'")
+      .replace(/&rdquo;|&ldquo;/gi, '"')
+      .replace(/&mdash;/gi, "—")
+      .replace(/&ndash;/gi, "–")
+      .replace(/&hellip;/gi, "...")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&#(\d+);/g, (_, dec) => {
+        const code = Number(dec);
+        return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : "";
+      })
+      .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+        const code = parseInt(hex, 16);
+        return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : "";
+      });
+  // Decode twice to handle double-escaped entities like &amp;nbsp;
+  return decodeOnce(decodeOnce(String(input || "")));
 }
 
 function stripHtmlTags(input: string): string {
-  return String(input || "")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
+  return decodeXmlEntities(
+    String(input || "")
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+  )
+    .replace(/\u00a0/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function cleanRssHeadline(rawTitle: string, sourceName: string): string {
+  let title = stripHtmlTags(rawTitle);
+  if (sourceName) {
+    const escaped = sourceName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    title = title.replace(new RegExp(`\\s*(?:[-–—|]\\s*)?${escaped}\\s*$`, "i"), "").trim();
+  }
+  return title.slice(0, 220);
 }
 
 function extractTag(block: string, tagName: string): string {
@@ -105,12 +134,20 @@ export function parseRssItems(xml: string, feedName: string): ParsedRssItem[] {
     const pubDate = extractTag(block, "pubDate") || null;
     const rawSource = extractTag(block, "source");
 
-    const title = stripHtmlTags(rawTitle).slice(0, 260);
+    const sourceName = stripHtmlTags(rawSource || feedName).slice(0, 120) || feedName;
+    const title = cleanRssHeadline(rawTitle, sourceName);
     if (!title || !link || !/^https?:\/\//i.test(link)) continue;
 
-    // Google News appends " - Publisher" to titles; keep the publisher separately when helpful
-    const sourceName = stripHtmlTags(rawSource || feedName).slice(0, 120) || feedName;
-    const description = stripHtmlTags(rawDesc).slice(0, 600);
+    // Clean Google News description (often repeats "Headline  Publisher")
+    let description = stripHtmlTags(rawDesc);
+    if (sourceName) {
+      const escaped = sourceName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      description = description.replace(new RegExp(`\\s*${escaped}\\s*$`, "i"), "").trim();
+    }
+    if (description.toLowerCase() === title.toLowerCase()) {
+      description = "";
+    }
+    description = description.slice(0, 600);
 
     items.push({
       title,
@@ -118,6 +155,53 @@ export function parseRssItems(xml: string, feedName: string): ParsedRssItem[] {
       description,
       pubDate,
       sourceName,
+    });
+  }
+  return items;
+}
+
+export function parseJambNewsHtml(
+  html: string,
+  baseUrl = "https://www.jamb.gov.ng"
+): ParsedRssItem[] {
+  const items: ParsedRssItem[] = [];
+  if (!html || typeof html !== "string") return items;
+
+  const seenLinks = new Set<string>();
+  const cardBlocks = html.split(/<div[^>]*class="[^"]*\bcard\b[^"]*"[^>]*>/i).slice(1);
+
+  for (const block of cardBlocks) {
+    const linkMatch = block.match(
+      /<h[1-6][^>]*class="[^"]*card-title[^"]*"[^>]*>[\s\S]*?<a[^>]*href="([^"]*NewsDetail\?id=\d+[^"]*)"[^>]*>([\s\S]*?)<\/a>/i
+    );
+    if (!linkMatch) continue;
+
+    let absUrl = "";
+    try {
+      const parsed = new URL(decodeXmlEntities(linkMatch[1]).trim(), baseUrl);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") continue;
+      absUrl = parsed.toString();
+    } catch {
+      continue;
+    }
+
+    if (seenLinks.has(absUrl)) continue;
+    const title = stripHtmlTags(linkMatch[2]).slice(0, 220);
+    if (!title) continue;
+
+    const dateMatch = block.match(/bi-calendar3[^>]*><\/i>\s*([^<]+)/i);
+    const pubDate = dateMatch ? stripHtmlTags(dateMatch[1]) || null : null;
+
+    const descMatch = block.match(/<p[^>]*class="[^"]*card-text[^"]*"[^>]*>([\s\S]*?)<\/p>/i);
+    const description = descMatch ? stripHtmlTags(descMatch[1]).slice(0, 1200) : "";
+
+    seenLinks.add(absUrl);
+    items.push({
+      title,
+      link: absUrl,
+      description,
+      pubDate,
+      sourceName: "JAMB Official",
     });
   }
   return items;
@@ -175,6 +259,13 @@ export interface NewsIngestDeps {
     }
   ) => Promise<void>;
   getVerifiedAdminActor: (req: any) => { uid: string; email: string; role: string };
+  enrichArticle?: (input: {
+    title: string;
+    description: string;
+    sourceUrl: string;
+    sourceName: string;
+    category: string;
+  }) => Promise<{ title?: string; excerpt?: string; content?: string; resolvedUrl?: string } | null>;
 }
 
 export function registerNewsIngestRoutes(app: any, deps: NewsIngestDeps): void {
@@ -229,12 +320,21 @@ export function registerNewsIngestRoutes(app: any, deps: NewsIngestDeps): void {
       ? req.body.feeds
           .slice(0, 8)
           .filter((f: any) => f && typeof f.url === "string" && /^https:\/\//i.test(f.url.trim()) && deps.isSafeExternalUrl(f.url.trim()))
-          .map((f: any, idx: number) => ({
-            id: String(f.id || `custom_${idx + 1}`).slice(0, 60),
-            name: String(f.name || "Custom Education Feed").slice(0, 120),
-            url: String(f.url).trim(),
-            defaultCategory: normalizeNewsCategory(String(f.defaultCategory || "National"), ""),
-          }))
+          .map((f: any, idx: number) => {
+            const url = String(f.url).trim();
+            let hostname = "";
+            try { hostname = new URL(url).hostname.toLowerCase(); } catch {}
+            const isJambHtml =
+              f.type === "jamb_html" &&
+              (hostname === "jamb.gov.ng" || hostname.endsWith(".jamb.gov.ng"));
+            return {
+              id: String(f.id || `custom_${idx + 1}`).slice(0, 60),
+              name: String(f.name || "Custom Education Feed").slice(0, 120),
+              url,
+              defaultCategory: normalizeNewsCategory(String(f.defaultCategory || "National"), ""),
+              type: isJambHtml ? ("jamb_html" as const) : ("rss" as const),
+            };
+          })
       : DEFAULT_EDUCATION_FEEDS;
 
     if (inputFeeds.length === 0) {
@@ -261,13 +361,16 @@ export function registerNewsIngestRoutes(app: any, deps: NewsIngestDeps): void {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 8000);
       try {
+        const isHtmlFeed = feed.type === "jamb_html";
         const resp = await fetch(feed.url, {
           method: "GET",
           redirect: "manual",
           signal: controller.signal,
           headers: {
             "User-Agent": "CampusAI-NewsIngest/1.0 (+https://www.campusai.com.ng)",
-            Accept: "application/rss+xml, application/xml, text/xml;q=0.9",
+            Accept: isHtmlFeed
+              ? "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"
+              : "application/rss+xml, application/xml, text/xml;q=0.9",
           },
         });
         if (!resp.ok) {
@@ -279,13 +382,17 @@ export function registerNewsIngestRoutes(app: any, deps: NewsIngestDeps): void {
           errors.push({ feedId: feed.id, error: "Feed response too large" });
           continue;
         }
-        const xml = await resp.text();
-        if (xml.length > MAX_FEED_RESPONSE_BYTES) {
+        const payload = await resp.text();
+        if (payload.length > MAX_FEED_RESPONSE_BYTES) {
           errors.push({ feedId: feed.id, error: "Feed payload exceeded 1 MB limit" });
           continue;
         }
 
-        const parsed = parseRssItems(xml, feed.name).slice(0, maxPerFeed);
+        const parsed = (
+          isHtmlFeed
+            ? parseJambNewsHtml(payload, feed.url)
+            : parseRssItems(payload, feed.name)
+        ).slice(0, maxPerFeed);
         for (const item of parsed) {
           if (!deps.isSafeExternalUrl(item.link)) continue;
           const docId = makeIngestDocId(item.link);
@@ -329,8 +436,10 @@ export function registerNewsIngestRoutes(app: any, deps: NewsIngestDeps): void {
       }
     }
 
-    const createdItems: Array<{ id: string; title: string; category: string; sourceUrl: string }> = [];
+    const createdItems: Array<{ id: string; title: string; category: string; sourceUrl: string; rewritten: boolean }> = [];
     let skippedExisting = 0;
+    let enrichedCount = 0;
+    const maxEnrichPerRun = Math.min(Math.max(0, Number(req.body?.maxEnrichPerRun ?? 2)), 4);
 
     for (const candidate of candidates) {
       if (existingSet.has(candidate.docId)) {
@@ -339,8 +448,6 @@ export function registerNewsIngestRoutes(app: any, deps: NewsIngestDeps): void {
       }
 
       const category = normalizeNewsCategory(candidate.feed.defaultCategory, candidate.item.title);
-      const baseSlug = slugifyHeadline(candidate.item.title) || candidate.docId;
-      const slug = `${baseSlug}-${candidate.docId.slice(-6)}`.slice(0, 120);
       const parsedDate = candidate.item.pubDate ? new Date(candidate.item.pubDate) : new Date(now);
       const safeDate = Number.isNaN(parsedDate.getTime()) ? new Date(now) : parsedDate;
       const dateStr = safeDate.toLocaleDateString("en-US", {
@@ -348,23 +455,62 @@ export function registerNewsIngestRoutes(app: any, deps: NewsIngestDeps): void {
         day: "numeric",
         year: "numeric",
       });
-      const summary = candidate.item.description
-        ? `${candidate.item.description}\n\nSource: ${candidate.item.sourceName} (${candidate.item.link})`
-        : `Reported by ${candidate.item.sourceName}. Read the original notice at: ${candidate.item.link}`;
+
+      let finalTitle = candidate.item.title;
+      let finalSourceUrl = candidate.item.link;
+      let rewritten = false;
+      let finalExcerpt = (
+        candidate.item.description ||
+        `Update from ${candidate.item.sourceName}. Review and verify before publishing.`
+      ).slice(0, 320);
+      let finalBody = candidate.item.description
+        ? `${candidate.item.description}\n\n---\n\n**Source Attribution:** [Read original report on ${candidate.item.sourceName}](${finalSourceUrl})`
+        : `**Editorial Brief:** New report spotted via ${candidate.item.sourceName}. Review the source link below and add key details before publishing.\n\n---\n\n**Source Attribution:** [Read original report on ${candidate.item.sourceName}](${finalSourceUrl})`;
+
+      if (deps.enrichArticle && enrichedCount < maxEnrichPerRun) {
+        try {
+          const enriched = await deps.enrichArticle({
+            title: candidate.item.title,
+            description: candidate.item.description,
+            sourceUrl: candidate.item.link,
+            sourceName: candidate.item.sourceName,
+            category,
+          });
+          if (enriched?.content && enriched.content.trim().length >= 80) {
+            rewritten = true;
+            enrichedCount++;
+            if (enriched.title && enriched.title.trim().length >= 8) {
+              finalTitle = stripHtmlTags(enriched.title).slice(0, 220);
+            }
+            if (enriched.resolvedUrl && deps.isSafeExternalUrl(enriched.resolvedUrl)) {
+              finalSourceUrl = enriched.resolvedUrl.trim();
+            }
+            if (enriched.excerpt && enriched.excerpt.trim().length >= 20) {
+              finalExcerpt = stripHtmlTags(enriched.excerpt).slice(0, 320);
+            }
+            finalBody = `${enriched.content.trim()}\n\n---\n\n**Source Attribution:** [Read original report on ${candidate.item.sourceName}](${finalSourceUrl})`;
+          }
+        } catch (enrichErr: any) {
+          console.warn("[NewsIngest] Enrichment skipped:", enrichErr?.message || enrichErr);
+        }
+      }
+
+      const baseSlug = slugifyHeadline(finalTitle) || candidate.docId;
+      const slug = `${baseSlug}-${candidate.docId.slice(-6)}`.slice(0, 120);
 
       const docData = {
         id: candidate.docId,
         slug,
-        title: candidate.item.title,
-        excerpt: (candidate.item.description || `Summary pending review from ${candidate.item.sourceName}.`).slice(0, 320),
-        fullContent: summary,
-        content: summary,
+        title: finalTitle,
+        excerpt: finalExcerpt,
+        fullContent: finalBody,
+        content: finalBody,
         category,
         status: "pending_review",
         isLive: false,
-        sourceUrl: candidate.item.link,
+        sourceUrl: finalSourceUrl,
         sourceName: candidate.item.sourceName,
-        ingestSource: "auto_rss",
+        ingestSource: rewritten ? "auto_rss_rewritten" : "auto_rss",
         ingestFeedId: candidate.feed.id,
         date: dateStr,
         publishDate: dateStr,
@@ -379,19 +525,20 @@ export function registerNewsIngestRoutes(app: any, deps: NewsIngestDeps): void {
       await deps.writeAuditLog(adb, {
         articleId: candidate.docId,
         articleSlug: slug,
-        articleTitle: candidate.item.title,
+        articleTitle: finalTitle,
         actor,
-        action: "auto_ingest_pending_review",
+        action: rewritten ? "auto_ingest_rewritten_pending" : "auto_ingest_pending_review",
         previousStatus: "none",
         newStatus: "pending_review",
-        note: `Ingested from ${candidate.feed.name} (${candidate.item.link})`,
+        note: `Ingested from ${candidate.feed.name} (${finalSourceUrl})`,
       });
 
       createdItems.push({
         id: candidate.docId,
-        title: candidate.item.title,
+        title: finalTitle,
         category,
-        sourceUrl: candidate.item.link,
+        sourceUrl: finalSourceUrl,
+        rewritten,
       });
     }
 

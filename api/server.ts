@@ -4849,6 +4849,112 @@ registerNewsIngestRoutes(app, {
   isSafeExternalUrl,
   writeAuditLog: writeNewsAuditLog,
   getVerifiedAdminActor,
+  enrichArticle: async ({ title, description, sourceUrl, sourceName, category }) => {
+    const geminiKey = String(process.env.GEMINI_API_KEY || "").trim();
+    if (!geminiKey) return null;
+
+    let articleText = description || "";
+    let resolvedUrl = sourceUrl;
+
+    // 1. Prefer Firecrawl to read the publisher article cleanly (handles redirects & JS pages)
+    const firecrawlKeys = typeof getFirecrawlKeys === "function" ? getFirecrawlKeys() : [];
+    for (const fcKey of firecrawlKeys.slice(0, 1)) {
+      try {
+        const fcResp = await axios.post(
+          "https://api.firecrawl.dev/v1/scrape",
+          { url: sourceUrl, formats: ["markdown"], onlyMainContent: true },
+          {
+            headers: { Authorization: `Bearer ${fcKey}`, "Content-Type": "application/json" },
+            timeout: 12000,
+          }
+        );
+        const md = String(fcResp.data?.data?.markdown || "").trim();
+        const metaUrl = String(fcResp.data?.data?.metadata?.sourceURL || fcResp.data?.data?.metadata?.url || "").trim();
+        if (metaUrl && isSafeExternalUrl(metaUrl)) resolvedUrl = metaUrl;
+        if (md.length >= 120) {
+          articleText = md.slice(0, 6000);
+          break;
+        }
+      } catch {}
+    }
+
+    // 2. Fallback: safe direct fetch when Firecrawl isn't configured or returned nothing
+    if (articleText.length < 120 && isSafeExternalUrl(sourceUrl)) {
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 6000);
+      try {
+        const directResp = await fetch(sourceUrl, {
+          method: "GET",
+          signal: controller.signal,
+          headers: { "User-Agent": "CampusAI-NewsBot/1.0 (+https://www.campusai.com.ng)" },
+        });
+        if (directResp.ok) {
+          if (directResp.url && isSafeExternalUrl(directResp.url)) resolvedUrl = directResp.url;
+          const html = (await directResp.text()).slice(0, 160_000);
+          // Prefer main content container (e.g. JAMB .news-content, <article>, <main>) over site nav/header
+          const newsContentMatch = html.match(/<div[^>]*class="[^"]*\bnews-content\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+          const articleMatch = html.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
+          const mainMatch = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+          const focusHtml = newsContentMatch?.[1] || articleMatch?.[1] || mainMatch?.[1] || html;
+          const stripped = focusHtml
+            .replace(/<script[\s\S]*?<\/script>/gi, " ")
+            .replace(/<style[\s\S]*?<\/style>/gi, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/&nbsp;|&#160;|&#xA0;/gi, " ")
+            .replace(/&#x2019;|&#8217;/gi, "'")
+            .replace(/&#x2013;|&#8211;/gi, "–")
+            .replace(/&#x2022;/gi, "•")
+            .replace(/&#xD;&#xA;|&#13;&#10;/gi, "\n")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (stripped.length >= 200) articleText = stripped.slice(0, 6000);
+        }
+      } catch {} finally {
+        clearTimeout(t);
+      }
+    }
+
+    if (articleText.length < 100) return null;
+
+    // 3. Generate a 100% original, copyright-safe CampusAI editorial rewrite using Gemini
+    const ai = new GoogleGenAI({ apiKey: geminiKey });
+    const prompt = [
+      "You are the CampusAI.ng Education News Editor.",
+      "Using ONLY the factual details below, write an ORIGINAL, copyright-safe news report for Nigerian students (200-350 words).",
+      "RULES:",
+      "- Do NOT copy sentences verbatim from the source.",
+      "- Do NOT invent dates, fees, deadlines, quotes, or URLs that are not explicitly in the source text.",
+      "- Use clean Markdown with short sections: **What Happened**, **Key Details**, and **What Students Should Do Next**.",
+      "- Respond ONLY with valid JSON: {\"title\": string, \"excerpt\": string, \"content\": string}.",
+      "",
+      `Original Headline: ${title}`,
+      `Category: ${category}`,
+      `Source Publisher: ${sourceName}`,
+      `Source Material:\n${articleText}`,
+    ].join("\n");
+
+    for (const model of ["gemini-2.5-flash", "gemini-flash-latest"]) {
+      try {
+        const result = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: { responseMimeType: "application/json" },
+        });
+        const rawText = String((result as any)?.text || "").trim();
+        const cleaned = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+        const parsed = JSON.parse(cleaned);
+        if (parsed && typeof parsed.content === "string" && parsed.content.trim().length >= 80) {
+          return {
+            title: typeof parsed.title === "string" ? parsed.title.trim() : title,
+            excerpt: typeof parsed.excerpt === "string" ? parsed.excerpt.trim() : "",
+            content: parsed.content.trim(),
+            resolvedUrl,
+          };
+        }
+      } catch {}
+    }
+    return null;
+  },
 });
 
 registerGptActionRoutes(app, {

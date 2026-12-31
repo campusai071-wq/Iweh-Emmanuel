@@ -3,6 +3,7 @@ import express from "express";
 import http from "http";
 import {
   parseRssItems,
+  parseJambNewsHtml,
   makeIngestDocId,
   verifyIngestSecret,
   slugifyHeadline,
@@ -80,6 +81,59 @@ describe("newsIngest & gptActions", () => {
     expect(items[0].title).toBe("JAMB & NUC Release 2026 Policy Guidelines");
     expect(items[0].description).toBe("Official guidelines for 2026.");
     expect(items[0].sourceName).toBe("JAMB Official");
+
+    const gnXml = `
+      <rss><channel><item>
+        <title>NYSC To Introduce Online Registration 2027 &amp;nbsp;&amp;nbsp;LEADERSHIP Newspapers</title>
+        <link>https://news.google.com/rss/articles/abc</link>
+        <description><![CDATA[NYSC To Introduce Online Registration 2027&nbsp;&nbsp;<font>LEADERSHIP Newspapers</font>]]></description>
+        <source>LEADERSHIP Newspapers</source>
+      </item></channel></rss>
+    `;
+    const gnItems = parseRssItems(gnXml, "WAEC, NECO & NYSC");
+    expect(gnItems[0].title).toBe("NYSC To Introduce Online Registration 2027");
+    expect(gnItems[0].title).not.toContain("nbsp");
+    expect(gnItems[0].description).toBe("");
+  });
+
+  it("parses direct JAMB official HTML news cards cleanly", () => {
+    const html = `
+      <div class="row">
+        <div class="col-md-6 mb-4">
+          <div class="card h-100 shadow-sm border-0 card-hover">
+            <div class="card-body">
+              <span class="badge"><i class="bi bi-calendar3"></i> 04 Dec 2026</span>
+              <h4 class="card-title fw-bold">
+                <a href="/NewsDetail?id=14" class="text-dark">
+                  SALES OF 2027 UTME APPLICATION DOCUMENTS
+                </a>
+              </h4>
+              <p class="card-text text-muted">Applications are invited from qualified candidates.&#xD;&#xA;Eligibility is 16 years&#x2019; age.</p>
+            </div>
+          </div>
+        </div>
+        <div class="col-md-6 mb-4">
+          <div class="card h-100">
+            <div class="card-body">
+              <span class="badge"><i class="bi bi-calendar3"></i> 30 Nov 2026</span>
+              <h4 class="card-title fw-bold">
+                <a href="/NewsDetail?id=13">2027 UTME Registration Starts</a>
+              </h4>
+              <p class="card-text">JAMB&#x27;s official registration update.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    const items = parseJambNewsHtml(html, "https://www.jamb.gov.ng/News");
+    expect(items).toHaveLength(2);
+    expect(items[0].link).toBe("https://www.jamb.gov.ng/NewsDetail?id=14");
+    expect(items[0].title).toBe("SALES OF 2027 UTME APPLICATION DOCUMENTS");
+    expect(items[0].pubDate).toBe("04 Dec 2026");
+    expect(items[0].sourceName).toBe("JAMB Official");
+    expect(items[0].description).toContain("16 years’ age.");
+    expect(items[1].link).toBe("https://www.jamb.gov.ng/NewsDetail?id=13");
+    expect(items[1].description).toBe("JAMB's official registration update.");
   });
 
   it("generates deterministic dedup IDs and safe slugs", () => {
