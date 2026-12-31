@@ -48,6 +48,7 @@ export interface NewsItem {
   videoScript?: string;
   tags?: string[];
   isImportant?: boolean;
+  isBreaking?: boolean;
   isTicker?: boolean;
   isPinned?: boolean;
   views?: number;

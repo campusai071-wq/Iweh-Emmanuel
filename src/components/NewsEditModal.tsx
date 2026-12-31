@@ -36,6 +36,8 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
     seoDescription: '',
     tags: [],
     isImportant: false,
+    isBreaking: false,
+    isPinned: false,
     isTicker: false
   });
   const [isSaving, setIsSaving] = useState(false);
@@ -61,7 +63,9 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
         seoDescription: normalized.seoDescription || '',
         tags: normalized.tags || [],
         isImportant: Boolean(normalized.isImportant),
-        isTicker: Boolean(normalized.isTicker || normalized.isPinned)
+        isBreaking: Boolean((normalized as any).isBreaking),
+        isPinned: Boolean(normalized.isPinned),
+        isTicker: Boolean(normalized.isTicker)
       });
       setError(null);
     }
@@ -98,6 +102,8 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
       seoDescription: formData.seoDescription?.trim() || '',
       tags: formData.tags || [],
       isImportant: Boolean(formData.isImportant),
+      isBreaking: Boolean(formData.isBreaking),
+      isPinned: Boolean(formData.isPinned),
       isTicker: Boolean(formData.isTicker),
     };
 
@@ -216,28 +222,53 @@ const NewsEditModal: React.FC<NewsEditModalProps> = ({ isOpen, onClose, news, on
                   </select>
                 </div>
 
-                <div className="flex flex-col gap-4 pt-4">
-                  <label className="flex items-center gap-3 cursor-pointer p-4 bg-gray-50 dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 hover:border-red-500/50 transition-colors">
+                <div className="flex flex-col gap-3 pt-4">
+                  <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Front Page Placement Controls</p>
+                  <label className="flex items-center gap-3 cursor-pointer p-3.5 bg-gray-50 dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 hover:border-red-500/50 transition-colors">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(formData.isPinned)}
+                      onChange={e => setFormData({ ...formData, isPinned: e.target.checked })}
+                      className="w-4 h-4 rounded text-red-600 focus:ring-red-500 border-gray-300"
+                    />
+                    <span className="text-xs font-black text-gray-800 dark:text-gray-200">
+                      📌 Pin as Front Page Lead Story
+                    </span>
+                  </label>
+
+                  <label className="flex items-center gap-3 cursor-pointer p-3.5 bg-gray-50 dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 hover:border-red-500/50 transition-colors">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(formData.isBreaking)}
+                      onChange={e => setFormData({ ...formData, isBreaking: e.target.checked })}
+                      className="w-4 h-4 rounded text-red-600 focus:ring-red-500 border-gray-300"
+                    />
+                    <span className="text-xs font-black text-gray-800 dark:text-gray-200">
+                      ⚡ Feature in Breaking News Strip
+                    </span>
+                  </label>
+
+                  <label className="flex items-center gap-3 cursor-pointer p-3.5 bg-gray-50 dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 hover:border-blue-500/50 transition-colors">
                     <input
                       type="checkbox"
                       checked={Boolean(formData.isTicker)}
                       onChange={e => setFormData({ ...formData, isTicker: e.target.checked })}
-                      className="w-5 h-5 rounded text-red-600 focus:ring-red-500 border-gray-300"
+                      className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 border-gray-300"
                     />
-                    <span className="text-sm font-black text-gray-800 dark:text-gray-200">
+                    <span className="text-xs font-black text-gray-800 dark:text-gray-200">
                       🚨 Show in Top Breaking News Ticker
                     </span>
                   </label>
 
-                  <label className="flex items-center gap-3 cursor-pointer p-4 bg-gray-50 dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 hover:border-blue-500/50 transition-colors">
+                  <label className="flex items-center gap-3 cursor-pointer p-3.5 bg-gray-50 dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 hover:border-blue-500/50 transition-colors">
                     <input
                       type="checkbox"
                       checked={Boolean(formData.isImportant)}
                       onChange={e => setFormData({ ...formData, isImportant: e.target.checked })}
-                      className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 border-gray-300"
+                      className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 border-gray-300"
                     />
-                    <span className="text-sm font-black text-gray-800 dark:text-gray-200">
-                      ⭐ Mark as Important Bulletin
+                    <span className="text-xs font-black text-gray-800 dark:text-gray-200">
+                      ⭐ Feature in Top Headlines / Important
                     </span>
                   </label>
                 </div>

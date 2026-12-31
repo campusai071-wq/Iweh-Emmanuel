@@ -407,7 +407,10 @@ const EditorialLeadHeroCard: React.FC<{
   onRead: () => void;
   isBookmarked: boolean;
   onToggleBookmark: (id: string) => void;
-}> = ({ news, onRead, isBookmarked, onToggleBookmark }) => {
+  isAdmin?: boolean;
+  onEdit?: () => void;
+  onToggleFlag?: (news: NewsItem, flag: 'isPinned' | 'isBreaking' | 'isImportant' | 'isTicker') => void;
+}> = ({ news, onRead, isBookmarked, onToggleBookmark, isAdmin, onEdit, onToggleFlag }) => {
   const [imgErr, setImgErr] = useState(false);
   const viewsCount = getEffectiveArticleViews(news);
   const src = useMemo(() => {
@@ -442,18 +445,61 @@ const EditorialLeadHeroCard: React.FC<{
       </div>
 
       <div className="relative z-10 p-5 md:p-7 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-block px-2.5 py-1 bg-red-600 text-white text-[10px] font-black uppercase tracking-widest rounded">
-            {news.category || 'TOP STORY'}
-          </span>
-          <button
-            type="button"
-            onClick={e => { e.stopPropagation(); onToggleBookmark(news.id); }}
-            className={`p-2 rounded-lg backdrop-blur-md border transition-colors cursor-pointer ${isBookmarked ? 'bg-amber-500 text-white border-amber-400' : 'bg-black/40 text-white border-white/20 hover:bg-black/70'}`}
-            aria-label="Bookmark article"
-          >
-            {isBookmarked ? <BookmarkCheck size={14} /> : <Bookmark size={14} />}
-          </button>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="inline-block px-2.5 py-1 bg-red-600 text-white text-[10px] font-black uppercase tracking-widest rounded">
+              {news.category || 'TOP STORY'}
+            </span>
+            {news.isPinned && (
+              <span className="inline-block px-2 py-1 bg-amber-500 text-black text-[9px] font-black uppercase tracking-wider rounded">
+                Pinned Lead
+              </span>
+            )}
+            {news.isBreaking && (
+              <span className="inline-block px-2 py-1 bg-white text-red-700 text-[9px] font-black uppercase tracking-wider rounded">
+                Breaking
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            {isAdmin && (
+              <>
+                <button
+                  type="button"
+                  onClick={e => { e.stopPropagation(); onToggleFlag?.(news, 'isPinned'); }}
+                  className={`px-2 py-1 rounded-lg backdrop-blur-md border text-[9px] font-black uppercase cursor-pointer ${news.isPinned ? 'bg-amber-500 text-black border-amber-400' : 'bg-black/50 text-white border-white/25 hover:bg-black/80'}`}
+                  title={news.isPinned ? 'Unpin Lead Story' : 'Pin as Lead Story'}
+                >
+                  {news.isPinned ? 'Unpin' : 'Pin Lead'}
+                </button>
+                <button
+                  type="button"
+                  onClick={e => { e.stopPropagation(); onToggleFlag?.(news, 'isBreaking'); }}
+                  className={`px-2 py-1 rounded-lg backdrop-blur-md border text-[9px] font-black uppercase cursor-pointer ${news.isBreaking ? 'bg-red-600 text-white border-red-400' : 'bg-black/50 text-white border-white/25 hover:bg-black/80'}`}
+                  title={news.isBreaking ? 'Remove from Breaking Strip' : 'Add to Breaking Strip'}
+                >
+                  {news.isBreaking ? 'Breaking ✓' : '+ Breaking'}
+                </button>
+                <button
+                  type="button"
+                  onClick={e => { e.stopPropagation(); onEdit?.(); }}
+                  className="p-2 rounded-lg backdrop-blur-md bg-blue-600/90 hover:bg-blue-500 text-white border border-blue-400/50 cursor-pointer"
+                  title="Edit Lead Story"
+                  aria-label="Edit Lead Story"
+                >
+                  <Edit size={13} />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={e => { e.stopPropagation(); onToggleBookmark(news.id); }}
+              className={`p-2 rounded-lg backdrop-blur-md border transition-colors cursor-pointer ${isBookmarked ? 'bg-amber-500 text-white border-amber-400' : 'bg-black/40 text-white border-white/20 hover:bg-black/70'}`}
+              aria-label="Bookmark article"
+            >
+              {isBookmarked ? <BookmarkCheck size={14} /> : <Bookmark size={14} />}
+            </button>
+          </div>
         </div>
 
         <h3 className="text-2xl md:text-3xl font-black text-white leading-tight tracking-tight group-hover:text-cyan-300 transition-colors line-clamp-3">
@@ -483,7 +529,10 @@ const EditorialCompactRow: React.FC<{
   news: NewsItem;
   onRead: () => void;
   showCategory?: boolean;
-}> = ({ news, onRead, showCategory = true }) => (
+  isAdmin?: boolean;
+  onEdit?: () => void;
+  onToggleFlag?: (news: NewsItem, flag: 'isPinned' | 'isBreaking' | 'isImportant' | 'isTicker') => void;
+}> = ({ news, onRead, showCategory = true, isAdmin, onEdit, onToggleFlag }) => (
   <article
     onClick={onRead}
     className="group flex gap-3 py-3 border-b border-gray-200/80 dark:border-slate-800/80 last:border-b-0 cursor-pointer items-start"
@@ -498,10 +547,41 @@ const EditorialCompactRow: React.FC<{
       <h4 className="text-sm font-extrabold text-gray-900 dark:text-white leading-snug line-clamp-2 group-hover:text-red-600 dark:group-hover:text-cyan-400 transition-colors">
         {news.title}
       </h4>
-      <div className="flex items-center gap-2 text-[10px] font-semibold text-gray-500 dark:text-slate-400">
-        <span>{formatFallbackDate(news)}</span>
-        <span>•</span>
-        <span>{getEffectiveArticleViews(news).toLocaleString()} views</span>
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 text-[10px] font-semibold text-gray-500 dark:text-slate-400">
+          <span>{formatFallbackDate(news)}</span>
+          <span>•</span>
+          <span>{getEffectiveArticleViews(news).toLocaleString()} views</span>
+        </div>
+        {isAdmin && (
+          <div className="flex items-center gap-1" onClick={e => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => onToggleFlag?.(news, 'isPinned')}
+              className={`px-1.5 py-0.5 rounded text-[8px] font-black uppercase cursor-pointer ${news.isPinned ? 'bg-amber-500 text-black' : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-300 hover:text-amber-500'}`}
+              title={news.isPinned ? 'Unpin Lead Story' : 'Set as Lead Story'}
+            >
+              Lead
+            </button>
+            <button
+              type="button"
+              onClick={() => onToggleFlag?.(news, 'isBreaking')}
+              className={`px-1.5 py-0.5 rounded text-[8px] font-black uppercase cursor-pointer ${news.isBreaking ? 'bg-red-600 text-white' : 'bg-gray-100 dark:bg-slate-800 text-gray-500 dark:text-slate-300 hover:text-red-500'}`}
+              title={news.isBreaking ? 'Remove from Breaking' : 'Set as Breaking'}
+            >
+              Brk
+            </button>
+            <button
+              type="button"
+              onClick={() => onEdit?.()}
+              className="p-1 text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-950/30 rounded cursor-pointer"
+              title="Edit Article"
+              aria-label="Edit Article"
+            >
+              <Edit size={11} />
+            </button>
+          </div>
+        )}
       </div>
     </div>
   </article>
@@ -1197,6 +1277,30 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     );
   }
 
+  // ── Admin toggle for Breaking / Lead Story / Important / Ticker ────────────
+  const handleToggleEditorialFlag = useCallback(async (
+    item: NewsItem,
+    flag: 'isPinned' | 'isBreaking' | 'isImportant' | 'isTicker'
+  ) => {
+    if (!isUserAdmin) return;
+    const nextVal = !Boolean((item as any)[flag]);
+    setNewsList(prev => prev.map(n => (n.id === item.id ? { ...n, [flag]: nextVal } : n)));
+    try {
+      await updateNewsItem(item.id, { [flag]: nextVal } as Partial<NewsItem>);
+      window.dispatchEvent(new Event('campusai_news_updated'));
+      const label =
+        flag === 'isPinned' ? (nextVal ? 'Pinned as Front Page Lead Story' : 'Unpinned from Lead Story') :
+        flag === 'isBreaking' ? (nextVal ? 'Added to Breaking News Strip' : 'Removed from Breaking News Strip') :
+        flag === 'isTicker' ? (nextVal ? 'Added to Top Scrolling Ticker' : 'Removed from Top Scrolling Ticker') :
+        (nextVal ? 'Marked as Top Headline' : 'Removed from Top Headlines');
+      showSyncToast(label);
+    } catch (err) {
+      console.error('Failed to update editorial flag:', err);
+      setNewsList(prev => prev.map(n => (n.id === item.id ? { ...n, [flag]: !nextVal } : n)));
+      showSyncToast('Could not save placement change. Please retry.');
+    }
+  }, [isUserAdmin, showSyncToast]);
+
   // ── Full news page (Vanguard-style Nigerian Editorial News Portal) ─────────
 
   const isFrontPageMode =
@@ -1208,8 +1312,18 @@ const NewsGrid: React.FC<NewsGridProps> = ({
   const frontPageLayout = useMemo(() => {
     if (!isFrontPageMode) return null;
     const pool = filteredNews;
-    const lead = pool[0] || null;
-    const topSide = pool.slice(1, 5);
+    // Respect admin placement overrides first, then newest chronological story
+    const lead = pool.find(n => n.isPinned) || pool.find(n => n.isImportant) || pool[0] || null;
+    const topCandidates = pool.filter(n => n.id !== lead?.id);
+    const prioritizedTop = [
+      ...topCandidates.filter(n => n.isImportant || n.isBreaking || n.isTicker),
+      ...topCandidates.filter(n => !n.isImportant && !n.isBreaking && !n.isTicker),
+    ];
+    const topSide = prioritizedTop.slice(0, 4);
+    const breakingItems = (() => {
+      const manual = pool.filter(n => n.isBreaking);
+      return manual.length > 0 ? manual.slice(0, 6) : pool.slice(0, 4);
+    })();
     const usedIds = new Set<string>(
       [lead, ...topSide].filter(Boolean).map(n => n!.id)
     );
@@ -1233,7 +1347,7 @@ const NewsGrid: React.FC<NewsGridProps> = ({
       .slice(0, 6);
     const latestWire = pool.slice(0, 8);
 
-    return { lead, topSide, sections, remaining, trending, latestWire };
+    return { lead, topSide, breakingItems, sections, remaining, trending, latestWire };
   }, [isFrontPageMode, filteredNews]);
 
   const sidebarTrending = useMemo(() => {
@@ -1372,13 +1486,13 @@ const NewsGrid: React.FC<NewsGridProps> = ({
       </nav>
 
       {/* ── Breaking News Headlines Wire ── */}
-      {isFrontPageMode && filteredNews.length > 0 && (
+      {isFrontPageMode && frontPageLayout && frontPageLayout.breakingItems.length > 0 && (
         <div className="mb-6 flex items-center gap-3 bg-gray-100 dark:bg-slate-900/80 border border-gray-200 dark:border-slate-800 rounded-lg px-3 py-2 overflow-x-auto no-scrollbar">
           <span className="shrink-0 px-2 py-0.5 bg-red-600 text-white text-[9px] font-black uppercase tracking-widest rounded">
             Breaking
           </span>
-          <div className="flex items-center gap-4 text-xs font-bold whitespace-nowrap">
-            {filteredNews.slice(0, 4).map(item => (
+          <div className="flex items-center gap-4 text-xs font-bold whitespace-nowrap flex-1">
+            {frontPageLayout.breakingItems.map(item => (
               <button
                 key={`brk-${item.id}`}
                 type="button"
@@ -1389,6 +1503,16 @@ const NewsGrid: React.FC<NewsGridProps> = ({
               </button>
             ))}
           </div>
+          {isUserAdmin && (
+            <button
+              type="button"
+              onClick={() => handleEditNews(frontPageLayout.breakingItems[0])}
+              className="shrink-0 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 text-[9px] font-black uppercase tracking-wider cursor-pointer"
+              title="Edit Breaking News headline or toggle Breaking on any article"
+            >
+              Edit
+            </button>
+          )}
         </div>
       )}
 
@@ -1435,6 +1559,9 @@ const NewsGrid: React.FC<NewsGridProps> = ({
                   onRead={() => onReadArticle(frontPageLayout.lead!)}
                   isBookmarked={bookmarks.includes(frontPageLayout.lead.id)}
                   onToggleBookmark={toggleBookmark}
+                  isAdmin={isUserAdmin}
+                  onEdit={() => handleEditNews(frontPageLayout.lead!)}
+                  onToggleFlag={handleToggleEditorialFlag}
                 />
               </div>
             )}
@@ -1447,6 +1574,9 @@ const NewsGrid: React.FC<NewsGridProps> = ({
                       key={`top-${item.id}`}
                       news={item}
                       onRead={() => onReadArticle(item)}
+                      isAdmin={isUserAdmin}
+                      onEdit={() => handleEditNews(item)}
+                      onToggleFlag={handleToggleEditorialFlag}
                     />
                   ))}
                 </div>
@@ -1496,6 +1626,9 @@ const NewsGrid: React.FC<NewsGridProps> = ({
                           news={item}
                           onRead={() => onReadArticle(item)}
                           showCategory={false}
+                          isAdmin={isUserAdmin}
+                          onEdit={() => handleEditNews(item)}
+                          onToggleFlag={handleToggleEditorialFlag}
                         />
                       ))}
                     </div>
