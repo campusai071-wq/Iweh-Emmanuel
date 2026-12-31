@@ -1252,7 +1252,10 @@ const NewsGrid: React.FC<NewsGridProps> = ({
 
     const remaining = pool.filter(n => !usedIds.has(n.id));
     const trending = [...pool]
-      .sort((a, b) => (getEffectiveArticleViews(b) * 2 + getHotIndexScore(b)) - (getEffectiveArticleViews(a) * 2 + getHotIndexScore(a)))
+      .sort((a, b) => {
+        const viewDiff = getEffectiveArticleViews(b) - getEffectiveArticleViews(a);
+        return viewDiff !== 0 ? viewDiff : sortNewsBySyncAndDate(a, b);
+      })
       .slice(0, 6);
     const latestWire = pool.slice(0, 8);
 
@@ -1263,7 +1266,10 @@ const NewsGrid: React.FC<NewsGridProps> = ({
     if (isMiniPreview) return [];
     if (frontPageLayout) return frontPageLayout.trending;
     return [...filteredNews]
-      .sort((a, b) => (getEffectiveArticleViews(b) * 2 + getHotIndexScore(b)) - (getEffectiveArticleViews(a) * 2 + getHotIndexScore(a)))
+      .sort((a, b) => {
+        const viewDiff = getEffectiveArticleViews(b) - getEffectiveArticleViews(a);
+        return viewDiff !== 0 ? viewDiff : sortNewsBySyncAndDate(a, b);
+      })
       .slice(0, 6);
   }, [isMiniPreview, frontPageLayout, filteredNews]);
 
